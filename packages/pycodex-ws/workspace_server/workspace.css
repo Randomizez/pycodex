@@ -1456,6 +1456,7 @@ body[data-access-role="visitor"] .session-banner[data-admin-only="true"] { displ
   align-items: flex-start;
   gap: 12px;
 }
+.mermaid-controls { user-select: none; }
 .mermaid-controls button,
 .mermaid-viewer button {
   flex: 0 0 auto;

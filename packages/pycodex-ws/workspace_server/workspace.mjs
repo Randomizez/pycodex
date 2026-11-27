@@ -2,7 +2,7 @@ import {Composer, mountContentViews} from "./content_views.mjs";
 import {
   encodeViewPath, frontendUrl, readStorage, reconcileChildren, relativeUrl, writeStorage,
 } from "./workspace_dom.mjs";
-import {createMarkdownRenderer, createViewLinkHandlers} from "./markdown.mjs";
+import {createMarkdownRenderer, createViewLinkHandlers, installMarkdownCopyHandler} from "./markdown.mjs";
 import {createConversationRenderer} from "./conversation.mjs";
 import {createSessionsUI, formatReplyAge} from "./sessions_ui.mjs";
 import {fillRuntimeInfo, installDialogs, setupContextDetails} from "./dialogs.mjs";
@@ -81,6 +81,7 @@ const composer = new Composer(prompt, () => {
 prompt.addEventListener("input", () => stateForSession(sessionUI.activeId).promptHistory.reset());
 const markdown = createMarkdownRenderer(log);
 const {renderMarkdownInto} = markdown;
+installMarkdownCopyHandler(document);
 const {renderConversation, addEntry} = createConversationRenderer({
   log, renderMarkdownInto, builtinFrontend,
 });

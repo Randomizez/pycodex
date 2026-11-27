@@ -186,6 +186,56 @@ const {chromium} = require("playwright");
     await anchor.click();
     await page.waitForFunction(sectionAtTop);
     assert.deepEqual(await page.evaluate(() => linkFixture.opened), [body, body]);
+
+    // Verify zero-UI copy handling for math, tables, and plain selections.
+    const copyCheck = await page.evaluate(async () => {
+      const {createMarkdownRenderer, installMarkdownCopyHandler} = await import("/assets/markdown.mjs");
+      const box = document.createElement("div");
+      box.className = "text markdown";
+      document.body.appendChild(box);
+      const {renderMarkdownInto} = createMarkdownRenderer(box);
+      installMarkdownCopyHandler(document);
+      renderMarkdownInto(box, [
+        "Plain **bold** text.",
+        "",
+        "Formula $\\mathcal{O}(n)$ and [local](TODO.md) and [ext](https://example.com).",
+        "",
+        "| A | B |",
+        "| --- | --- |",
+        "| `x` | $\\Delta = +1\\%$ |",
+        "",
+        "![Preview](/data/results/plot.png)",
+      ].join("\n"));
+      const runCopy = range => {
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        const store = {};
+        let prevented = false;
+        const ev = new Event("copy", {bubbles: true, cancelable: true});
+        Object.defineProperty(ev, "clipboardData", {value: {setData(k, v) { store[k] = v; }}});
+        const orig = ev.preventDefault.bind(ev);
+        ev.preventDefault = () => { prevented = true; orig(); };
+        document.dispatchEvent(ev);
+        return {prevented, store};
+      };
+      const rPlain = document.createRange();
+      rPlain.selectNodeContents(box.querySelector("p"));
+      const rAll = document.createRange();
+      rAll.selectNodeContents(box);
+      return {plain: runCopy(rPlain), all: runCopy(rAll)};
+    });
+    assert.equal(copyCheck.plain.prevented, true);
+    assert.equal(copyCheck.plain.store["text/plain"], "Plain **bold** text.");
+    assert.equal(copyCheck.plain.store["text/html"], undefined);
+    assert.equal(copyCheck.all.prevented, true);
+    assert.ok(copyCheck.all.store["text/plain"].includes("$\\mathcal{O}(n)$"));
+    assert.ok(copyCheck.all.store["text/plain"].includes("[local](TODO.md)"));
+    assert.ok(copyCheck.all.store["text/plain"].includes("[ext](https://example.com)"));
+    assert.ok(copyCheck.all.store["text/plain"].includes("| `x` | $\\Delta = +1\\%$ |"));
+    assert.ok(copyCheck.all.store["text/plain"].includes("![Preview](/data/results/plot.png)"));
+    assert.equal(copyCheck.all.store["text/html"], undefined);
+
     assert.equal(page.context().pages().length, 1);
     assert.deepEqual(errors, []);
     console.log("Workspace Markdown math, file links, clicks and explicit URLs passed");

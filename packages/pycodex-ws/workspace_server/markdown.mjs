@@ -214,6 +214,7 @@ function renderProtectedMath(root, expressions, log) {
         );
       }
       const mathNode = document.createElement("span");
+      mathNode.dataset.mathSource = expression.delimiter.left + expression.body + expression.delimiter.right;
       if (window.katex?.render || window.renderMathInElement) {
         renderMathNode(window.katex, mathNode, expression);
       } else {
@@ -323,6 +324,7 @@ export function createMarkdownRenderer(log) {
     markdownRenderer.renderer.rules.image = (tokens, index, options, env, renderer) => {
       const token = tokens[index];
       const src = token.attrGet("src");
+      if (src) token.attrSet("data-markdown-src", src);
       if (/^(?:\/(?![/\\])|[a-z]:(?:[\\/]|%5c))/i.test(src) && /\.(?:png|jpe?g|gif|webp)$/i.test(src)) {
         // markdown-it already percent-encoded the path. Escape query delimiters without encoding it twice.
         token.attrSet("src", "api/images?path=" + src.replace(/[&+#]/g, encodeURIComponent));
@@ -334,6 +336,7 @@ export function createMarkdownRenderer(log) {
     markdownRenderer.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
       const token = tokens[index];
       const href = token.attrGet("href");
+      if (href) token.attrSet("data-markdown-href", href);
       const destination = workspaceFilePath(href) || href;
       if (isWorkspaceLink(destination)) {
         token.attrSet("data-workspace-link", destination);
@@ -437,4 +440,253 @@ export function createViewLinkHandlers({getActiveSessionId, openView, showToast}
     }
   }
   return {followMarkdownLink, followCanvasLink};
+}
+
+function closestElement(node, selector) {
+  if (!node) return null;
+  const target = node.nodeType === 1 ? node : node.parentElement;
+  return target && typeof target.closest === "function" ? target.closest(selector) : null;
+}
+
+function extractMathSource(node) {
+  const stored = node.getAttribute && node.getAttribute("data-math-source");
+  if (stored) return stored;
+  const annotation = node.querySelector && node.querySelector('annotation[encoding="application/x-tex"]');
+  const tex = annotation && annotation.textContent ? annotation.textContent.trim() : "";
+  if (!tex) return "";
+  const isDisplay = Boolean(
+    (node.classList && node.classList.contains("katex-display")) ||
+    (node.querySelector && node.querySelector(".katex-display")) ||
+    closestElement(node, ".katex-display")
+  );
+  return isDisplay ? "$$" + tex + "$$" : "$" + tex + "$";
+}
+
+function serializeMarkdownChildren(parent, indent) {
+  let out = "";
+  for (const child of Array.from(parent.childNodes)) {
+    out += serializeMarkdownNode(child, indent);
+  }
+  return out;
+}
+
+function serializeMarkdownTable(table, indent) {
+  const rows = [];
+  for (const tr of Array.from(table.querySelectorAll("tr"))) {
+    const cells = Array.from(tr.children).filter(cell => cell.tagName === "TH" || cell.tagName === "TD");
+    if (!cells.length) continue;
+    rows.push(cells.map(cell =>
+      serializeMarkdownChildren(cell, indent)
+        .replace(/\s*\n\s*/g, " ")
+        .replace(/\|/g, "\\|")
+        .trim()
+    ));
+  }
+  if (!rows.length) return "";
+  const width = Math.max(...rows.map(row => row.length));
+  const normalize = row => Array.from({length: width}, (_, idx) => row[idx] || "");
+  const formatRow = row => "| " + normalize(row).join(" | ") + " |";
+  const lines = [formatRow(rows[0]), "| " + Array(width).fill("---").join(" | ") + " |"];
+  for (let i = 1; i < rows.length; i += 1) {
+    lines.push(formatRow(rows[i]));
+  }
+  return "\n\n" + lines.join("\n") + "\n\n";
+}
+
+function serializeMarkdownNode(node, indent = "") {
+  if (node.nodeType === 3) return node.nodeValue || "";
+  if (node.nodeType !== 1) return "";
+  const tag = node.tagName;
+  if (tag === "BR") return "\n";
+  if (tag === "HR") return "\n\n---\n\n";
+  if (tag === "TABLE") return serializeMarkdownTable(node, indent);
+  if (tag === "PRE") {
+    const code = node.querySelector("code");
+    const langMatch = code && (code.className || "").match(/\blanguage-([\w-]+)\b/);
+    const lang = langMatch ? langMatch[1] : "";
+    const text = (code ? code.textContent : node.textContent || "").replace(/\n$/, "");
+    return "\n\n```" + lang + "\n" + text + "\n```\n\n";
+  }
+  if (tag === "CODE") {
+    const text = node.textContent || "";
+    const fence = text.includes("`") ? "``" : "`";
+    const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
+    return fence + pad + text + pad + fence;
+  }
+  if (tag === "IMG") {
+    const alt = (node.getAttribute("alt") || "").trim();
+    const src = (node.getAttribute("data-markdown-src") || node.getAttribute("src") || "").trim();
+    return src ? "![" + alt + "](" + src + ")" : (alt ? "[image: " + alt + "]" : "");
+  }
+  if (tag === "A") {
+    const text = serializeMarkdownChildren(node, indent).trim();
+    const href = (node.getAttribute("data-markdown-href") || node.getAttribute("href") || "").trim();
+    if (href && href !== "#" && text && text !== href) return "[" + text + "](" + href + ")";
+    return text || (href !== "#" ? href : "");
+  }
+  if (tag === "STRONG" || tag === "B") {
+    const inner = serializeMarkdownChildren(node, indent);
+    return inner.trim() ? "**" + inner + "**" : inner;
+  }
+  if (tag === "EM" || tag === "I") {
+    const inner = serializeMarkdownChildren(node, indent);
+    return inner.trim() ? "*" + inner + "*" : inner;
+  }
+  if (tag === "DEL" || tag === "S") {
+    const inner = serializeMarkdownChildren(node, indent);
+    return inner.trim() ? "~~" + inner + "~~" : inner;
+  }
+  if (/^H[1-6]$/.test(tag)) {
+    const level = Number(tag[1]);
+    return "\n\n" + "#".repeat(level) + " " + serializeMarkdownChildren(node, indent).trim() + "\n\n";
+  }
+  if (tag === "P") {
+    const inner = serializeMarkdownChildren(node, indent).trim();
+    return inner ? "\n\n" + inner + "\n\n" : "";
+  }
+  if (tag === "BLOCKQUOTE") {
+    const inner = serializeMarkdownChildren(node, indent).trim();
+    if (!inner) return "";
+    return "\n\n" + inner.split("\n").map(line => (line ? "> " + line : ">")).join("\n") + "\n\n";
+  }
+  if (tag === "UL" || tag === "OL") {
+    const ordered = tag === "OL";
+    const start = ordered ? Math.max(1, Number(node.getAttribute("start") || 1)) : 1;
+    const lines = [];
+    let index = 0;
+    for (const li of Array.from(node.children)) {
+      if (li.tagName !== "LI") continue;
+      const marker = ordered ? (start + index) + ". " : "- ";
+      const childIndent = indent + " ".repeat(marker.length);
+      index += 1;
+      const parts = [];
+      const nested = [];
+      for (const child of Array.from(li.childNodes)) {
+        if (child.nodeType === 1 && (child.tagName === "UL" || child.tagName === "OL")) {
+          nested.push(serializeMarkdownNode(child, childIndent).trimEnd());
+        } else {
+          parts.push(serializeMarkdownNode(child, indent));
+        }
+      }
+      const head = parts.join("").replace(/\n{2,}/g, "\n").trim();
+      const firstBlock = head
+        .split("\n")
+        .map((line, lineIdx) => (lineIdx === 0 ? indent + marker + line : childIndent + line))
+        .join("\n");
+      lines.push(nested.length ? firstBlock + "\n" + nested.join("\n") : firstBlock);
+    }
+    const block = lines.join("\n");
+    return indent ? block : "\n\n" + block + "\n\n";
+  }
+  return serializeMarkdownChildren(node, indent);
+}
+
+export function prepareMarkdownCopy(container) {
+  const doc = container.ownerDocument;
+  for (const figure of Array.from(container.querySelectorAll(".mermaid-figure"))) {
+    const code = figure.querySelector(".mermaid-source pre code");
+    const pre = doc.createElement("pre");
+    const nextCode = doc.createElement("code");
+    nextCode.className = "language-mermaid";
+    nextCode.textContent = code ? code.textContent : "";
+    pre.appendChild(nextCode);
+    figure.replaceWith(pre);
+  }
+  for (const math of Array.from(container.querySelectorAll("[data-math-source], .katex"))) {
+    if (!container.contains(math)) continue;
+    const source = extractMathSource(math);
+    if (source) math.replaceWith(doc.createTextNode(source));
+  }
+  for (const noise of Array.from(container.querySelectorAll(".message-time, .mermaid-controls, button, script, style"))) {
+    noise.remove();
+  }
+  for (const tr of Array.from(container.querySelectorAll("tr"))) {
+    if (!tr.querySelector("th, td")) tr.remove();
+  }
+  return serializeMarkdownChildren(container, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function coversWholeElement(root, range) {
+  const before = root.ownerDocument.createRange();
+  before.setStart(root, 0);
+  before.setEnd(range.startContainer, range.startOffset);
+  if (before.toString().trim() || before.cloneContents().querySelector("img, svg, hr")) return false;
+  const after = root.ownerDocument.createRange();
+  after.setStart(range.endContainer, range.endOffset);
+  after.setEnd(root, root.childNodes.length);
+  return !after.toString().trim() && !after.cloneContents().querySelector("img, svg, hr");
+}
+
+function wrapPartialFragment(doc, fragment, commonAncestor) {
+  const container = doc.createElement("div");
+  container.appendChild(fragment);
+  const directChildren = Array.from(container.children);
+  if (directChildren.length && directChildren.every(el => el.tagName === "LI")) {
+    const listAncestor = closestElement(commonAncestor, "ul, ol");
+    if (listAncestor) {
+      const list = doc.createElement(listAncestor.tagName.toLowerCase());
+      list.append(...Array.from(container.childNodes));
+      container.replaceChildren(list);
+      return container;
+    }
+  }
+  if (closestElement(commonAncestor, "td, th")) return container;
+  const tableAncestor = closestElement(commonAncestor, "table");
+  if (!tableAncestor || container.querySelector("table")) return container;
+  const table = doc.createElement("table");
+  if (closestElement(commonAncestor, "tr")) {
+    const tbody = doc.createElement("tbody");
+    const tr = doc.createElement("tr");
+    tr.append(...Array.from(container.childNodes));
+    tbody.appendChild(tr);
+    table.appendChild(tbody);
+  } else if (closestElement(commonAncestor, "thead")) {
+    const thead = doc.createElement("thead");
+    thead.append(...Array.from(container.childNodes));
+    table.appendChild(thead);
+  } else if (closestElement(commonAncestor, "tbody")) {
+    const tbody = doc.createElement("tbody");
+    tbody.append(...Array.from(container.childNodes));
+    table.appendChild(tbody);
+  } else {
+    table.append(...Array.from(container.childNodes));
+  }
+  container.replaceChildren(table);
+  return container;
+}
+
+export function installMarkdownCopyHandler(target = document) {
+  target.addEventListener("copy", event => {
+    if (!event.clipboardData) return;
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
+    const range = selection.getRangeAt(0);
+    const markdownRoot = closestElement(range.commonAncestorContainer, ".markdown, .snapshot-markdown");
+    if (!markdownRoot && !closestElement(range.commonAncestorContainer, "#log")) return;
+    // Keep selections strictly inside a single <pre> block verbatim so code indentation stays intact.
+    if (closestElement(range.commonAncestorContainer, "pre")) return;
+    const expanded = range.cloneRange();
+    const startMath = closestElement(expanded.startContainer, "[data-math-source], .katex");
+    if (startMath) expanded.setStartBefore(startMath);
+    const endMath = closestElement(expanded.endContainer, "[data-math-source], .katex");
+    if (endMath) expanded.setEndAfter(endMath);
+    if (markdownRoot) {
+      const entry = markdownRoot.parentElement;
+      if (entry && typeof entry.renderedSource === "string" && coversWholeElement(markdownRoot, expanded)) {
+        event.preventDefault();
+        event.clipboardData.setData("text/plain", entry.renderedSource);
+        return;
+      }
+    }
+    const fragment = expanded.cloneContents();
+    if (!markdownRoot && !fragment.querySelector(".markdown")) return;
+    const container = wrapPartialFragment(document, fragment, expanded.commonAncestorContainer);
+    const text = prepareMarkdownCopy(container);
+    if (!text) return;
+    event.preventDefault();
+    event.clipboardData.setData("text/plain", text);
+  });
 }
