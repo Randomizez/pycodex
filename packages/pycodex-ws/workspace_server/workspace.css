@@ -1364,6 +1364,7 @@ body[data-access-role="visitor"] .session-banner[data-admin-only="true"] { displ
 .markdown ol:last-child,
 .markdown pre:last-child,
 .markdown table:last-child,
+.markdown .table-wrap:last-child,
 .markdown .katex-display:last-child { margin-bottom: 0; }
 .markdown ul,
 .markdown ol { margin: 0 0 8px 18px; padding: 0; }
@@ -1383,12 +1384,29 @@ body[data-access-role="visitor"] .session-banner[data-admin-only="true"] { displ
   background: transparent;
   font-size: 12px;
 }
+.markdown .table-wrap {
+  max-width: 100%;
+  margin: 0 0 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
 .markdown table {
   width: 100%;
   margin: 0 0 12px;
   border-collapse: collapse;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+}
+.markdown .table-wrap > table { margin: 0; }
+.markdown .table-wrap > table:has(tr > :nth-child(5)) {
+  width: max-content;
+  min-width: 100%;
+}
+.markdown .table-wrap > table:has(tr > :nth-child(5)) :is(th, td) {
+  max-width: 260px;
 }
 .markdown th,
 .markdown td {
@@ -1410,6 +1428,7 @@ body[data-access-role="visitor"] .session-banner[data-admin-only="true"] { displ
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
+  word-break: keep-all;
 }
 .markdown tbody tr:last-child td { border-bottom-color: transparent; }
 .markdown a { color: var(--info); text-decoration: none; }

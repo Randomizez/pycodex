@@ -362,6 +362,14 @@ export function createMarkdownRenderer(log) {
       ADD_ATTR: ["target", "rel"],
     });
     renderProtectedMath(root, protectedMath.expressions, log);
+    const doc = root.ownerDocument || document;
+    root.querySelectorAll("table").forEach((table) => {
+      if (table.parentElement?.classList.contains("table-wrap")) return;
+      const wrap = doc.createElement("div");
+      wrap.className = "table-wrap";
+      table.replaceWith(wrap);
+      wrap.appendChild(table);
+    });
     root.querySelectorAll("a").forEach((anchor) => {
       const link = anchor.getAttribute("data-workspace-link");
       if (isWorkspaceLink(link)) {

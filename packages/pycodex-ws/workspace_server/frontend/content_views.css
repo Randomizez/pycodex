@@ -238,7 +238,8 @@
 .transcript-output > summary { padding: 3px 8px; border-top: 1px solid var(--line); background: var(--transcript-tint); color: var(--muted); font-size: 11px; }
 .transcript-note { margin: 4px 8px; color: var(--muted); }
 .transcript-body.markdown { padding: 4px 8px 6px; font: inherit; overflow-wrap: anywhere; }
-.transcript-body.markdown :is(p, ul, ol, blockquote, pre, table) { margin-top: 4px; margin-bottom: 4px; }
+.transcript-body.markdown :is(p, ul, ol, blockquote, pre, table, .table-wrap) { margin-top: 4px; margin-bottom: 4px; }
+.transcript-body.markdown .table-wrap > table { margin: 0; }
 .transcript-body.markdown :is(h1, h2, h3, h4, h5, h6) { margin: 6px 0 4px; font-size: 13px; line-height: 18px; }
 .transcript-body.markdown pre { padding: 6px 8px; font-size: 12px; line-height: 18px; }
 .transcript-body.markdown > :first-child { margin-top: 0; }

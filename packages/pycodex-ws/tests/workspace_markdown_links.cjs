@@ -235,6 +235,7 @@ const {chromium} = require("playwright");
     assert.ok(copyCheck.all.store["text/plain"].includes("| `x` | $\\Delta = +1\\%$ |"));
     assert.ok(copyCheck.all.store["text/plain"].includes("![Preview](/data/results/plot.png)"));
     assert.equal(copyCheck.all.store["text/html"], undefined);
+    assert.equal(await page.locator(".text.markdown .table-wrap > table").count(), 1);
 
     assert.equal(page.context().pages().length, 1);
     assert.deepEqual(errors, []);
