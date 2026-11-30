@@ -801,6 +801,32 @@ def _read_session_response(
     return _sessions_response(manager, request)
 
 
+_NEW_SESSION_FIELDS = frozenset({"title", "prompt", "profile", "name", "trigger"})
+_MESSAGE_FIELDS = frozenset({"session_id", "prompt", "sender", "name", "trigger"})
+_ANSWER_FIELDS = frozenset({"session_id", "request_id", "answer", "name"})
+_WS_SEND_FIELDS = _MESSAGE_FIELDS | frozenset({"type", "action"})
+_WS_ANSWER_FIELDS = _ANSWER_FIELDS | frozenset({"type", "action"})
+_PROMPT_ALIAS_HINTS = frozenset({"message", "text", "content"})
+
+
+def _reject_unknown_fields(payload, allowed, hint=""):
+    unknown = sorted(set(payload) - allowed)
+    if unknown:
+        detail = "unexpected field(s): " + ", ".join(unknown)
+        if hint:
+            detail += "; " + hint
+        raise HTTPException(status_code=422, detail=detail)
+
+
+def _optional_string(payload, key, default=""):
+    value = payload.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise HTTPException(status_code=422, detail="{0} must be a string".format(key))
+    return value
+
+
 def _user_message_name(payload):
     name = payload.get("name", "user")
     if not isinstance(name, str):
@@ -815,10 +841,49 @@ def _trigger_flag(payload):
     return trigger
 
 
+def _parse_message_payload(payload, allowed=_MESSAGE_FIELDS):
+    unknown = sorted(set(payload) - allowed)
+    if "prompt" not in payload:
+        detail = "missing required string field 'prompt'"
+        if unknown:
+            detail += " (unexpected field(s): {0}; use 'prompt' instead)".format(
+                ", ".join(unknown)
+            )
+        raise HTTPException(status_code=422, detail=detail)
+    if unknown:
+        raise HTTPException(
+            status_code=422,
+            detail="unexpected field(s): " + ", ".join(unknown),
+        )
+    prompt = payload["prompt"]
+    if not isinstance(prompt, str):
+        raise HTTPException(status_code=422, detail="prompt must be a string")
+    session_id = _optional_string(payload, "session_id", "")
+    sender = _optional_string(payload, "sender", "web") or "web"
+    name = _user_message_name(payload)
+    trigger = _trigger_flag(payload)
+    return session_id, prompt, sender, name, trigger
+
+
+def _parse_answer_payload(payload, allowed=_ANSWER_FIELDS):
+    _reject_unknown_fields(payload, allowed)
+    if "request_id" not in payload:
+        raise HTTPException(status_code=422, detail="missing required field 'request_id'")
+    session_id = _optional_string(payload, "session_id", "")
+    _user_message_name(payload)
+    return session_id, payload["request_id"], payload.get("answer")
+
+
 async def _new_session_response(
     manager: "WorkspaceSessionManager", request: Request,
 ) -> JSONResponse:
     payload = await _json_object_body(request) if await request.body() else {}
+    hint = (
+        "use 'prompt' for initial message"
+        if "prompt" not in payload and (set(payload) & _PROMPT_ALIAS_HINTS)
+        else ""
+    )
+    _reject_unknown_fields(payload, _NEW_SESSION_FIELDS, hint=hint)
     title = payload.get("title", "")
     prompt = payload.get("prompt", "")
     profile = payload.get("profile")
@@ -949,19 +1014,22 @@ async def _message_response(
     manager: "WorkspaceSessionManager",
     payload: "typing.Dict[str, object]",
 ) -> JSONResponse:
-    session_id = str(payload.get("session_id") or "")
-    name = _user_message_name(payload)
-    try:
-        link = manager.get(session_id or None)
-    except KeyError:
-        raise HTTPException(status_code=404, detail="session not found")
     if "request_id" in payload:
-        result = await link.answer_input(payload["request_id"], payload.get("answer"))
+        session_id, request_id, answer = _parse_answer_payload(payload)
+        try:
+            link = manager.get(session_id or None)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="session not found")
+        result = await link.answer_input(request_id, answer)
     else:
-        trigger = _trigger_flag(payload)
+        session_id, prompt, sender, name, trigger = _parse_message_payload(payload)
+        try:
+            link = manager.get(session_id or None)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="session not found")
         result = await link.submit(
-            str(payload.get("prompt") or ""),
-            sender=str(payload.get("sender") or "web"),
+            prompt,
+            sender=sender,
             name=name,
             trigger=trigger,
         )
@@ -1008,6 +1076,9 @@ async def _websocket_session_handler(
             except ValueError:
                 await websocket.send_json({"type": "error", "error": "invalid json"})
                 continue
+            if not isinstance(payload, dict):
+                await websocket.send_json({"type": "error", "error": "expected a JSON object"})
+                continue
             action = str(payload.get("type") or payload.get("action") or "")
             if action in {"send", "answer"}:
                 if agent_id is not None:
@@ -1015,7 +1086,27 @@ async def _websocket_session_handler(
                         "type": "error", "error": "child-agent subscriptions are read-only",
                     })
                     continue
-                target_session_id = str(payload.get("session_id") or session_id or "")
+                if action == "answer":
+                    try:
+                        payload_session_id, request_id, answer = _parse_answer_payload(
+                            payload, allowed=_WS_ANSWER_FIELDS,
+                        )
+                    except HTTPException as error:
+                        await websocket.send_json({
+                            "type": "send_result", "result": {"ok": False, "error": error.detail},
+                        })
+                        continue
+                else:
+                    try:
+                        payload_session_id, prompt, sender_name, name, trigger = (
+                            _parse_message_payload(payload, allowed=_WS_SEND_FIELDS)
+                        )
+                    except HTTPException as error:
+                        await websocket.send_json({
+                            "type": "send_result", "result": {"ok": False, "error": error.detail},
+                        })
+                        continue
+                target_session_id = payload_session_id or session_id or ""
                 try:
                     target_link = manager.get(target_session_id or None)
                 except KeyError:
@@ -1024,22 +1115,11 @@ async def _websocket_session_handler(
                     )
                     continue
                 if action == "answer":
-                    result = await target_link.answer_input(
-                        payload.get("request_id"),
-                        payload.get("answer"),
-                    )
+                    result = await target_link.answer_input(request_id, answer)
                 else:
-                    try:
-                        name = _user_message_name(payload)
-                        trigger = _trigger_flag(payload)
-                    except HTTPException as error:
-                        await websocket.send_json({
-                            "type": "send_result", "result": {"ok": False, "error": error.detail},
-                        })
-                        continue
                     result = await target_link.submit(
-                        str(payload.get("prompt") or ""),
-                        sender=str(payload.get("sender") or "web"),
+                        prompt,
+                        sender=sender_name,
                         name=name,
                         trigger=trigger,
                     )

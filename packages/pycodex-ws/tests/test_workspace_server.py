@@ -255,6 +255,77 @@ def test_session_endpoints_reject_non_boolean_trigger(value):
         assert browser.get("/api/sessions").json()["sessions"] == before
 
 
+def test_message_and_session_endpoints_reject_missing_prompt_and_unknown_fields():
+    model = ScriptedModelClient([])
+    with TestClient(create_app(lambda: make_session(model), None)) as browser:
+        before = browser.get("/api/sessions").json()["sessions"]
+        session_id = before[0]["id"]
+
+        # Common multi-agent key mismatch: 'message' instead of 'prompt' must fail loudly (422), not 200.
+        mismatch = browser.post(
+            "/api/session/message",
+            json={"session_id": session_id, "name": "reviewer", "message": "hello"},
+        )
+        assert mismatch.status_code == 422
+        detail = mismatch.json()["detail"]
+        assert "prompt" in detail and "message" in detail
+
+        # Omitting prompt altogether or passing non-string / extra keys returns 422.
+        for bad_payload, expected in [
+            ({}, "prompt"),
+            ({"session_id": session_id}, "prompt"),
+            ({"session_id": session_id, "text": "hello"}, "text"),
+            ({"session_id": session_id, "prompt": "hi", "message": "dup"}, "message"),
+            ({"session_id": session_id, "prompt": None}, "prompt must be a string"),
+            ({"session_id": session_id, "prompt": 123}, "prompt must be a string"),
+            ({"session_id": 123, "prompt": "hi"}, "session_id must be a string"),
+            ({"session_id": session_id, "prompt": "hi", "sender": 42}, "sender must be a string"),
+            ({"request_id": "req-1", "answer": "yes", "prompt": "mixed"}, "prompt"),
+        ]:
+            resp = browser.post("/api/session/message", json=bad_payload)
+            assert resp.status_code == 422, bad_payload
+            assert expected in resp.json()["detail"]
+
+        # Explicit empty string prompt remains allowed (e.g. browser Enter answering an input request).
+        explicit_empty = browser.post(
+            "/api/session/message", json={"session_id": session_id, "prompt": ""},
+        )
+        assert explicit_empty.status_code == 200
+
+        # POST /api/sessions rejects unknown keys like 'message' without creating a session.
+        create_mismatch = browser.post(
+            "/api/sessions", json={"title": "Worker", "message": "start"},
+        )
+        assert create_mismatch.status_code == 422
+        assert "message" in create_mismatch.json()["detail"]
+        assert "prompt" in create_mismatch.json()["detail"]
+        assert browser.post("/api/sessions", json={"extra": 1}).status_code == 422
+        assert browser.get("/api/sessions").json()["sessions"] == before
+
+        # WebSocket send/answer enforce the same validation without closing the connection.
+        with browser.websocket_connect("/ws/session?session_id=" + session_id) as ws:
+            ws.receive_json()
+            for ws_payload, expected in [
+                ({"type": "send", "message": "hello"}, "prompt"),
+                ({"type": "send"}, "prompt"),
+                ({"type": "send", "prompt": 99}, "prompt must be a string"),
+                ({"type": "send", "prompt": "hi", "message": "dup"}, "message"),
+                ({"type": "answer", "answer": "yes"}, "request_id"),
+                ({"type": "answer", "request_id": "r1", "extra": 1}, "extra"),
+            ]:
+                ws.send_json(ws_payload)
+                while True:
+                    msg = ws.receive_json()
+                    if msg.get("type") == "send_result":
+                        assert msg["result"]["ok"] is False
+                        assert expected in msg["result"]["error"]
+                        break
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
+
+        assert model.call_count == 0
+
+
 @pytest.mark.parametrize("multi", [False, True])
 @pytest.mark.parametrize("password", [None, "workspace-test-password"])
 def test_runtime_info_uses_current_identity_and_local_frontend_api(tmp_path, multi, password):

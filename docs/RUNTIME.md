@@ -757,7 +757,7 @@ keeping the selected session in the last slot when needed and reporting overall
 `workspace_running`; without `session_id`, it selects the most recent session.
 `POST api/sessions` creates a session with optional string fields `title` and
 `prompt`, optional `profile` and `name`, and optional boolean `trigger`
-(default `true`). Title and prompt default to an empty
+(default `true`); invalid field types or unknown fields return HTTP 422. Title and prompt default to an empty
 string; requests with no body still create an empty session. An omitted or null
 profile uses the launch `--profile`, then the current top-level config `profile`, then
 the base config. Unknown

@@ -113,7 +113,7 @@ prompt are strings and default to empty. Profile is a string name (local profile
 `peer:<node_id>`, `peer:<node_id>@base` or `peer:<node_id>:<profile>` for an online router peer);
 omission or `null` uses the current server default, and `peer:<node_id>` resolves and pins the
 peer's current default (`peer:<node_id>:<profile>` or `peer:<node_id>@base`) at creation time. An
-unknown or removed name returns HTTP 400; an invalid field type returns HTTP 422. An empty body still creates a default session.
+unknown or removed name returns HTTP 400; invalid field types or unknown fields (such as `message`) return HTTP 422. An empty body still creates a default session.
 The selected profile configures both the model and Agent instructions; CLI
 overrides still apply. A nonempty prompt is submitted through Runtime.
 `name` and `trigger` (boolean, default `true`) follow the message contract below:
@@ -295,6 +295,10 @@ direct local HTTP), keeping passwords, cookies and router keys out of
 {"session_id":"<target>","prompt":"Review this change","name":"reviewer","trigger":false}
 ```
 
+Unless answering a pending input request (`request_id`, with optional `answer`,
+`session_id` and `name`), `prompt` is a required string field; omitting `prompt`,
+passing invalid field types, or supplying unexpected fields (such as `message`)
+returns HTTP 422 with an explicit error instead of submitting an empty message.
 `name` is a string and defaults to `"user"` when omitted. Strings are preserved
 as supplied, including empty strings. `null` and other non-string values return
 HTTP 422. `trigger` is a boolean and defaults to `true`; non-boolean values return
@@ -303,8 +307,8 @@ a `UserMessage` (bypassing slash-command parsing and pending input requests) to
 the Runtime mailbox with `kind: "message"`, without starting or interrupting a
 turn and without creating a rollout file while idle; it is committed with the
 next turn or sampling boundary.
-WebSocket `send` accepts the same `name` and `trigger` fields; invalid types return
-a failed `send_result` without closing the connection. Names apply to user messages
+WebSocket `send` and `answer` enforce the same field and type validation; invalid
+payloads return a failed `send_result` without closing the connection. Names apply to user messages
 from ordinary input, `trigger: false` delivery and `/queue`, including merged batches.
 They do not apply to slash-command results, empty input or input-request answers.
 
