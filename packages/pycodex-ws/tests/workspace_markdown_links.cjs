@@ -42,6 +42,13 @@ const {chromium} = require("playwright");
       "Ordinary text. ".repeat(15000),
       String.raw`Escaped \$price and \(unclosed math`,
       "`$inline code$`\n```python\nvalue = '$fenced code$'\n```",
+      "~~~bash\necho $HOME $PATH\n~~~",
+      "```bash\necho $HOME\necho $PATH",
+      "约 $49.99/季 或 $169.99/年，范围 $3.5–$5/月，含首月 $3。",
+      "Hi, do you have Ultra Mobile PayGo $3 per month SIM card kit ($13)?",
+      "| Plan | Price |\n| --- | --- |\n| Basic | **$5 / 月** |\n| Pro | **$7 / 月** |",
+      "成本约 $5，运行 `a=$HOME` 即可。",
+      "Copy $HOME/file to $TMPDIR/out",
     ]) {
       const result = await page.evaluate(text => linkFixture.protectMath(text), text);
       assert.equal(result.source, text);
@@ -52,6 +59,10 @@ const {chromium} = require("playwright");
     assert.deepEqual(formulas.expressions.map(item => item.body), ["a_b", "c_d", "e_f", "g_h"]);
     assert.deepEqual(formulas.expressions.map(item => item.delimiter.display), [false, true, false, true]);
     assert.equal(formulas.source, "Before \uE000math0\uE001 then \uE000math1\uE001 and \uE000math2\uE001 plus \uE000math3\uE001 after.");
+    const mixedCurrencyAndMath = await page.evaluate(() => linkFixture.protectMath(
+      String.raw`成本$5，复杂度是$O(n)$，设$x=1$且$\text{总和} = 2$。`));
+    assert.deepEqual(mixedCurrencyAndMath.expressions.map(item => item.body), ["O(n)", "x=1", String.raw`\text{总和} = 2`]);
+    assert.equal(mixedCurrencyAndMath.source, "成本$5，复杂度是\uE000math0\uE001，设\uE000math1\uE001且\uE000math2\uE001。");
     const workspaceLinks = [
       "TODO.md", "./TODO.md", "/data/project/TODO.md", "TODO.md#L2", "TODO.md:2",
       "/data/project/index.html#leo-benchmarks", "report.htm#results",

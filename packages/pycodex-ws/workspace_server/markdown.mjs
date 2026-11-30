@@ -44,6 +44,14 @@ function loadKatex() {
 
 function renderMathNode(katex, node, {delimiter, body}) {
   if (katex?.render) {
+    if (delimiter.left === "$") {
+      try {
+        katex.render(body, node, {displayMode: false, throwOnError: true, trust: false});
+      } catch {
+        node.textContent = delimiter.left + body + delimiter.right;
+      }
+      return;
+    }
     katex.render(body, node, {displayMode: delimiter.display, throwOnError: false, trust: false});
   } else if (window.renderMathInElement) {
     node.textContent = delimiter.left + body + delimiter.right;
@@ -102,19 +110,112 @@ function countBackticks(source, index) {
   return count;
 }
 
+const textCommandPattern = /\\(?:text|mathrm|mathbf|mathit|mathsf|mathtt|operatorname|mbox|hbox|textbf|textit)\s*\{[^{}]*\}/g;
+const cjkPunctuationPattern = /[，。；：！？（）【】《》、]/;
+const cjkCharPattern = /[\u4e00-\u9fff]/;
+
+function isLikelyInlineMath(body) {
+  const stripped = body.replace(textCommandPattern, "");
+  if (cjkPunctuationPattern.test(stripped)) return false;
+  if (cjkCharPattern.test(stripped) && !/[\\=<>^_]/.test(stripped)) return false;
+  return true;
+}
+
+function matchFenceStart(source, index) {
+  if (index > 0 && source[index - 1] !== "\n") return null;
+  let cursor = index;
+  while (cursor < source.length && (source[cursor] === " " || source[cursor] === "\t")) {
+    cursor += 1;
+  }
+  const marker = source[cursor];
+  if (marker !== "`" && marker !== "~") return null;
+  let count = 0;
+  while (source[cursor + count] === marker) count += 1;
+  if (count < 3) return null;
+  let lineEnd = source.indexOf("\n", cursor + count);
+  if (lineEnd < 0) lineEnd = source.length;
+  // CommonMark: backtick fence info strings cannot contain backticks.
+  if (marker === "`" && source.slice(cursor + count, lineEnd).includes("`")) return null;
+  return {marker, count, lineEnd};
+}
+
+function findFenceClose(source, fence) {
+  let lineStart = fence.lineEnd < source.length ? fence.lineEnd + 1 : source.length;
+  while (lineStart < source.length) {
+    let lineEnd = source.indexOf("\n", lineStart);
+    if (lineEnd < 0) lineEnd = source.length;
+    let cursor = lineStart;
+    while (cursor < lineEnd && (source[cursor] === " " || source[cursor] === "\t")) {
+      cursor += 1;
+    }
+    let count = 0;
+    while (cursor + count < lineEnd && source[cursor + count] === fence.marker) {
+      count += 1;
+    }
+    if (count >= fence.count) {
+      let tail = cursor + count;
+      while (tail < lineEnd && (source[tail] === " " || source[tail] === "\t" || source[tail] === "\r")) {
+        tail += 1;
+      }
+      if (tail === lineEnd) {
+        return lineEnd < source.length ? lineEnd + 1 : lineEnd;
+      }
+    }
+    lineStart = lineEnd < source.length ? lineEnd + 1 : source.length;
+  }
+  return source.length;
+}
+
+function findCodeSpanEnd(source, start, tickCount) {
+  let cursor = start + tickCount;
+  while (cursor < source.length) {
+    const next = source.indexOf("`", cursor);
+    if (next < 0) return -1;
+    const run = countBackticks(source, next);
+    if (run === tickCount) return next + run;
+    cursor = next + run;
+  }
+  return -1;
+}
+
+function findInlineDollarEnd(source, start) {
+  if (start > 0 && source[start - 1] === "$") return -1;
+  const first = source[start + 1];
+  if (!first || first === "$" || /\s/.test(first)) return -1;
+  let pos = start + 1;
+  while (pos < source.length) {
+    const ch = source[pos];
+    if (ch === "\n" || ch === "\r" || ch === "`") return -1;
+    if (ch === "\\") {
+      if (pos + 1 < source.length && source[pos + 1] !== "\n" && source[pos + 1] !== "\r") {
+        pos += 2;
+        continue;
+      }
+      return -1;
+    }
+    if (ch === "$") {
+      if (source[pos + 1] === "$") return -1;
+      if (pos === start + 1 || /\s/.test(source[pos - 1])) return -1;
+      if (/[0-9]/.test(source[pos + 1] || "")) return -1;
+      const body = source.slice(start + 1, pos);
+      return isLikelyInlineMath(body) ? pos : -1;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
 function findMathEnd(source, start, delimiter) {
+  if (delimiter.left === "$") return findInlineDollarEnd(source, start);
+  if (delimiter.left === "$$" && start > 0 && source[start - 1] === "$") return -1;
   let searchFrom = start + delimiter.left.length;
   while (searchFrom < source.length) {
     const end = source.indexOf(delimiter.right, searchFrom);
     if (end < 0) return -1;
     if (!isEscapedAt(source, end)) {
-      if (
-        delimiter.left === "$" &&
-        (source[end - 1] === "$" || source[end + 1] === "$")
-      ) {
-        searchFrom = end + delimiter.right.length;
-        continue;
-      }
+      const between = source.slice(start + delimiter.left.length, end);
+      if (/(?:^|\n)[ \t]*(?:`{3,}|~{3,})/.test(between)) return -1;
+      if (!delimiter.display && /\r?\n[ \t]*\r?\n/.test(between)) return -1;
       return end;
     }
     searchFrom = end + delimiter.right.length;
@@ -127,16 +228,25 @@ export function protectMath(source) {
   let protectedSource = "";
   let index = 0;
   while (index < source.length) {
+    const fence = matchFenceStart(source, index);
+    if (fence) {
+      const end = findFenceClose(source, fence);
+      protectedSource += source.slice(index, end);
+      index = end;
+      continue;
+    }
+
     if (source[index] === "`") {
       const tickCount = countBackticks(source, index);
-      const fence = "`".repeat(tickCount);
-      const close = source.indexOf(fence, index + tickCount);
-      if (close >= 0) {
-        const end = close + tickCount;
+      const end = findCodeSpanEnd(source, index, tickCount);
+      if (end >= 0) {
         protectedSource += source.slice(index, end);
         index = end;
         continue;
       }
+      protectedSource += source.slice(index, index + tickCount);
+      index += tickCount;
+      continue;
     }
 
     let matched = null;
