@@ -2056,7 +2056,35 @@ async def test_in_process_reload_with_legacy_v072_router_client_enables_peer_pro
 
 
 async def test_rank_direct_candidates_orders_loopback_subnet_and_overlay():
-    from pycodex_router.direct import rank_direct_candidates
+    from pycodex_router.direct import (
+        DIRECT_PORT_CANDIDATES,
+        _bind_direct_socket,
+        rank_direct_candidates,
+    )
+
+    assert 6000 not in DIRECT_PORT_CANDIDATES
+    assert 6007 not in DIRECT_PORT_CANDIDATES
+    assert min(DIRECT_PORT_CANDIDATES) == 6001
+    assert max(DIRECT_PORT_CANDIDATES) == 6016
+
+    s1 = _bind_direct_socket()
+    assert s1 is not None
+    try:
+        assert s1.getsockname()[1] in DIRECT_PORT_CANDIDATES
+        busy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        try:
+            fallback = _bind_direct_socket((busy.getsockname()[1],))
+            assert fallback is not None
+            try:
+                assert fallback.getsockname()[1] != busy.getsockname()[1]
+            finally:
+                fallback.close()
+        finally:
+            busy.close()
+    finally:
+        s1.close()
 
     grant = {"port": 42000, "addrs": ["8.8.4.4", "100.101.2.3", "10.20.30.99"]}
     assert rank_direct_candidates(grant, ["10.20.30.5"], own_port=41000) == [

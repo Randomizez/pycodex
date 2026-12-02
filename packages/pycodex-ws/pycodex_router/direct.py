@@ -27,6 +27,27 @@ from .protocol import (
 )
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+DIRECT_PORT_CANDIDATES = tuple(p for p in range(6001, 6017) if p != 6007)
+
+
+def _bind_direct_socket(port_candidates=DIRECT_PORT_CANDIDATES):
+    candidates = list(port_candidates)
+    secrets.SystemRandom().shuffle(candidates)
+    candidates.append(0)
+    for port in candidates:
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("0.0.0.0", port))
+            return sock
+        except OSError:
+            if sock is not None:
+                sock.close()
+    return None
 
 
 def discover_local_ips(control_url=None):
@@ -138,29 +159,26 @@ class _DirectPeerRuntime:
             self.local_ips = await self.loop.run_in_executor(
                 None, discover_local_ips, getattr(self.client, "control_url", None)
             )
-            sock = None
-            try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                sock.bind(("0.0.0.0", 0))
-                port = int(sock.getsockname()[1])
-                self.server = await serve(
-                    self._handle_inbound,
-                    sock=sock,
-                    process_request=self._check_handshake,
-                    extra_headers=self._ack_headers,
-                    open_timeout=5,
-                    close_timeout=2,
-                    ping_interval=20,
-                    ping_timeout=20,
-                    max_size=32 * 1024 * 1024,
-                    max_queue=4,
-                    compression=None,
-                )
-                self.listen_ports = (port,)
-                self.direct_info = {"port": port, "addrs": self.local_ips}
-            except OSError:
-                if sock is not None:
+            sock = _bind_direct_socket()
+            if sock is not None:
+                try:
+                    port = int(sock.getsockname()[1])
+                    self.server = await serve(
+                        self._handle_inbound,
+                        sock=sock,
+                        process_request=self._check_handshake,
+                        extra_headers=self._ack_headers,
+                        open_timeout=5,
+                        close_timeout=2,
+                        ping_interval=20,
+                        ping_timeout=20,
+                        max_size=32 * 1024 * 1024,
+                        max_queue=4,
+                        compression=None,
+                    )
+                    self.listen_ports = (port,)
+                    self.direct_info = {"port": port, "addrs": self.local_ips}
+                except OSError:
                     sock.close()
             self.client.direct_ports = self.listen_ports
             if isinstance(getattr(self.client, "_channels", None), set):

@@ -873,7 +873,9 @@ key while preserving the alias and its position.
 persists a `0600` 64-hex key file), maintains pre-warmed standby `/tunnel/data`
 channels (falling back cleanly if the router closes standby with `1008`),
 pools `WebSocket /tunnel/peer` connections, and binds an automatic local
-`/tunnel/peer-direct` WebSocket shortcut listener. `/tunnel/peer` on the router
+`/tunnel/peer-direct` WebSocket shortcut listener (preferring a free port in
+`6001–6016` excluding `6007` so a `6000–6016` firewall range covers all pycodex
+ports, and falling back to an OS-assigned port when all are busy). `/tunnel/peer` on the router
 authenticates the caller with the tunnel registration key plus an active
 verified device's `identity_key` and supports persistent connection reuse across
 `"peers"` (verified online peer `{id, name, alias}` in saved alias order, excluding the
