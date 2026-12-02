@@ -2055,3 +2055,243 @@ async def test_gemini_request_gzip_compression_and_fallback(
             assert srv_off.request_encodings == [""]
         finally:
             await session_off.close()
+
+
+@pytest.mark.asyncio
+async def test_claude_opus_models_wire_and_background_task(
+    tmp_path: "Path",
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    from pyagy.gemini_wire import SKIP_THOUGHT_SIGNATURE_VALIDATOR, build_agy_gemini_request
+    from pyagy.models import OFFICIAL_CLAUDE_MODELS
+    from pyagy.task_manager import format_background_task_started
+
+    # 1. Model & alias resolution + 128K output + 1M window (500K default auto-compact)
+    assert len(OFFICIAL_MODELS) == 25
+    assert len(OFFICIAL_CLAUDE_MODELS) == 6
+    for slug, expected_display in OFFICIAL_CLAUDE_MODELS:
+        spec = resolve_agy_model(slug)
+        assert spec.api_model == slug
+        assert spec.display_name == expected_display
+        assert spec.max_output_tokens == 128000
+        assert spec.auto_compact_threshold == 500000
+        assert spec.resolve_auto_compact_threshold("80%") == 800000
+        gen_cfg = spec.generation_config()
+        assert gen_cfg["maxOutputTokens"] == 128000
+        assert "thinkingBudget" not in gen_cfg["thinkingConfig"]
+        assert gen_cfg["thinkingConfig"]["includeThoughts"] is True
+        assert gen_cfg["thinkingConfig"]["thinkingLevel"] in ("HIGH", "MEDIUM", "LOW")
+
+    assert resolve_agy_model("opus").api_model == "claude-opus-5-5-high"
+    assert resolve_agy_model("opus", config_effort="low").api_model == "claude-opus-5-5-low"
+    assert resolve_agy_model("claude-opus-5.5-medium").api_model == "claude-opus-5-5-medium"
+    assert resolve_agy_model("claude-opus-5-5", explicit_effort="xhigh").api_model == "claude-opus-5-5-high"
+    assert resolve_agy_model("claude-opus-5-5-max").api_model == "claude-opus-5-5-high"
+    assert resolve_subagent_model("inherit", "claude-opus-5-5-high") == "claude-opus-5-5-high"
+
+    # 2. Background task formatting omits action guidance on Claude models
+    bg_claude = format_background_task_started(
+        task_id="cid/task-1",
+        log_path=tmp_path / "t1.log",
+        api_model="claude-opus-5-5-high",
+    )
+    assert "YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS" not in bg_claude
+    bg_gemini = format_background_task_started(
+        task_id="cid/task-2",
+        log_path=tmp_path / "t2.log",
+        api_model="gemini-4-carbon-high",
+    )
+    assert "YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS" in bg_gemini
+
+    # 3. build_agy_gemini_request with Claude signature_delta (tool turn, text+tool turn, text turn, unsigned fallback)
+    api_m, wire_body = build_agy_gemini_request(
+        {
+            "model": "claude-opus-5-5-high",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "go"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_01",
+                            "type": "function",
+                            "function": {"name": "run_command", "arguments": '{"CommandLine":"echo ok"}'},
+                        }
+                    ],
+                    "provider_data": [
+                        {"provider": "gemini", "part": {"thought": True, "text": "Thinking step 1."}},
+                        {"provider": "gemini", "part": {"thought": True, "text": "", "thoughtSignature": "c2lnX2RlbHRh"}},
+                        {
+                            "provider": "gemini",
+                            "call_id": "toolu_01",
+                            "part": {"functionCall": {"id": "toolu_01", "name": "run_command", "args": {"CommandLine": "echo ok"}}},
+                        },
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "toolu_01", "content": "ok"},
+                {
+                    "role": "assistant",
+                    "content": "Done!",
+                    "provider_data": [
+                        {"provider": "gemini", "part": {"thought": True, "text": "Final thought."}},
+                        {"provider": "gemini", "part": {"thought": True, "text": "", "thoughtSignature": "c2lnX2ZpbmFs"}},
+                        {"provider": "gemini", "part": {"text": "Done!"}},
+                    ],
+                },
+                {"role": "user", "content": "next"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning": "fallback reasoning",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_02",
+                            "type": "function",
+                            "function": {"name": "manage_task", "arguments": '{"Action":"list"}'},
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    assert api_m == "claude-opus-5-5-high"
+    c_list = wire_body["contents"]
+    # Tool-only assistant turn: thought unsigned + thoughtSignature lifted to fc_parts[0]
+    assert c_list[1] == {
+        "role": "model",
+        "parts": [
+            {"text": "Thinking step 1.", "thought": True},
+            {
+                "functionCall": {"args": {"CommandLine": "echo ok"}, "id": "toolu_01", "name": "run_command"},
+                "thoughtSignature": "c2lnX2RlbHRh",
+            },
+        ],
+    }
+    # Tool response outer role is "user" on Claude
+    assert c_list[2]["role"] == "user"
+    assert c_list[2]["parts"][0]["functionResponse"]["id"] == "toolu_01"
+    # Text-only assistant turn: thought unsigned + thoughtSignature lifted to text part
+    assert c_list[3] == {
+        "role": "model",
+        "parts": [
+            {"text": "Final thought.", "thought": True},
+            {"text": "Done!", "thoughtSignature": "c2lnX2ZpbmFs"},
+        ],
+    }
+    # Unsigned fallback assistant turn: NO SKIP_THOUGHT_SIGNATURE_VALIDATOR on Claude
+    assert SKIP_THOUGHT_SIGNATURE_VALIDATOR not in json.dumps(c_list[5])
+
+    # 4. End-to-end session on claude-opus-5-5-high: <USER_SETTINGS_CHANGE> & multi-turn subagent signature round-trip
+    monkeypatch.setenv("PYAGY_UNIT_API_KEY", "dummy")
+    seen_paths: "typing.List[str]" = []
+    seen_bodies: "typing.List[typing.Dict[str, object]]" = []
+    lock = threading.Lock()
+
+    class _OpusHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: "str", *args: "object") -> "None":
+            return
+
+        def do_POST(self) -> "None":
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if (self.headers.get("Content-Encoding") or "").strip().lower() == "gzip":
+                raw = gzip.decompress(raw)
+            body = json.loads(raw.decode("utf-8"))
+            with lock:
+                seen_paths.append(self.path)
+                seen_bodies.append(body)
+            sys_txt = "".join(
+                str(p.get("text", ""))
+                for p in (body.get("systemInstruction") or {}).get("parts", [])
+            )
+            if "<subagent_reminder>" in sys_txt:
+                events = [
+                    {"candidates": [{"content": {"role": "model", "parts": [{"thought": True, "text": "Sub thinking."}]}}]},
+                    {"candidates": [{"content": {"role": "model", "parts": [{"thought": True, "text": "", "thoughtSignature": "c3ViX3NpZw=="}]}}]},
+                    {"candidates": [{"content": {"role": "model", "parts": [{"text": "SUB_OPUS_DONE"}]}, "finishReason": "STOP"}]},
+                ]
+            elif len(body.get("contents", [])) == 1:
+                events = [
+                    {"candidates": [{"content": {"role": "model", "parts": [{"thought": True, "text": "Spawning subagent."}]}}]},
+                    {"candidates": [{"content": {"role": "model", "parts": [{"thought": True, "text": "", "thoughtSignature": "cm9vdF9zaWc="}]}}]},
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "role": "model",
+                                    "parts": [
+                                        {
+                                            "functionCall": {
+                                                "id": "toolu_sub_1",
+                                                "name": "invoke_subagent",
+                                                "args": {"TypeName": "self", "Role": "Checker", "Prompt": "verify opus"},
+                                            }
+                                        }
+                                    ],
+                                },
+                                "finishReason": "STOP",
+                            }
+                        ]
+                    },
+                ]
+            elif len(body.get("contents", [])) == 3:
+                events = [
+                    {"candidates": [{"content": {"role": "model", "parts": [{"thought": True, "text": "Waiting for subagent."}]}}]},
+                    {"candidates": [{"content": {"role": "model", "parts": [{"thought": True, "text": "", "thoughtSignature": "d2FpdF9zaWc="}]}}]},
+                    {"candidates": [{"content": {"role": "model", "parts": [{"text": "Waiting."}]}, "finishReason": "STOP"}]},
+                ]
+            else:
+                events = [
+                    {"candidates": [{"content": {"role": "model", "parts": [{"thought": True, "text": "All done."}]}}]},
+                    {"candidates": [{"content": {"role": "model", "parts": [{"thought": True, "text": "", "thoughtSignature": "ZmluX3NpZw=="}]}}]},
+                    {"candidates": [{"content": {"role": "model", "parts": [{"text": "OPUS_E2E_OK"}]}, "finishReason": "STOP"}]},
+                ]
+            sse_payload = "".join("data: " + json.dumps(ev, separators=(",", ":")) + "\n\n" for ev in events).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse_payload)))
+            self.end_headers()
+            self.wfile.write(sse_payload)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _OpusHandler)
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        opus_cfg = tmp_path / "opus.toml"
+        opus_cfg.write_text(
+            'harness = "pyagy"\n'
+            'model = "claude-opus-5-5-high"\n'
+            'model_provider = "gmock"\n\n'
+            "[model_providers.gmock]\n"
+            'name = "Mock"\n'
+            f'base_url = "http://127.0.0.1:{httpd.server_address[1]}/v1beta"\n'
+            'env_key = "PYAGY_UNIT_API_KEY"\n'
+            'compat_api = "gemini"\n',
+            encoding="utf-8",
+        )
+        session = build_agy_session(
+            config_path=opus_cfg,
+            cwd=tmp_path,
+            app_data_dir=tmp_path / "opus_appdata",
+        )
+        try:
+            assert "claude-opus-5-5-high" in session.controller._root_model_client.list_models_sync()
+            await session.root_node.run_user_prompt("run opus e2e")
+            await session.root_node.wait_until_settled(timeout_seconds=5.0)
+            assert any("claude-opus-5-5-high:streamGenerateContent" in p for p in seen_paths)
+            first_user_txt = json.dumps(seen_bodies[0]["contents"][0])
+            assert "Claude Opus 5.5 (High)" in first_user_txt
+            # Root turn 2 sent thoughtSignature on invoke_subagent functionCall and role="user" on functionResponse
+            root_t2_bodies = [
+                b for b in seen_bodies if len(b.get("contents", [])) == 3
+            ]
+            assert root_t2_bodies
+            assert root_t2_bodies[0]["contents"][1]["parts"][1]["thoughtSignature"] == "cm9vdF9zaWc="
+            assert root_t2_bodies[0]["contents"][2]["role"] == "user"
+        finally:
+            await session.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        th.join(timeout=5.0)

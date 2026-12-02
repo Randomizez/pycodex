@@ -27,8 +27,8 @@ env -u VIRTUAL_ENV PYTHONPATH=.:packages/pyagy \
 
 ## Compaction & Multi-Agent Messaging
 
-- **Context Compaction & Tool Output Truncation (`agy 1.5.14` wire parity)**:
-  - Pre-invocation auto-compaction triggers when estimated context tokens reach the model's threshold (`512000` for Gemini 4 Neon/Carbon/Argon, `256000` for Gemini 4 Hydrogen / 3.8 / 3.7 / 3.6 Flash / 3.1 Pro, or `AGY_CLI_AUTO_COMPACT_OVERRIDE` integer / `1..100%`), with automatic overflow fallback on `ContextLengthExceeded`.
+- **Context Compaction & Tool Output Truncation (`agy 1.5.14` / `1.5.21` wire parity)**:
+  - Pre-invocation auto-compaction triggers when estimated context tokens reach the model's threshold (`512000` for Gemini 4 Neon/Carbon/Argon, `500000` for Claude Opus 5.5 / Sonnet 5.5, `256000` for Gemini 4 Hydrogen / 3.8 / 3.7 / 3.6 Flash / 3.1 Pro, or `AGY_CLI_AUTO_COMPACT_OVERRIDE` integer / `1..100%`), with automatic overflow fallback on `ContextLengthExceeded`.
   - Sync and background `run_command` outputs (as well as other non-`read_file` plain-text tool outputs exceeding `10,240` UTF-8 bytes) apply exact middle truncation and persist full output under `.system_generated/steps/<step_index>/output.txt`.
   - Manual `/compact` and `/compact <follow-up>` emit the on-demand compaction prompt (`maxOutputTokens` `32768` / `16384`), replace conversation history with `<CONTEXT_SUMMARY>`, and persist `CHECKPOINT` transcript steps across `--continue` / `--conversation`.
 - **Subagent -> Root Messaging**:

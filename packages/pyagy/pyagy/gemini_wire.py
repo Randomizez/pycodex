@@ -49,6 +49,7 @@ from responses_server.transport import (
 from .context import AGY_COMPACTION_PROMPT_NAME, SYSTEM_MESSAGE_PREAMBLE
 from .models import (
     AGY_USER_AGENT,
+    OFFICIAL_CLAUDE_MODELS,
     OFFICIAL_MODELS,
     normalize_effort_level,
     resolve_agy_model,
@@ -108,7 +109,11 @@ class AgyResponsesModelClient(ResponsesModelClient):
     def list_models_sync(self) -> "typing.List[str]":
         seen: "typing.Set[str]" = set()
         models: "typing.List[str]" = []
-        for candidate in (self.model,) + tuple(slug for slug, _ in OFFICIAL_MODELS):
+        for candidate in (
+            (self.model,)
+            + tuple(slug for slug, _ in OFFICIAL_MODELS)
+            + tuple(slug for slug, _ in OFFICIAL_CLAUDE_MODELS)
+        ):
             if candidate and candidate not in seen:
                 seen.add(candidate)
                 models.append(candidate)
@@ -208,6 +213,8 @@ def build_agy_gemini_request(
         config_effort=config_effort,
         explicit_effort=explicit_effort,
     )
+    is_claude = "claude" in model_spec.api_model.lower()
+    tool_outer_role = "user" if is_claude else "model"
     is_compaction = bool(request.get("agy_is_compaction"))
 
     error_call_ids = set(str(cid) for cid in (request.get("error_call_ids") or []))
@@ -306,23 +313,31 @@ def build_agy_gemini_request(
                 combined_thought = "".join(thought_chunks)
                 combined_text = "".join(text_chunks)
                 if fc_parts:
+                    merged_fc_sig = bytes(thought_sig_bytes) + bytes(text_sig_bytes)
                     if combined_thought and len(thought_sig_bytes) > 0:
                         parts.append({"text": combined_thought, "thought": True})
                     if combined_text:
                         txt_entry: "typing.Dict[str, object]" = {"text": combined_text}
-                        if text_sig_bytes:
+                        sig_for_txt = merged_fc_sig if is_claude else bytes(text_sig_bytes)
+                        if sig_for_txt:
                             txt_entry["thoughtSignature"] = base64.b64encode(
-                                bytes(text_sig_bytes)
+                                sig_for_txt
                             ).decode("ascii")
                         parts.append(txt_entry)
-                    has_any_sig = len(thought_sig_bytes) > 0 or any(
+                    elif merged_fc_sig and "thoughtSignature" not in fc_parts[0]:
+                        # Matches native ccpa.attachMasterMessageThoughtSignature Loop 2:
+                        # attach thought signature (e.g. Claude signature_delta) onto fc_parts[0].
+                        fc_parts[0]["thoughtSignature"] = base64.b64encode(
+                            merged_fc_sig
+                        ).decode("ascii")
+                    has_any_sig = len(merged_fc_sig) > 0 or any(
                         "thoughtSignature" in fp for fp in fc_parts
                     )
-                    if not has_any_sig:
+                    if not has_any_sig and not is_claude:
                         fc_parts[0]["thoughtSignature"] = SKIP_THOUGHT_SIGNATURE_VALIDATOR
                     parts.extend(fc_parts)
                 else:
-                    if combined_thought:
+                    if combined_thought and (not is_claude or len(thought_sig_bytes) > 0):
                         parts.append({"text": combined_thought, "thought": True})
                     merged_sig = bytes(thought_sig_bytes) + bytes(text_sig_bytes)
                     if combined_text or merged_sig:
@@ -336,14 +351,20 @@ def build_agy_gemini_request(
                         parts.append(txt_entry)
             else:
                 reasoning_text = message.get("reasoning")
-                if not has_tool_calls and isinstance(reasoning_text, str) and reasoning_text:
+                if (
+                    not has_tool_calls
+                    and not is_claude
+                    and isinstance(reasoning_text, str)
+                    and reasoning_text
+                ):
                     parts.append({"text": reasoning_text, "thought": True})
                 parts.extend(_content_parts(message.get("content")))
                 fallback_fc_parts = [
                     _unsigned_agy_function_call_part(call) for call in tool_calls
                 ]
                 if fallback_fc_parts:
-                    fallback_fc_parts[0]["thoughtSignature"] = SKIP_THOUGHT_SIGNATURE_VALIDATOR
+                    if not is_claude:
+                        fallback_fc_parts[0]["thoughtSignature"] = SKIP_THOUGHT_SIGNATURE_VALIDATOR
                     parts.extend(fallback_fc_parts)
 
             if parts:
@@ -376,12 +397,12 @@ def build_agy_gemini_request(
                 function_response["parts"] = media_parts
             function_response["response"] = {resp_key: text_val}
             part_entry = {"functionResponse": function_response}
-            # AGY uses outer role "model" for functionResponse and merges consecutive tool results,
-            # never merging into the preceding functionCall model turn!
+            # AGY uses outer role "model" on Gemini and "user" on Claude (API_PROVIDER_ANTHROPIC_VERTEX)
+            # for functionResponse, merging consecutive tool results without merging into preceding model turn!
             if prev_was_tool and contents:
                 contents[-1]["parts"].append(part_entry)
             else:
-                contents.append({"parts": [part_entry], "role": "model"})
+                contents.append({"parts": [part_entry], "role": tool_outer_role})
             prev_was_tool = True
             continue
 

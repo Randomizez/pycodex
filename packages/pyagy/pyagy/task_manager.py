@@ -271,7 +271,7 @@ def format_background_task_started(
         f"Tool is running as a background task with task id: {task_id}\n"
         f"Task logs are available at: file://{log_path}"
     )
-    if api_model == "gemini-3.1-pro-preview":
+    if api_model == "gemini-3.1-pro-preview" or "claude" in api_model.lower():
         return base
     action_guidance = (
         "\nYOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS: A) either proceed to other "
