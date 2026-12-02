@@ -1,0 +1,627 @@
+"""Direct peer-to-peer WebSocket shortcut with automatic fallback to router relay."""
+
+import asyncio
+from collections import deque
+import http
+import ipaddress
+import secrets
+import socket
+import time
+from urllib.parse import urlsplit
+
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
+from websockets.legacy.client import connect
+from websockets.legacy.server import serve
+
+from .protocol import (
+    PEER_DIRECT_ACK_HEADER,
+    PEER_DIRECT_PATH,
+    decode,
+    direct_ticket_ack,
+    encode,
+    normalize_direct_ip,
+    peer_profile_request,
+    request_scope,
+    send_event,
+    verify_direct_ticket,
+)
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def discover_local_ips(control_url=None):
+    raw = []
+    targets = ["100.100.100.100", "10.255.255.255", "192.168.255.255", "8.8.8.8"]
+    if isinstance(control_url, str) and control_url:
+        host = urlsplit(control_url).hostname
+        if host:
+            targets.insert(0, host)
+    for host in targets:
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect((host, 80))
+            raw.append(sock.getsockname()[0])
+        except OSError:
+            pass
+        finally:
+            if sock is not None:
+                sock.close()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            raw.append(info[4][0])
+    except OSError:
+        pass
+    addrs = []
+    for item in raw:
+        addr = normalize_direct_ip(item)
+        if addr is not None and addr.version == 4 and addr.compressed not in addrs:
+            addrs.append(addr.compressed)
+        if len(addrs) >= 8:
+            break
+    return addrs
+
+
+def rank_direct_candidates(grant, local_ips, own_port=0):
+    port = grant.get("port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        return []
+    local_nets = [
+        ipaddress.ip_network(ip + "/24", strict=False)
+        for ip in (local_ips or ())
+        if normalize_direct_ip(ip) is not None
+    ]
+    scored = []
+    for idx, raw_ip in enumerate(grant.get("addrs") or ()):
+        addr = normalize_direct_ip(raw_ip)
+        if addr is None or addr.version != 4:
+            continue
+        if any(addr in net for net in local_nets):
+            prio = 1
+        elif addr in _CGNAT_NET:
+            prio = 2
+        else:
+            prio = 3
+        scored.append((prio, idx, addr.compressed))
+    scored.sort()
+    result = [("127.0.0.1", port)] if port != own_port else []
+    for _prio, _idx, ip in scored:
+        if (ip, port) not in result:
+            result.append((ip, port))
+    return result[:8]
+
+
+class _DisconnectHook:
+    def __init__(self, fn):
+        self._fn = fn
+
+    async def close(self):
+        await self._fn()
+
+
+def _bearer(headers):
+    auth = headers.get("Authorization", "")
+    return auth[7:].strip() if len(auth) > 7 and auth[:7].lower() == "bearer " else ""
+
+
+async def _quiet_close(ws, code=1000):
+    try:
+        await ws.close(code=code)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
+
+
+class _DirectPeerRuntime:
+    def __init__(self, client, loop):
+        self.client = client
+        self.loop = loop
+        self.active = False
+        self.server = None
+        self.listen_ports = ()
+        self.local_ips = []
+        self.direct_info = None
+        self.inbound_channels = set()
+        self.outbound_channels = set()
+        self.pools = {}
+        self.grants = {}
+        self.cooldowns = {}
+        self.probing = {}
+        self.router_supports_direct = None
+        self._advertise_task = None
+        self._hook = _DisconnectHook(self._on_disconnect)
+
+    async def start(self):
+        self.active = True
+        try:
+            self.local_ips = await self.loop.run_in_executor(
+                None, discover_local_ips, getattr(self.client, "control_url", None)
+            )
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("0.0.0.0", 0))
+                port = int(sock.getsockname()[1])
+                self.server = await serve(
+                    self._handle_inbound,
+                    sock=sock,
+                    process_request=self._check_handshake,
+                    extra_headers=self._ack_headers,
+                    open_timeout=5,
+                    close_timeout=2,
+                    ping_interval=20,
+                    ping_timeout=20,
+                    max_size=32 * 1024 * 1024,
+                    max_queue=4,
+                    compression=None,
+                )
+                self.listen_ports = (port,)
+                self.direct_info = {"port": port, "addrs": self.local_ips}
+            except OSError:
+                if sock is not None:
+                    sock.close()
+            self.client.direct_ports = self.listen_ports
+            if isinstance(getattr(self.client, "_channels", None), set):
+                self.client._channels.add(self._hook)
+            self._advertise_task = self.loop.create_task(self._advertise_loop())
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _check_handshake(self, path, headers):
+        if path != PEER_DIRECT_PATH:
+            return http.HTTPStatus.NOT_FOUND, [], b""
+        if "Origin" in headers or "Sec-Fetch-Site" in headers:
+            return http.HTTPStatus.FORBIDDEN, [], b""
+        if not self.active or not self.client.connected or len(self.inbound_channels) >= 64:
+            return http.HTTPStatus.SERVICE_UNAVAILABLE, [], b""
+        if verify_direct_ticket(_bearer(headers), self.client._identity_key, self.client.node_id, time.time()) is None:
+            return http.HTTPStatus.FORBIDDEN, [], b""
+        return None
+
+    def _ack_headers(self, _path, headers):
+        tok = _bearer(headers)
+        return [(PEER_DIRECT_ACK_HEADER, direct_ticket_ack(tok, self.client._identity_key))] if tok else []
+
+    async def _handle_inbound(self, ws):
+        verified = verify_direct_ticket(
+            _bearer(ws.request_headers), self.client._identity_key, self.client.node_id, time.time()
+        )
+        if verified is None:
+            await _quiet_close(ws, 1008)
+            return
+        _caller_id, exp = verified
+        self.inbound_channels.add(ws)
+        try:
+            first = True
+            while self.active and self.client.connected:
+                rem = exp - time.time()
+                if rem <= 0:
+                    await _quiet_close(ws, 1008)
+                    return
+                opening = decode(await asyncio.wait_for(ws.recv(), min(10.0, rem) if first else rem))
+                first = False
+                raw_scope = opening.get("scope") if opening.get("type") == "open" else None
+                if not isinstance(raw_scope, dict) or raw_scope.get("type") != "http" or time.time() >= exp:
+                    await _quiet_close(ws, 1008)
+                    return
+                clean_scope = request_scope(raw_scope, preserve_headers=True)
+                if not peer_profile_request(clean_scope):
+                    await _quiet_close(ws, 1008)
+                    return
+                clean_scope["pycodex.agent_access"] = False
+                clean_scope["pycodex.peer_access"] = True
+                await ws.send(encode({"type": "open.ack"}))
+                if not await self._serve_http(ws, clean_scope):
+                    return
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionClosed, asyncio.TimeoutError):
+            pass
+        except (ValueError, KeyError, TypeError):
+            await _quiet_close(ws, 1008)
+        finally:
+            self.inbound_channels.discard(ws)
+            await _quiet_close(ws)
+
+    async def _serve_http(self, ws, clean_scope):
+        try:
+            first_msg = decode(await asyncio.wait_for(ws.recv(), 10.0))
+        except (ConnectionClosed, asyncio.TimeoutError):
+            return False
+        if first_msg.get("type") == "http.disconnect":
+            return False
+        if first_msg.get("type") != "http.request":
+            raise ValueError("invalid direct peer request event")
+
+        queue = asyncio.Queue(maxsize=8)
+        queue.put_nowait(first_msg)
+        req_done = not first_msg.get("more_body", False)
+        resp_done = False
+        disconnected = False
+        failed = False
+
+        def _wake_disconnect():
+            while not queue.empty():
+                queue.get_nowait()
+            queue.put_nowait({"type": "http.disconnect"})
+
+        async def pump():
+            nonlocal req_done, disconnected, failed
+            try:
+                while True:
+                    msg = decode(await ws.recv())
+                    if msg.get("type") == "http.disconnect":
+                        disconnected = True
+                        _wake_disconnect()
+                        return
+                    if msg.get("type") != "http.request" or req_done:
+                        raise ValueError("invalid direct peer request event")
+                    if not msg.get("more_body", False):
+                        req_done = True
+                    await queue.put(msg)
+            except asyncio.CancelledError:
+                raise
+            except ConnectionClosed:
+                disconnected = True
+                _wake_disconnect()
+            except BaseException:
+                failed = disconnected = True
+                _wake_disconnect()
+                raise
+
+        pump_task = asyncio.create_task(pump())
+
+        async def receive():
+            return {"type": "http.disconnect"} if (disconnected and queue.empty()) else await queue.get()
+
+        async def send(message):
+            nonlocal resp_done
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                resp_done = True
+                pump_task.cancel()
+                await asyncio.gather(pump_task, return_exceptions=True)
+            await send_event(ws.send, message)
+
+        try:
+            await self.client.app(clean_scope, receive, send)
+        finally:
+            pump_task.cancel()
+            await asyncio.gather(pump_task, return_exceptions=True)
+        return req_done and resp_done and not disconnected and not failed
+
+    async def _advertise_loop(self):
+        from .client import _acquire_peer_channel, _release_peer_channel
+
+        while self.active:
+            try:
+                support = getattr(self.client, "_router_supports_direct", None)
+                if support is None:
+                    support = self.router_supports_direct
+                if (
+                    self.client.connected
+                    and self.direct_info is not None
+                    and support is not False
+                    and getattr(self.client, "_registered_direct_info", None) != self.direct_info
+                ):
+                    ch, reusable = None, False
+                    try:
+                        ch, _ = await _acquire_peer_channel(self.client, allow_pooled=True)
+                        await ch.send(encode({
+                            "type": "direct_advertise",
+                            "identity_key": self.client._identity_key,
+                            "direct": self.direct_info,
+                        }))
+                        if decode(await asyncio.wait_for(ch.recv(), 5)).get("type") == "direct_advertised":
+                            self.client._registered_direct_info = self.direct_info
+                            self.router_supports_direct = reusable = True
+                    except asyncio.CancelledError:
+                        raise
+                    except ConnectionClosed as exc:
+                        if exc.rcvd is not None and exc.rcvd.code == 1008 and self.client.connected:
+                            self.router_supports_direct = False
+                    finally:
+                        if ch is not None:
+                            await _release_peer_channel(self.client, ch, reusable)
+                await asyncio.sleep(0.25)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(2.0)
+
+    async def _on_disconnect(self):
+        self.client._registered_direct_info = None
+        if not getattr(self.client, "_direct_in_register", False):
+            self.router_supports_direct = None
+        await self._reset()
+
+    async def _reset(self):
+        probes = tuple(self.probing.values())
+        self.probing.clear()
+        for t in probes:
+            t.cancel()
+        if probes:
+            await asyncio.gather(*probes, return_exceptions=True)
+        self.grants.clear()
+        self.cooldowns.clear()
+        self.pools.clear()
+        conns = tuple(self.outbound_channels) + tuple(self.inbound_channels)
+        self.outbound_channels.clear()
+        self.inbound_channels.clear()
+        if conns:
+            await asyncio.gather(*(_quiet_close(c) for c in conns), return_exceptions=True)
+
+    async def close(self):
+        if not self.active:
+            return
+        self.active = False
+        if isinstance(getattr(self.client, "_channels", None), set):
+            self.client._channels.discard(self._hook)
+        if self._advertise_task is not None:
+            self._advertise_task.cancel()
+            await asyncio.gather(self._advertise_task, return_exceptions=True)
+        await self._reset()
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
+            self.server = None
+        self.listen_ports = self.client.direct_ports = ()
+
+    async def _dial_direct_url(self, url, ticket, expected_ack, open_timeout=0.8):
+        ws = await connect(
+            url,
+            extra_headers={"Authorization": "Bearer " + ticket},
+            open_timeout=open_timeout,
+            close_timeout=1.0,
+            ping_interval=20,
+            ping_timeout=20,
+            max_size=32 * 1024 * 1024,
+            max_queue=4,
+            compression=None,
+        )
+        try:
+            vals = ws.response_headers.get_all(PEER_DIRECT_ACK_HEADER)
+            if len(vals) != 1 or not secrets.compare_digest(vals[0], expected_ack):
+                raise ValueError("peer direct ack mismatch")
+            return ws
+        except asyncio.CancelledError:
+            await _quiet_close(ws)
+            raise
+        except Exception as exc:
+            await _quiet_close(ws)
+            raise ValueError("peer direct handshake failed") from exc
+
+    async def _request_grant(self, target_id):
+        from .client import _acquire_peer_channel, _release_peer_channel
+
+        for allow_pooled in (True, False):
+            ch, reused, reusable = None, False, False
+            try:
+                ch, reused = await _acquire_peer_channel(self.client, allow_pooled=allow_pooled)
+                await ch.send(encode({
+                    "type": "direct_grant",
+                    "identity_key": self.client._identity_key,
+                    "target": target_id,
+                }))
+                reply = decode(await asyncio.wait_for(ch.recv(), 5))
+                if reply.get("type") == "direct_grant":
+                    self.router_supports_direct = reusable = True
+                    return reply
+                return None
+            except asyncio.CancelledError:
+                raise
+            except ConnectionClosed as exc:
+                if reused:
+                    continue
+                if exc.rcvd is not None and exc.rcvd.code == 1008 and self.client.connected:
+                    self.router_supports_direct = False
+                return None
+            except Exception:
+                return None
+            finally:
+                if ch is not None:
+                    await _release_peer_channel(self.client, ch, reusable)
+        return None
+
+    def maybe_probe(self, target_id):
+        support = getattr(self.client, "_router_supports_direct", None)
+        if support is None:
+            support = self.router_supports_direct
+        if (
+            not self.active
+            or not self.client.connected
+            or support is False
+            or target_id in self.probing
+            or self.loop.time() < self.cooldowns.get(target_id, 0.0)
+        ):
+            return
+        task = self.loop.create_task(self._probe_target(target_id))
+        self.probing[target_id] = task
+        task.add_done_callback(lambda d: self.probing.pop(target_id, None) if self.probing.get(target_id) is d else None)
+
+    async def _probe_target(self, target_id):
+        await asyncio.sleep(0.05)
+        if not self.active or not self.client.connected:
+            return
+        grant = await self._request_grant(target_id)
+        if not isinstance(grant, dict) or not grant.get("supported"):
+            self.cooldowns[target_id] = self.loop.time() + 60.0
+            return
+        ticket, ack, exp = grant.get("ticket"), grant.get("ack"), grant.get("exp")
+        own_port = self.listen_ports[0] if self.listen_ports else 0
+        candidates = rank_direct_candidates(grant, self.local_ips, own_port)
+        if not (isinstance(ticket, str) and isinstance(ack, str) and type(exp) is int and candidates):
+            self.cooldowns[target_id] = self.loop.time() + 60.0
+            return
+
+        winner = []
+        found = asyncio.Event()
+
+        async def try_one(idx, host, port):
+            if idx:
+                await asyncio.sleep(0.06 * idx)
+            if winner or not self.active or not self.client.connected:
+                return
+            url = "ws://{0}:{1}{2}".format(host, port, PEER_DIRECT_PATH)
+            try:
+                ws = await self._dial_direct_url(url, ticket, ack, 0.8)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+            if winner or not self.active or not self.client.connected:
+                await _quiet_close(ws)
+                return
+            winner.append((url, ws))
+            found.set()
+
+        tasks = [asyncio.create_task(try_one(i, h, p)) for i, (h, p) in enumerate(candidates)]
+        wait_found = asyncio.create_task(found.wait())
+        try:
+            await asyncio.wait([asyncio.gather(*tasks, return_exceptions=True), wait_found], timeout=2.0, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            wait_found.cancel()
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(wait_found, *tasks, return_exceptions=True)
+
+        if not winner:
+            self.cooldowns[target_id] = self.loop.time() + 60.0
+            return
+        url, ws = winner[0]
+        if not self.active or not self.client.connected:
+            await _quiet_close(ws)
+            return
+        self.cooldowns.pop(target_id, None)
+        self.grants[target_id] = {"url": url, "ticket": ticket, "ack": ack, "exp": exp}
+        self.outbound_channels.add(ws)
+        self.pools.setdefault(target_id, deque()).append((ws, exp))
+
+    def pop_pooled(self, target_id):
+        pool = self.pools.get(target_id)
+        now = time.time()
+        while pool:
+            ws, exp = pool.popleft()
+            if ws.open and now < exp - 15:
+                return ws, exp
+            self.outbound_channels.discard(ws)
+            self.loop.create_task(_quiet_close(ws))
+        return None, 0
+
+    async def release(self, target_id, ws, exp, reusable):
+        if reusable and self.active and self.client.connected and ws.open and time.time() < exp - 15:
+            pool = self.pools.setdefault(target_id, deque())
+            if len(pool) < 4:
+                pool.append((ws, exp))
+                return
+        self.outbound_channels.discard(ws)
+        await _quiet_close(ws)
+
+    async def invalidate(self, target_id):
+        self.grants.pop(target_id, None)
+        pool = self.pools.pop(target_id, None)
+        if pool:
+            stale = [ws for ws, _ in pool]
+            for ws in stale:
+                self.outbound_channels.discard(ws)
+            await asyncio.gather(*(_quiet_close(ws) for ws in stale), return_exceptions=True)
+        self.cooldowns[target_id] = self.loop.time() + 15.0
+
+
+def _lock_for(client):
+    lock = getattr(client, "_direct_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        client._direct_lock = lock
+    return lock
+
+
+async def ensure_direct_runtime(client):
+    if not (client is not None and hasattr(client, "_connect") and hasattr(client, "_identity_key") and hasattr(client, "app")):
+        return None
+    from .client import router_client_loop
+
+    loop = router_client_loop(client) or asyncio.get_running_loop()
+    if asyncio.get_running_loop() is not loop:
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(ensure_direct_runtime(client), loop))
+    async with _lock_for(client):
+        cur = getattr(client, "_direct_runtime", None)
+        if type(cur) is _DirectPeerRuntime and cur.active:
+            return cur
+        if cur is not None:
+            client._direct_runtime = None
+            await cur.close()
+        rt = _DirectPeerRuntime(client, loop)
+        await rt.start()
+        client._direct_runtime = rt
+        return rt
+
+
+async def stop_direct_runtime(client):
+    if client is None:
+        return
+    from .client import router_client_loop
+
+    cur = getattr(client, "_direct_runtime", None)
+    loop = getattr(cur, "loop", None) or router_client_loop(client) or asyncio.get_running_loop()
+    if loop.is_running() and asyncio.get_running_loop() is not loop:
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(stop_direct_runtime(client), loop))
+        return
+    async with _lock_for(client):
+        cur = getattr(client, "_direct_runtime", None)
+        if cur is not None:
+            client._direct_runtime = None
+            await cur.close()
+
+
+async def direct_peer_forward(client, target_node_id, scope, receive, send):
+    from .client import _relay_client_http
+
+    rt = await ensure_direct_runtime(client)
+    if rt is None or not rt.active or not client.connected:
+        return False
+
+    for attempt in (0, 1):
+        ch, exp = rt.pop_pooled(target_node_id)
+        reused = ch is not None
+        if ch is None:
+            grant = rt.grants.get(target_node_id)
+            if grant is None or time.time() >= grant["exp"] - 15:
+                rt.grants.pop(target_node_id, None)
+                rt.maybe_probe(target_node_id)
+                return False
+            try:
+                ch = await rt._dial_direct_url(grant["url"], grant["ticket"], grant["ack"])
+            except asyncio.CancelledError:
+                raise
+            except (OSError, InvalidHandshake, ValueError, asyncio.TimeoutError):
+                await rt.invalidate(target_node_id)
+                return False
+            exp = grant["exp"]
+            rt.outbound_channels.add(ch)
+
+        committed = reusable = False
+        try:
+            if not rt.active or not client.connected:
+                raise OSError("router tunnel is not connected")
+            await ch.send(encode({"type": "open", "scope": scope}))
+            if decode(await asyncio.wait_for(ch.recv(), 2.0)).get("type") != "open.ack":
+                raise ValueError("direct peer rejected opening")
+            committed = True
+            _buf, _started, reusable = await _relay_client_http(ch, receive, send, send_disconnect=True)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionClosed, OSError, InvalidHandshake, ValueError, asyncio.TimeoutError) as exc:
+            if not committed:
+                if reused and attempt == 0:
+                    continue
+                await rt.invalidate(target_node_id)
+                return False
+            raise OSError("peer tunnel error ({0})".format(type(exc).__name__)) from exc
+        finally:
+            if ch is not None:
+                await rt.release(target_node_id, ch, exp, committed and reusable)
+    return False

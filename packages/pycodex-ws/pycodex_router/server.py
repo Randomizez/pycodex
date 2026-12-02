@@ -6,6 +6,7 @@ import re
 import secrets
 import sys
 import tempfile
+import time
 from collections import deque
 from contextlib import asynccontextmanager
 from getpass import getpass
@@ -32,14 +33,18 @@ from .browser import BrowserAccess, require_login
 from .protocol import (
     decode,
     device_id,
+    direct_ticket_ack,
     encode,
     external_call_request,
+    issue_direct_ticket,
     normalize_api_url,
+    normalize_direct_ip,
     peer_profile_request,
     request_scope,
     response_headers,
     send_event,
     trusted_agent_request,
+    validate_direct_info,
 )
 
 
@@ -105,12 +110,13 @@ def save_router_json(path, value):
 
 
 class Node:
-    def __init__(self, websocket, node_id, name, workspaces, identity_key):
+    def __init__(self, websocket, node_id, name, workspaces, identity_key, direct=None):
         self.websocket = websocket
         self.id = node_id
         self.identity_key = identity_key
         self.name = name
         self.workspaces = workspaces
+        self.direct = direct
         self.streams = {}
         self.standby = deque()
         self.send_lock = asyncio.Lock()
@@ -329,15 +335,21 @@ class Router:
             return None
         return self.verified_device(authorization[7:])
 
-    def verified_device(self, identity_key):
+    def registered_device(self, identity_key):
         try:
             node_id = device_id(identity_key)
         except ValueError:
             return None
         node = self.nodes.get(node_id)
-        if node is None or node_id not in self.verified_ids:
+        if node is None:
             return None
         return node if secrets.compare_digest(identity_key, node.identity_key) else None
+
+    def verified_device(self, identity_key):
+        node = self.registered_device(identity_key)
+        if node is None or node.id not in self.verified_ids:
+            return None
+        return node
 
     async def control(self, websocket):
         if not await self.accept_tunnel(websocket):
@@ -366,12 +378,18 @@ class Router:
                 await websocket.send_text(encode({"type": "rejected"}))
                 await close_websocket(websocket, 1008)
                 return
+            direct_info = (
+                validate_direct_info(message["direct"])
+                if message.get("direct") is not None
+                else None
+            )
             node = Node(
                 websocket,
                 node_id,
                 name,
                 validate_inventory(message["workspaces"]),
                 message["identity_key"],
+                direct=direct_info,
             )
             if node_id not in self.aliases:
                 aliases = dict(self.aliases)
@@ -395,7 +413,10 @@ class Router:
                     "http://{0}:{1}".format(host, self.api_port)
                 )
             await websocket.send_text(encode({
-                "type": "registered", "id": node_id, "api_url": api_url,
+                "type": "registered",
+                "id": node_id,
+                "api_url": api_url,
+                "direct": True,
             }))
             while True:
                 message = await control_message(websocket)
@@ -659,6 +680,15 @@ class Router:
                 workspaces.append(item)
         return JSONResponse({"nodes": nodes, "workspaces": workspaces})
 
+    def _direct_grant_addrs(self, target):
+        addrs = list(target.direct["addrs"])
+        obs = normalize_direct_ip(
+            getattr(getattr(target.websocket, "client", None), "host", None)
+        )
+        if obs is not None and obs.version == 4 and obs.compressed not in addrs:
+            addrs.append(obs.compressed)
+        return addrs
+
     async def peer(self, websocket):
         if not await self.accept_tunnel(websocket):
             return
@@ -670,11 +700,19 @@ class Router:
                     first_message = False
                 else:
                     message = await control_message(websocket)
+                action = message.get("type")
+                if action == "direct_advertise":
+                    node = self.registered_device(message["identity_key"])
+                    if node is None:
+                        await close_websocket(websocket, 1008)
+                        return
+                    node.direct = validate_direct_info(message["direct"])
+                    await websocket.send_text(encode({"type": "direct_advertised"}))
+                    continue
                 caller = self.verified_device(message["identity_key"])
                 if caller is None:
                     await close_websocket(websocket, 1008)
                     return
-                action = message.get("type")
                 if action == "peers":
                     peers = [
                         {"id": node_id, "name": self.nodes[node_id].name, "alias": alias}
@@ -684,6 +722,42 @@ class Router:
                         and node_id in self.verified_ids
                     ]
                     await websocket.send_text(encode({"type": "peers", "nodes": peers}))
+                    continue
+                if action == "direct_grant":
+                    target_id = message["target"]
+                    if (
+                        not isinstance(target_id, str)
+                        or not re.fullmatch("[a-z2-7]{52}", target_id)
+                        or target_id == caller.id
+                    ):
+                        raise ValueError("invalid peer target node")
+                    target = self.nodes.get(target_id)
+                    if (
+                        target is None
+                        or target_id not in self.verified_ids
+                        or not target.direct
+                    ):
+                        await websocket.send_text(
+                            encode({"type": "direct_grant", "supported": False})
+                        )
+                        continue
+                    exp = int(time.time()) + 600
+                    ticket = issue_direct_ticket(
+                        caller.id, target.id, exp, target.identity_key
+                    )
+                    await websocket.send_text(
+                        encode(
+                            {
+                                "type": "direct_grant",
+                                "supported": True,
+                                "port": target.direct["port"],
+                                "addrs": self._direct_grant_addrs(target),
+                                "ticket": ticket,
+                                "ack": direct_ticket_ack(ticket, target.identity_key),
+                                "exp": exp,
+                            }
+                        )
+                    )
                     continue
                 if action != "open":
                     raise ValueError("unknown router peer action")

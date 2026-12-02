@@ -901,8 +901,12 @@ def _forbidden_local_ports(request: Request) -> "typing.Set[int]":
         except ValueError:
             pass
     router_client = getattr(state, "router_client", None)
-    if router_client is not None and isinstance(getattr(router_client, "port", None), int) and router_client.port > 0:
-        ports.add(router_client.port)
+    if router_client is not None:
+        if isinstance(getattr(router_client, "port", None), int) and router_client.port > 0:
+            ports.add(router_client.port)
+        for direct_port in getattr(router_client, "direct_ports", ()) or ():
+            if isinstance(direct_port, int) and direct_port > 0:
+                ports.add(direct_port)
     peer_bridge = getattr(state, "peer_bridge", None)
     if peer_bridge is not None and isinstance(getattr(peer_bridge, "port", None), int) and peer_bridge.port > 0:
         ports.add(peer_bridge.port)

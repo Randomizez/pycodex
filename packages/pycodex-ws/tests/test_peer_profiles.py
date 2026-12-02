@@ -2017,5 +2017,626 @@ async def test_in_process_reload_with_legacy_v072_router_client_enables_peer_pro
                     )
                     assert snap["turns"][-1]["response"] == "reloaded-peer-ok"
                     assert seen_auth == ["Bearer secret-from-b"]
+
+                    # Legacy shell in-process reload also activates direct peer shortcut!
+                    await eventually(
+                        lambda: bool(
+                            getattr(shell_a.router, "_direct_runtime", None)
+                            and shell_a.router._direct_runtime.grants.get(
+                                shell_b.router.node_id
+                            )
+                        )
+                    )
+                    orig_peer_conn = gate.state.router.peer_connection
+
+                    @asynccontextmanager
+                    async def _forbid_relay(*_a, **_kw):
+                        raise AssertionError("expected direct shortcut, not router relay")
+                        yield
+
+                    gate.state.router.peer_connection = _forbid_relay
+                    try:
+                        direct_cat = await browser.get(
+                            base_a
+                            + "/w/work/api/peer-nodes/"
+                            + shell_b.router.node_id
+                            + "/profiles"
+                        )
+                        assert direct_cat.status_code == 200
+                        assert direct_cat.json()["profiles"] == ["remote"]
+                        assert bool(
+                            shell_a.router._direct_runtime.pools.get(
+                                shell_b.router.node_id
+                            )
+                        )
+                    finally:
+                        gate.state.router.peer_connection = orig_peer_conn
     finally:
         upstream.stop()
+
+
+async def test_rank_direct_candidates_orders_loopback_subnet_and_overlay():
+    from pycodex_router.direct import rank_direct_candidates
+
+    grant = {"port": 42000, "addrs": ["8.8.4.4", "100.101.2.3", "10.20.30.99"]}
+    assert rank_direct_candidates(grant, ["10.20.30.5"], own_port=41000) == [
+        ("127.0.0.1", 42000),
+        ("10.20.30.99", 42000),
+        ("100.101.2.3", 42000),
+        ("8.8.4.4", 42000),
+    ]
+    assert ("127.0.0.1", 42000) not in rank_direct_candidates(
+        grant, ["10.20.30.5"], own_port=42000
+    )
+
+
+async def test_peer_direct_shortcut_bypasses_router_streams_sse_and_falls_back(tmp_path):
+    from pycodex_router.client import peer_http_request
+    from pycodex_router.direct import stop_direct_runtime
+
+    stream_started = asyncio.Event()
+    stream_cancelled = asyncio.Event()
+
+    async def sse_endpoint(request):
+        body = await request.body()
+        if request.query_params.get("hang") == "1":
+
+            async def _hang():
+                stream_started.set()
+                yield b"data: first-chunk\n\n"
+                try:
+                    await asyncio.sleep(30)
+                except BaseException:
+                    stream_cancelled.set()
+                    raise
+
+            return StreamingResponse(_hang(), media_type="text/event-stream")
+
+        async def _chunks():
+            yield ("data: len={0}\n\n".format(len(body))).encode("ascii")
+            yield b"data: done\n\n"
+
+        return StreamingResponse(_chunks(), media_type="text/event-stream")
+
+    upstream = RunningASGITestServer(
+        Starlette(routes=[Route("/v1/stream", sse_endpoint, methods=["POST"])])
+    )
+    upstream.start()
+    try:
+        cfg_a = tmp_path / "node_a" / "config.toml"
+        cfg_a.parent.mkdir(parents=True)
+        cfg_a.write_text('model = "base-a"\n', encoding="utf-8")
+
+        cfg_b = tmp_path / "node_b" / "config.toml"
+        cfg_b.parent.mkdir(parents=True)
+        (cfg_b.parent / ".env").write_text("DIRECT_UP_KEY=sk-direct\n", encoding="utf-8")
+        cfg_b.write_text(
+            'model = "gpt-5.4"\n'
+            'model_provider = "up"\n'
+            "[model_providers.up]\n"
+            'name = "up"\n'
+            'base_url = "' + upstream.base_url + '/v1"\n'
+            'env_key = "DIRECT_UP_KEY"\n',
+            encoding="utf-8",
+        )
+
+        gate = create_router_app("router-password", aliases_path=tmp_path / "aliases.json")
+        tunnel = create_tunnel_app(gate.state.router)
+        async with serve(gate) as router_addr, serve(tunnel) as tunnel_addr:
+            gate.state.router.api_port = urlsplit(router_addr).port
+            target = client_target(tunnel_addr, gate.state.router.registration_key)
+
+            app_a, _, _ = build_cli_workspace_app(tmp_path / "ws_a", cfg_a)
+            app_b, _, _ = build_cli_workspace_app(tmp_path / "ws_b", cfg_b)
+
+            async with serve_router_node(app_a, target, "host-a") as (
+                client_a,
+                _a_url,
+            ), serve_router_node(app_b, target, "host-b") as (
+                client_b,
+                _b_url,
+            ):
+                # Cold request uses /tunnel/peer immediately and triggers background probe
+                status, _hdrs, body = await peer_http_request(
+                    client_a, client_b.node_id, "GET", "/api/peer-profiles"
+                )
+                assert status == 200
+                await eventually(
+                    lambda: bool(
+                        client_a._direct_runtime.pools.get(client_b.node_id)
+                    )
+                )
+                warm_direct_ws = client_a._direct_runtime.pools[client_b.node_id][0][0]
+
+                # Sabotage router relay to prove subsequent traffic goes 100% direct!
+                orig_peer_conn = gate.state.router.peer_connection
+
+                @asynccontextmanager
+                async def _forbid_relay(*_a, **_kw):
+                    raise AssertionError("router relay should be bypassed by direct shortcut")
+                    yield
+
+                gate.state.router.peer_connection = _forbid_relay
+                try:
+                    status2, _hdrs2, _body2 = await peer_http_request(
+                        client_a, client_b.node_id, "GET", "/api/peer-profiles"
+                    )
+                    assert status2 == 200
+                    assert (
+                        client_a._direct_runtime.pools[client_b.node_id][0][0]
+                        is warm_direct_ws
+                    )
+
+                    # Stream >128KB payload through PeerLoopbackBridge over direct shortcut
+                    bridge = app_a.state.peer_bridge
+                    bridge_url = bridge.url_for(client_b.node_id, "base") + "/stream"
+                    bridge_key = os.environ[PEER_BRIDGE_API_KEY_ENV]
+                    large_payload = b"x" * (140 * 1024)
+                    async with httpx.AsyncClient(trust_env=False) as hc:
+                        resp = await hc.post(
+                            bridge_url,
+                            content=large_payload,
+                            headers={"Authorization": "Bearer " + bridge_key},
+                        )
+                        assert resp.status_code == 200
+                        assert "data: len=143360" in resp.text
+                        assert "data: done" in resp.text
+
+                        # Verify mid-stream client disconnect propagates immediately over direct shortcut
+                        async with hc.stream(
+                            "POST",
+                            bridge_url + "?hang=1",
+                            content=b"hi",
+                            headers={"Authorization": "Bearer " + bridge_key},
+                        ) as stream_resp:
+                            assert stream_resp.status_code == 200
+                            chunks = stream_resp.aiter_text()
+                            first_chunk = await asyncio.wait_for(chunks.__anext__(), 5)
+                            assert "first-chunk" in first_chunk
+                            assert stream_started.is_set()
+                        await asyncio.wait_for(stream_cancelled.wait(), 5)
+                finally:
+                    gate.state.router.peer_connection = orig_peer_conn
+
+                # Now kill B's direct listener while A still holds pooled direct socket ->
+                # next request must transparently fall back to /tunnel/peer with zero error!
+                await stop_direct_runtime(client_b)
+                bridge_url = app_a.state.peer_bridge.url_for(client_b.node_id, "base") + "/stream"
+                async with httpx.AsyncClient(trust_env=False) as hc:
+                    fallback_resp = await hc.post(
+                        bridge_url,
+                        content=b"after-direct-drop",
+                        headers={"Authorization": "Bearer " + os.environ[PEER_BRIDGE_API_KEY_ENV]},
+                    )
+                    assert fallback_resp.status_code == 200
+                    assert "data: len=17" in fallback_resp.text
+    finally:
+        upstream.stop()
+
+
+async def test_peer_direct_security_imposter_collision_and_self_port_guard(tmp_path):
+    from websockets.legacy.server import serve as ws_serve
+    from pycodex_router.client import peer_http_request
+    from pycodex_router.protocol import PEER_DIRECT_ACK_HEADER, PEER_DIRECT_PATH
+
+    cfg_a = tmp_path / "a" / "config.toml"
+    cfg_a.parent.mkdir(parents=True)
+    cfg_a.write_text('model = "m-a"\n', encoding="utf-8")
+    cfg_b = tmp_path / "b" / "config.toml"
+    cfg_b.parent.mkdir(parents=True)
+    cfg_b.write_text('model = "m-b"\n[profiles.p1]\nmodel = "m-b1"\n', encoding="utf-8")
+    cfg_c = tmp_path / "c" / "config.toml"
+    cfg_c.parent.mkdir(parents=True)
+    cfg_c.write_text('model = "m-c"\n', encoding="utf-8")
+
+    imposter_messages = []
+    imposter_auth_headers = []
+
+    async def rogue_ws_handler(ws):
+        imposter_auth_headers.append(ws.request_headers.get("Authorization", ""))
+        try:
+            imposter_messages.append(await asyncio.wait_for(ws.recv(), 0.5))
+        except Exception:
+            pass
+
+    rogue_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    rogue_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    rogue_sock.bind(("127.0.0.1", 0))
+    rogue_port = rogue_sock.getsockname()[1]
+    rogue_srv = await ws_serve(
+        rogue_ws_handler,
+        sock=rogue_sock,
+        extra_headers=[(PEER_DIRECT_ACK_HEADER, "forged-ack")],
+    )
+    try:
+        gate = create_router_app("router-password", aliases_path=tmp_path / "aliases.json")
+        tunnel = create_tunnel_app(gate.state.router)
+        async with serve(gate) as router_addr, serve(tunnel) as tunnel_addr:
+            gate.state.router.api_port = urlsplit(router_addr).port
+            target = client_target(tunnel_addr, gate.state.router.registration_key)
+
+            app_a, _, _ = build_cli_workspace_app(tmp_path / "ws_a", cfg_a)
+            app_b, _, _ = build_cli_workspace_app(tmp_path / "ws_b", cfg_b)
+            app_c, _, _ = build_cli_workspace_app(tmp_path / "ws_c", cfg_c)
+
+            async with serve_router_node(app_a, target, "host-a") as (
+                client_a,
+                _a_url,
+            ), serve_router_node(app_b, target, "host-b") as (
+                client_b,
+                _b_url,
+            ), serve_router_node(app_c, target, "host-c") as (
+                client_c,
+                _c_url,
+            ):
+                b_direct_port = client_b.direct_ports[0]
+                c_direct_port = client_c.direct_ports[0]
+
+                # 1. Forged/missing ticket and browser Origin are rejected on direct port
+                with pytest.raises(InvalidStatusCode) as exc_forged:
+                    async with connect(
+                        "ws://127.0.0.1:{0}{1}".format(b_direct_port, PEER_DIRECT_PATH),
+                        extra_headers={"Authorization": "Bearer forged.ticket.9999999999.aa"},
+                    ):
+                        pass
+                assert exc_forged.value.status_code == 403
+
+                grant_ab = await client_a._direct_runtime._request_grant(
+                    client_b.node_id
+                )
+                assert grant_ab["supported"] is True
+
+                with pytest.raises(InvalidStatusCode) as exc_origin:
+                    async with connect(
+                        "ws://127.0.0.1:{0}{1}".format(b_direct_port, PEER_DIRECT_PATH),
+                        extra_headers={"Authorization": "Bearer " + grant_ab["ticket"]},
+                        origin="http://evil.example",
+                    ):
+                        pass
+                assert exc_origin.value.status_code == 403
+
+                # 2. Valid ticket still enforces peer_profile_request path whitelist on target!
+                async with connect(
+                    "ws://127.0.0.1:{0}{1}".format(b_direct_port, PEER_DIRECT_PATH),
+                    extra_headers={"Authorization": "Bearer " + grant_ab["ticket"]},
+                ) as raw_direct:
+                    await raw_direct.send(
+                        encode(
+                            {
+                                "type": "open",
+                                "scope": {
+                                    "type": "http",
+                                    "method": "GET",
+                                    "scheme": "http",
+                                    "path": "/w/work/api/sessions",
+                                    "query_string": b"",
+                                    "headers": [],
+                                },
+                            }
+                        )
+                    )
+                    with pytest.raises(ConnectionClosedError) as closed_exc:
+                        await raw_direct.recv()
+                    assert closed_exc.value.rcvd.code == 1008
+
+                # 3. Unverified device cannot obtain direct_grant from router
+                unverified_key = secrets.token_hex(32)
+                async with connect(
+                    tunnel_url(tunnel_addr, "control"),
+                    extra_headers={"Authorization": "Bearer " + gate.state.router.registration_key},
+                ) as u_ctrl:
+                    await u_ctrl.send(
+                        encode(
+                            {
+                                "type": "register",
+                                "version": 2,
+                                "identity_key": unverified_key,
+                                "name": "unverified",
+                                "port": 6099,
+                                "workspaces": [],
+                            }
+                        )
+                    )
+                    assert decode(await u_ctrl.recv())["type"] == "registered"
+                    async with connect(
+                        tunnel_url(tunnel_addr, "peer"),
+                        extra_headers={"Authorization": "Bearer " + gate.state.router.registration_key},
+                    ) as u_peer:
+                        await u_peer.send(
+                            encode(
+                                {
+                                    "type": "direct_grant",
+                                    "identity_key": unverified_key,
+                                    "target": client_b.node_id,
+                                }
+                            )
+                        )
+                        with pytest.raises(ConnectionClosedError) as u_closed:
+                            await u_peer.recv()
+                        assert u_closed.value.rcvd.code == 1008
+
+                # 4. Cross-LAN IP collision: place rogue server AND Node C ahead of Node B ->
+                # A must reject both imposters without sending `open` and connect to real B!
+                import pycodex_router.direct as direct_mod
+
+                orig_rank = direct_mod.rank_direct_candidates
+                direct_mod.rank_direct_candidates = lambda _g, _ips, _p=0: [
+                    ("127.0.0.1", rogue_port),
+                    ("127.0.0.1", c_direct_port),
+                    ("127.0.0.1", b_direct_port),
+                ]
+                try:
+                    await client_a._direct_runtime._probe_target(client_b.node_id)
+                finally:
+                    direct_mod.rank_direct_candidates = orig_rank
+
+                assert imposter_messages == []
+                assert client_a._direct_runtime.grants[client_b.node_id]["url"].endswith(
+                    ":{0}{1}".format(b_direct_port, PEER_DIRECT_PATH)
+                )
+
+                # 5. /api/peer-proxy self-target guard blocks B's own direct listener port!
+                self_probe_status, _hdrs, self_probe_body = await peer_http_request(
+                    client_a,
+                    client_b.node_id,
+                    "GET",
+                    "/api/peer-proxy",
+                    headers=[
+                        (
+                            "X-Peer-Target-Url",
+                            "http://127.0.0.1:{0}{1}".format(b_direct_port, PEER_DIRECT_PATH),
+                        )
+                    ],
+                )
+                assert self_probe_status == 403
+                assert "cannot target the host workspace server" in self_probe_body.decode(
+                    "utf-8"
+                )
+    finally:
+        rogue_srv.close()
+        await rogue_srv.wait_closed()
+
+
+async def test_peer_direct_modern_shell_double_reload_and_edge_lifecycle(
+    tmp_path, monkeypatch
+):
+    import time
+    from websockets.legacy.server import serve as ws_serve
+    from workspace_server.owned_process import ReloadableApp
+    from pycodex_router.direct import ensure_direct_runtime, stop_direct_runtime
+    from pycodex_router.protocol import (
+        PEER_DIRECT_ACK_HEADER,
+        PEER_DIRECT_PATH,
+        issue_direct_ticket,
+    )
+
+    async def noop_preflight():
+        return None
+
+    monkeypatch.setattr("workspace_server.owned_process.preflight_check", noop_preflight)
+    monkeypatch.setattr("workspace_server.owned_process.purge_reloadable_modules", dict)
+
+    cfg_a = tmp_path / "home_a" / "config.toml"
+    cfg_a.parent.mkdir(parents=True)
+    cfg_a.write_text('model = "m-a"\n', encoding="utf-8")
+
+    cfg_b = tmp_path / "home_b" / "config.toml"
+    cfg_b.parent.mkdir(parents=True)
+    cfg_b.write_text('model = "m-b"\n[profiles.fast]\nmodel = "m-fast"\n', encoding="utf-8")
+
+    gate = create_router_app("router-password", aliases_path=tmp_path / "aliases.json")
+    tunnel = create_tunnel_app(gate.state.router)
+    async with serve(gate) as router_addr, serve(tunnel) as tunnel_addr:
+        gate.state.router.api_port = urlsplit(router_addr).port
+        target = client_target(tunnel_addr, gate.state.router.registration_key)
+
+        shell_a = ReloadableApp(
+            lambda: build_cli_workspace_app(tmp_path / "ws_a", cfg_a, password="pw-a")[0]
+        )
+        shell_b = ReloadableApp(
+            lambda: build_cli_workspace_app(tmp_path / "ws_b", cfg_b, password="pw-b")[0]
+        )
+        shell_a.router = RouterClient(
+            shell_a.current_app, target, "modern-a", 6007, shell_a.router_inventory
+        )
+        shell_b.router = RouterClient(
+            shell_b.current_app, target, "modern-b", 6008, shell_b.router_inventory
+        )
+
+        async with serve(shell_a), serve(shell_b):
+            await eventually(
+                lambda: shell_a.router.connected and shell_b.router.connected
+            )
+            ctrl_ws_b = gate.state.router.nodes[shell_b.router.node_id].websocket
+
+            async with ip_browser(router_addr) as browser:
+                await login(browser, password="router-password")
+                await verify_device(browser, shell_a.router.node_id)
+                await verify_device(browser, shell_b.router.node_id)
+                base_a = router_addr + "/n/" + shell_a.router.node_id
+                base_b = router_addr + "/n/" + shell_b.router.node_id
+
+                # Reload modern shell B TWICE without control connection reconnecting!
+                for _round in range(2):
+                    assert (
+                        await browser.post(base_b + "/login", json={"password": "pw-b"})
+                    ).status_code == 200
+                    await stop_direct_runtime(shell_b.router)
+                    assert (
+                        await browser.post(base_b + "/w/work/api/reload", json={})
+                    ).json() == {"ok": True, "status": "reloaded"}
+
+                assert (
+                    gate.state.router.nodes[shell_b.router.node_id].websocket
+                    is ctrl_ws_b
+                )
+                port_gen2 = shell_b.router.direct_ports[0]
+                assert port_gen2 > 0
+                await eventually(
+                    lambda: gate.state.router.nodes[shell_b.router.node_id].direct[
+                        "port"
+                    ]
+                    == port_gen2
+                )
+
+                # Trigger probe from A -> B and verify direct shortcut hits new port_gen2!
+                assert (
+                    await browser.post(base_a + "/login", json={"password": "pw-a"})
+                ).status_code == 200
+                r1 = await browser.get(
+                    base_a + "/w/work/api/peer-nodes/" + shell_b.router.node_id + "/profiles"
+                )
+                assert r1.status_code == 200
+                await eventually(
+                    lambda: bool(
+                        shell_a.router._direct_runtime.grants.get(shell_b.router.node_id)
+                    )
+                )
+                assert shell_a.router._direct_runtime.grants[shell_b.router.node_id][
+                    "url"
+                ].endswith(":{0}{1}".format(port_gen2, PEER_DIRECT_PATH))
+
+                orig_peer_conn = gate.state.router.peer_connection
+
+                @asynccontextmanager
+                async def _forbid_relay(*_a, **_kw):
+                    raise AssertionError("expected direct shortcut after double reload")
+                    yield
+
+                gate.state.router.peer_connection = _forbid_relay
+                try:
+                    r2 = await browser.get(
+                        base_a
+                        + "/w/work/api/peer-nodes/"
+                        + shell_b.router.node_id
+                        + "/profiles"
+                    )
+                    assert r2.status_code == 200
+                    assert r2.json()["profiles"] == ["fast"]
+                finally:
+                    gate.state.router.peer_connection = orig_peer_conn
+
+            # Duplicate ACK headers close socket cleanly and raise ValueError
+            dup_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            dup_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            dup_sock.bind(("127.0.0.1", 0))
+            dup_port = dup_sock.getsockname()[1]
+            dup_conns = []
+
+            async def _dup_handler(ws):
+                dup_conns.append(ws)
+                try:
+                    await ws.wait_closed()
+                except Exception:
+                    pass
+
+            dup_srv = await ws_serve(
+                _dup_handler,
+                sock=dup_sock,
+                extra_headers=[
+                    (PEER_DIRECT_ACK_HEADER, "a1"),
+                    (PEER_DIRECT_ACK_HEADER, "a2"),
+                ],
+            )
+            try:
+                with pytest.raises(ValueError):
+                    await shell_a.router._direct_runtime._dial_direct_url(
+                        "ws://127.0.0.1:{0}{1}".format(dup_port, PEER_DIRECT_PATH),
+                        "tok",
+                        "a1",
+                    )
+                await eventually(lambda: bool(dup_conns) and not dup_conns[0].open)
+            finally:
+                dup_srv.close()
+                await dup_srv.wait_closed()
+
+            # Malformed body event wakes & exits cleanly; expired idle connection releases slot
+            b_ws_url = "ws://127.0.0.1:{0}{1}".format(
+                shell_b.router.direct_ports[0], PEER_DIRECT_PATH
+            )
+            short_ticket = issue_direct_ticket(
+                shell_a.router.node_id,
+                shell_b.router.node_id,
+                int(time.time()) + 2,
+                shell_b.router._identity_key,
+            )
+            async with connect(
+                b_ws_url, extra_headers={"Authorization": "Bearer " + short_ticket}
+            ) as bad_body_ws:
+                await bad_body_ws.send(
+                    encode(
+                        {
+                            "type": "open",
+                            "scope": {
+                                "type": "http",
+                                "method": "POST",
+                                "scheme": "http",
+                                "path": "/api/peer-proxy",
+                                "query_string": b"",
+                                "headers": [[b"x-peer-profile", b"base"]],
+                            },
+                        }
+                    )
+                )
+                assert decode(await bad_body_ws.recv())["type"] == "open.ack"
+                await bad_body_ws.send(
+                    encode({"type": "http.request", "body": b"part1", "more_body": True})
+                )
+                await bad_body_ws.send(encode({"type": "unexpected.garbage"}))
+                await eventually(lambda: not bad_body_ws.open)
+
+            await eventually(
+                lambda: len(shell_b.router._direct_runtime.inbound_channels) <= 1
+            )
+            before_set = set(shell_b.router._direct_runtime.inbound_channels)
+            ticket2 = issue_direct_ticket(
+                shell_a.router.node_id,
+                shell_b.router.node_id,
+                int(time.time()) + 2,
+                shell_b.router._identity_key,
+            )
+            idle_ws = await connect(
+                b_ws_url, extra_headers={"Authorization": "Bearer " + ticket2}
+            )
+            try:
+                await idle_ws.send(
+                    encode(
+                        {
+                            "type": "open",
+                            "scope": {
+                                "type": "http",
+                                "method": "GET",
+                                "scheme": "http",
+                                "path": "/api/peer-profiles",
+                                "query_string": b"",
+                                "headers": [],
+                            },
+                        }
+                    )
+                )
+                assert decode(await idle_ws.recv())["type"] == "open.ack"
+                await idle_ws.send(
+                    encode({"type": "http.request", "body": b"", "more_body": False})
+                )
+                assert decode(await idle_ws.recv())["type"] == "http.response.start"
+                assert decode(await idle_ws.recv())["type"] == "http.response.body"
+                added = shell_b.router._direct_runtime.inbound_channels - before_set
+                assert len(added) == 1
+                srv_side_ws = next(iter(added))
+                await eventually(
+                    lambda: srv_side_ws
+                    not in shell_b.router._direct_runtime.inbound_channels
+                    and not idle_ws.open
+                )
+            finally:
+                await idle_ws.close()
+
+            # Interleaved start/stop serialization leaves zero orphan servers
+            await asyncio.gather(
+                ensure_direct_runtime(shell_b.router),
+                stop_direct_runtime(shell_b.router),
+            )
+            if shell_b.router._direct_runtime is None:
+                assert shell_b.router.direct_ports == ()
+
+

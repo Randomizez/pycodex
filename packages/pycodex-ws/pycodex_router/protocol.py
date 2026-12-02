@@ -2,10 +2,17 @@
 
 import base64
 import hashlib
+import hmac
+import ipaddress
 import json
 import re
+import secrets
 from http.cookies import SimpleCookie
 from urllib.parse import urlsplit, urlunsplit
+
+PEER_DIRECT_PATH = "/tunnel/peer-direct"
+PEER_DIRECT_ACK_HEADER = "X-Pycodex-Peer-Ack"
+_NODE_ID_RE = re.compile(r"^[a-z2-7]{52}$")
 
 
 def normalize_api_url(value):
@@ -98,6 +105,116 @@ def peer_profile_request(scope):
 
 def trusted_peer_request(scope):
     return scope.get("pycodex.peer_access") is True and peer_profile_request(scope)
+
+
+def direct_node_secret(identity_key):
+    if not isinstance(identity_key, str) or not re.fullmatch(
+        "[0-9a-f]{64}", identity_key
+    ):
+        raise ValueError("invalid device identity key")
+    return hmac.new(
+        bytes.fromhex(identity_key), b"pycodex-peer-direct-v1", hashlib.sha256
+    ).digest()
+
+
+def issue_direct_ticket(caller_id, target_id, exp, target_identity_key):
+    if (
+        not isinstance(caller_id, str)
+        or not _NODE_ID_RE.fullmatch(caller_id)
+        or not isinstance(target_id, str)
+        or not _NODE_ID_RE.fullmatch(target_id)
+        or caller_id == target_id
+        or type(exp) is not int
+        or exp <= 0
+    ):
+        raise ValueError("invalid peer direct ticket parameters")
+    body = "{0}.{1}.{2}".format(caller_id, target_id, exp)
+    mac = hmac.new(
+        direct_node_secret(target_identity_key),
+        ("dial:" + body).encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    return body + "." + mac
+
+
+def verify_direct_ticket(ticket, target_identity_key, expected_target_id, now):
+    if not isinstance(ticket, str) or len(ticket) > 256:
+        return None
+    parts = ticket.split(".")
+    if len(parts) != 4:
+        return None
+    caller_id, target_id, exp_text, mac = parts
+    if (
+        not _NODE_ID_RE.fullmatch(caller_id)
+        or not _NODE_ID_RE.fullmatch(target_id)
+        or target_id != expected_target_id
+        or caller_id == target_id
+        or not exp_text.isdigit()
+        or not re.fullmatch("[0-9a-f]{64}", mac)
+    ):
+        return None
+    exp = int(exp_text)
+    if now >= exp:
+        return None
+    body = "{0}.{1}.{2}".format(caller_id, target_id, exp)
+    expected_mac = hmac.new(
+        direct_node_secret(target_identity_key),
+        ("dial:" + body).encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not secrets.compare_digest(mac, expected_mac):
+        return None
+    return caller_id, exp
+
+
+def direct_ticket_ack(ticket, target_identity_key):
+    return hmac.new(
+        direct_node_secret(target_identity_key),
+        ("ack:" + ticket).encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def normalize_direct_ip(host):
+    if not isinstance(host, str) or not host or "%" in host:
+        return None
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    if (
+        addr.is_loopback
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_link_local
+    ):
+        return None
+    return addr
+
+
+def validate_direct_info(value):
+    if not isinstance(value, dict) or set(value) != {"port", "addrs"}:
+        raise ValueError("invalid router direct metadata")
+    port = value["port"]
+    raw_addrs = value["addrs"]
+    if (
+        type(port) is not int
+        or not 1 <= port <= 65535
+        or not isinstance(raw_addrs, list)
+        or len(raw_addrs) > 16
+    ):
+        raise ValueError("invalid router direct metadata")
+    addrs = []
+    for item in raw_addrs:
+        addr = normalize_direct_ip(item)
+        if addr is None or addr.version != 4:
+            raise ValueError("invalid router direct address")
+        if addr.compressed not in addrs:
+            addrs.append(addr.compressed)
+    return {"port": port, "addrs": addrs}
 
 
 def tunnel_url(target, endpoint):

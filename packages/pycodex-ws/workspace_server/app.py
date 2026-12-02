@@ -184,10 +184,26 @@ def create_app(
         peer_provider, lambda: manager.peer_config
     )
 
+    async def start(launcher=None) -> None:
+        router_client = getattr(app.state, "router_client", None)
+        if router_client is not None:
+            from pycodex_router.client import router_client_loop
+            from pycodex_router.direct import ensure_direct_runtime
+
+            rloop = router_client_loop(router_client)
+            if rloop is not None and rloop.is_running():
+                await ensure_direct_runtime(router_client)
+        await manager.start(launcher)
+
     async def close() -> None:
         try:
             await manager.close()
         finally:
+            router_client = getattr(app.state, "router_client", None)
+            if router_client is not None:
+                from pycodex_router.direct import stop_direct_runtime
+
+                await stop_direct_runtime(router_client)
             try:
                 await vscode.close()
             finally:
@@ -196,7 +212,7 @@ def create_app(
                 finally:
                     await run_in_threadpool(close_peer_provider)
 
-    app = _create_lifespan_app(manager.start, close)
+    app = _create_lifespan_app(start, close)
     app.state.drain = partial(manager.close, True)
     app.state.peer_bridge = peer_bridge
     sharing = WorkspaceSharing(password, multi=False)
@@ -244,12 +260,24 @@ def create_multi_workspace_app(
                 node_identity_key_path(app.state.codex_home, registry.config_path),
                 getattr(router_client, "_identity_key", None),
             )
+        if router_client is not None:
+            from pycodex_router.client import router_client_loop
+            from pycodex_router.direct import ensure_direct_runtime
+
+            rloop = router_client_loop(router_client)
+            if rloop is not None and rloop.is_running():
+                await ensure_direct_runtime(router_client)
         await registry.start(launcher)
 
     async def close() -> None:
         try:
             await registry.close()
         finally:
+            router_client = getattr(app.state, "router_client", None)
+            if router_client is not None:
+                from pycodex_router.direct import stop_direct_runtime
+
+                await stop_direct_runtime(router_client)
             try:
                 await vscode.close()
             finally:

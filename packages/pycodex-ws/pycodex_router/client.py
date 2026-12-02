@@ -9,6 +9,7 @@ import secrets
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatusCode
 from websockets.legacy.client import connect
 
+from .direct import direct_peer_forward, ensure_direct_runtime, stop_direct_runtime
 from .protocol import (
     decode, device_id, encode, normalize_api_url, parse_target, send_event, tunnel_url,
 )
@@ -148,17 +149,75 @@ async def peer_list_nodes(client):
     raise OSError("peer tunnel error (ConnectionClosed)")
 
 
+async def _relay_client_http(ch, receive, send, buffered_first=None, send_disconnect=False):
+    request_done = False
+    response_started = False
+    response_done = False
+    disconnected = False
+
+    async def requests():
+        nonlocal buffered_first, request_done, disconnected
+        if buffered_first is None:
+            buffered_first = await receive()
+        first_msg = buffered_first
+        if first_msg["type"] == "http.disconnect":
+            disconnected = True
+            return
+        await send_event(ch.send, first_msg)
+        if not first_msg.get("more_body", False):
+            request_done = True
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                disconnected = True
+                if send_disconnect:
+                    try:
+                        await ch.send(encode({"type": "http.disconnect"}))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                return
+            if not request_done:
+                await send_event(ch.send, message)
+                if not message.get("more_body", False):
+                    request_done = True
+
+    async def responses():
+        nonlocal response_started, response_done
+        while True:
+            event = decode(await ch.recv())
+            if event.get("type") not in {"http.response.start", "http.response.body"}:
+                raise ValueError("invalid peer response event")
+            response_started = True
+            await send(event)
+            if event["type"] == "http.response.body" and not event.get("more_body", False):
+                response_done = True
+                return
+
+    tasks = [asyncio.create_task(requests()), asyncio.create_task(responses())]
+    try:
+        done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return buffered_first, response_started, (request_done and response_done and not disconnected)
+
+
 async def peer_forward(client, target_node_id, scope, receive, send):
     if client is None or not client.connected:
         raise OSError("router tunnel is not connected")
+    if await direct_peer_forward(client, target_node_id, scope, receive, send):
+        return
     buffered_first = None
     for allow_pooled in (True, False):
         ch = None
         reused = False
-        request_done = False
+        reusable = False
         response_started = False
-        response_done = False
-        disconnected = False
         try:
             ch, reused = await _acquire_peer_channel(client, allow_pooled=allow_pooled)
             await ch.send(
@@ -171,59 +230,9 @@ async def peer_forward(client, target_node_id, scope, receive, send):
                     }
                 )
             )
-
-            async def requests():
-                nonlocal buffered_first, request_done, disconnected
-                if buffered_first is None:
-                    buffered_first = await receive()
-                first_msg = buffered_first
-                if first_msg["type"] == "http.disconnect":
-                    disconnected = True
-                    return
-                await send_event(ch.send, first_msg)
-                if not first_msg.get("more_body", False):
-                    request_done = True
-                while True:
-                    message = await receive()
-                    if message["type"] == "http.disconnect":
-                        disconnected = True
-                        return
-                    if not request_done:
-                        await send_event(ch.send, message)
-                        if not message.get("more_body", False):
-                            request_done = True
-
-            async def responses():
-                nonlocal response_started, response_done
-                while True:
-                    event = decode(await ch.recv())
-                    if event.get("type") not in {
-                        "http.response.start",
-                        "http.response.body",
-                    }:
-                        raise ValueError("invalid peer response event")
-                    response_started = True
-                    await send(event)
-                    if event["type"] == "http.response.body" and not event.get(
-                        "more_body", False
-                    ):
-                        response_done = True
-                        return
-
-            tasks = [
-                asyncio.create_task(requests()),
-                asyncio.create_task(responses()),
-            ]
-            try:
-                done, _pending = await asyncio.wait(
-                    tasks, return_when=asyncio.FIRST_COMPLETED
-                )
-                for task in done:
-                    task.result()
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+            buffered_first, response_started, reusable = await _relay_client_http(
+                ch, receive, send, buffered_first=buffered_first
+            )
             return
         except ConnectionClosed as exc:
             if reused and not response_started and (
@@ -239,9 +248,6 @@ async def peer_forward(client, target_node_id, scope, receive, send):
             ) from exc
         finally:
             if ch is not None:
-                reusable = (
-                    request_done and response_done and not disconnected
-                )
                 await _release_peer_channel(client, ch, reusable)
 
 
@@ -364,6 +370,11 @@ class RouterClient:
         self.connected = False
         self.api_url = None
         self.loop = None
+        self.direct_ports = ()
+        self._direct_in_register = True
+        self._router_supports_direct = None
+        self._registered_direct_info = None
+        self._direct_runtime = None
         self._task = None
         self._channels = set()
         self._peer_pool = deque()
@@ -387,6 +398,7 @@ class RouterClient:
         if self._task is not None:
             raise RuntimeError("router client is already started")
         self.loop = asyncio.get_running_loop()
+        await ensure_direct_runtime(self)
         self._task = asyncio.create_task(self._run())
 
     async def close(self):
@@ -394,6 +406,7 @@ class RouterClient:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
+        await stop_direct_runtime(self)
         await self._close_channels()
         if self._requests:
             await asyncio.gather(*tuple(self._requests))
@@ -422,6 +435,8 @@ class RouterClient:
             finally:
                 self.connected = False
                 self.api_url = None
+                self._router_supports_direct = None
+                self._registered_direct_info = None
 
             try:
                 await self._close_channels()
@@ -449,18 +464,20 @@ class RouterClient:
             delay = min(delay * 2, 30)
 
     async def _register(self, channel):
-        await channel.send(
-            encode(
-                {
-                    "type": "register",
-                    "version": 2,
-                    "identity_key": self._identity_key,
-                    "name": self.name,
-                    "port": self.port,
-                    "workspaces": self.workspaces(),
-                }
-            )
-        )
+        payload = {
+            "type": "register",
+            "version": 2,
+            "identity_key": self._identity_key,
+            "name": self.name,
+            "port": self.port,
+            "workspaces": self.workspaces(),
+        }
+        rt = getattr(self, "_direct_runtime", None)
+        sent_direct = None
+        if rt is not None and getattr(rt, "direct_info", None) is not None and getattr(rt, "listen_ports", ()):
+            sent_direct = rt.direct_info
+            payload["direct"] = sent_direct
+        await channel.send(encode(payload))
         reply = decode(await asyncio.wait_for(channel.recv(), 10))
         if reply.get("type") == "rejected":
             raise NodeIdInUse("router node id is still registered")
@@ -468,6 +485,10 @@ class RouterClient:
             raise ValueError("unexpected router registration response")
         api_url = reply.get("api_url")
         self.api_url = normalize_api_url(api_url) if api_url is not None else None
+        self._router_supports_direct = bool(reply.get("direct"))
+        self._registered_direct_info = (
+            sent_direct if self._router_supports_direct else None
+        )
 
     async def _session(self, channel):
         async def receive_requests():

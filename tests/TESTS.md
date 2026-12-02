@@ -221,7 +221,7 @@ Markdown 预览的相对目录、裸文件名不自动变成域名、明确 URL 
   保存的显式基础配置仍保持不变；`test_portable.py` 验证两种格式混用及默认
   selector 经上传/下载后仍可加载，基础和各 profile 的相对指令文件均保留。
 - `test_peer_profiles.py` 覆盖通过 `pycodex-router` `/tunnel/peer` 的在线节点与
-  profile 目录发现、`/api/peer-proxy` 跨节点无条件 HTTP/SSE 代理（方法/请求头/查询串/gzip 响应、流断开即时回收与本机监听端口回环防护）、
+  profile 目录发现、点对点 `/tunnel/peer-direct` 自动直连 shortcut（候选排序、双向票据握手防私网 IP 撞车、连接池复用、直连中断无感回退 `/tunnel/peer` 及旧外壳热重载启用）、`/api/peer-proxy` 跨节点无条件 HTTP/SSE 代理（方法/请求头/查询串/gzip 响应、流断开即时回收与本机监听端口回环防护）、
   跨节点 compat / 原生 `/v1/responses` / `pyagy`（含 `search_web`）薄配置代理与本地工具隔离、
   对端 `.env` 密钥轮换恢复（不污染全局 `os.environ`）、本机配置损坏时降级选择对端 profile、离线缓存恢复与持久化节点身份，
   以及无密码工作区与隧道路径的 403/1008 鉴权边界。节点/profile 二级选择弹窗的独立 Node

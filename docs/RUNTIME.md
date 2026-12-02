@@ -871,15 +871,24 @@ key while preserving the alias and its position.
 
 `RouterClient` accepts an optional `identity_key` (`load_node_identity_key`
 persists a `0600` 64-hex key file), maintains pre-warmed standby `/tunnel/data`
-channels (falling back cleanly if the router closes standby with `1008`), and
-pools `WebSocket /tunnel/peer` connections. `/tunnel/peer` on the router
+channels (falling back cleanly if the router closes standby with `1008`),
+pools `WebSocket /tunnel/peer` connections, and binds an automatic local
+`/tunnel/peer-direct` WebSocket shortcut listener. `/tunnel/peer` on the router
 authenticates the caller with the tunnel registration key plus an active
 verified device's `identity_key` and supports persistent connection reuse across
 `"peers"` (verified online peer `{id, name, alias}` in saved alias order, excluding the
-caller) and `"open"` (streaming HTTP relay to a target `node_id` over a standby
-or newly connected `/tunnel/data` channel with `scope["pycodex.peer_access"] = True`
-and full caller headers preserved, restricted by `peer_profile_request` to
-`GET /api/peer-profiles*` and `/api/peer-proxy`).
+caller), `"direct_advertise"` / `"direct_grant"` (endpoint registration and
+short-lived `HMAC-SHA256` tickets plus mutual handshake acks derived from the
+target's `identity_key`), and `"open"` (streaming HTTP relay to a target
+`node_id` over a standby or newly connected `/tunnel/data` channel with
+`scope["pycodex.peer_access"] = True` and full caller headers preserved,
+restricted by `peer_profile_request` to `GET /api/peer-profiles*` and
+`/api/peer-proxy`). `peer_forward` sends cold requests immediately over
+`/tunnel/peer` while probing direct candidates in the background, reuses pooled
+direct WebSockets once verified, and transparently falls back to `/tunnel/peer`
+if a direct channel is unavailable before `open.ack`. In-process `POST api/reload`
+starts or replaces the direct listener on existing outer shells without
+restarting the server process.
 
 CLI workspace servers launched with `--listen-to` persist a per-workspace-config
 node identity key in `<codex-home>/router-nodes/<sha256>.key` (`0600`) so the
