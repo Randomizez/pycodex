@@ -1,86 +1,40 @@
-"""Direct peer-to-peer and browser shortcut with automatic fallback to router relay."""
+"""Direct peer-to-peer WebSocket shortcut with automatic fallback to router relay."""
 
 import asyncio
 from collections import deque
+import http
 import ipaddress
-import json
-import re
 import secrets
 import socket
 import time
-import urllib.request
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from websockets.legacy.client import connect
+from websockets.legacy.server import serve
 
 from .protocol import (
-    BROWSER_DIRECT_COOKIE,
-    BROWSER_HANDOFF_PATH,
-    BROWSER_PING_PATH,
     PEER_DIRECT_ACK_HEADER,
     PEER_DIRECT_PATH,
     decode,
     direct_ticket_ack,
     encode,
-    external_call_request,
-    issue_browser_session,
-    issue_browser_ticket,
     normalize_direct_ip,
     peer_profile_request,
     request_scope,
     send_event,
-    verify_browser_session,
-    verify_browser_ticket,
     verify_direct_ticket,
 )
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
-DIRECT_PORT_CANDIDATES = tuple(range(6001, 6017))
-_ENTRY_PATH_RE = re.compile(r"^/(?:w/[A-Za-z0-9_-]+/?)?$")
-_PING_CORS_HEADERS = [
-    (b"access-control-allow-origin", b"*"),
-    (b"access-control-allow-methods", b"GET, OPTIONS"),
-    (b"access-control-allow-private-network", b"true"),
-    (b"cache-control", b"no-store"),
-]
-_PROBE_TEMPLATE = """<!doctype html><meta charset="utf-8"><title>Connecting…</title><script>
-(function(){
-  var cfg = __CFG__;
-  var failKey = "pycodex:nodirect:" + cfg.id, done = false, ctrls = [], pending = cfg.addrs.length;
-  function fallback() {
-    var u = new URL(location.href); u.searchParams.set("_direct", "0"); location.replace(u.toString());
-  }
-  try { if (Number(sessionStorage.getItem(failKey)) > Date.now() - 60000) return fallback(); } catch (e) {}
-  function finish(addr) {
-    if (done) return;
-    done = true;
-    ctrls.forEach(function(c) { c.abort(); });
-    if (!addr) { try { sessionStorage.setItem(failKey, String(Date.now())); } catch (e) {} return fallback(); }
-    location.replace("http://" + addr + ":" + cfg.port + cfg.handoff
-      + "?ticket=" + encodeURIComponent(cfg.ticket) + "&next=" + encodeURIComponent(cfg.next) + location.hash);
-  }
-  if (!pending) return finish(null);
-  var timer = setTimeout(function() { finish(null); }, 600);
-  cfg.addrs.forEach(function(addr) {
-    var c = new AbortController(); ctrls.push(c);
-    fetch("http://" + addr + ":" + cfg.port + cfg.ping, {mode: "cors", cache: "no-store", signal: c.signal})
-      .then(function(r) { return r.ok ? r.json() : null; })
-      .then(function(d) {
-        if (d && d.node_id === cfg.id) { clearTimeout(timer); finish(addr); }
-        else if (--pending === 0) { clearTimeout(timer); finish(null); }
-      })
-      .catch(function() { if (--pending === 0) { clearTimeout(timer); finish(null); } });
-  });
-})();
-</script>"""
+DIRECT_PORT_CANDIDATES = tuple(range(6000, 6017))
 
 
-def _bind_direct_socket(port_candidates=DIRECT_PORT_CANDIDATES, preferred_port=None):
-    rest = [p for p in port_candidates if p != preferred_port]
-    secrets.SystemRandom().shuffle(rest)
-    head = [preferred_port] if type(preferred_port) is int and preferred_port > 0 else []
-    for port in head + rest + [0]:
+def _bind_direct_socket(port_candidates=DIRECT_PORT_CANDIDATES):
+    candidates = list(port_candidates)
+    secrets.SystemRandom().shuffle(candidates)
+    candidates.append(0)
+    for port in candidates:
         sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -89,8 +43,6 @@ def _bind_direct_socket(port_candidates=DIRECT_PORT_CANDIDATES, preferred_port=N
             else:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("0.0.0.0", port))
-            sock.listen(128)
-            sock.setblocking(False)
             return sock
         except OSError:
             if sock is not None:
@@ -131,32 +83,6 @@ def discover_local_ips(control_url=None):
     return addrs
 
 
-def discover_observed_ip(api_url, identity_key, node_id, node_name):
-    if not api_url:
-        return False, None
-    req = urllib.request.Request(
-        api_url.rstrip("/") + "/api/workspaces",
-        headers={"Authorization": "Bearer " + identity_key},
-    )
-    try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=2.0) as resp:
-            if resp.status != 200:
-                return False, None
-            payload = json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return False, None
-    prefix = str(node_name) + "/"
-    for item in payload.get("nodes") or ():
-        if isinstance(item, dict) and item.get("id") == node_id:
-            label = item.get("name", "")
-            if isinstance(label, str) and label.startswith(prefix) and ":" in label:
-                addr = normalize_direct_ip(label[len(prefix) :].rsplit(":", 1)[0].strip("[]"))
-                if addr is not None and addr.version == 4:
-                    return True, addr.compressed
-            return True, None
-    return False, None
-
-
 def rank_direct_candidates(grant, local_ips, own_port=0):
     port = grant.get("port")
     if type(port) is not int or not 1 <= port <= 65535:
@@ -194,61 +120,9 @@ class _DisconnectHook:
         await self._fn()
 
 
-class _AsgiServerWS:
-    def __init__(self, receive, send):
-        self._receive, self._send, self.open = receive, send, True
-
-    async def recv(self):
-        msg = await self._receive()
-        if msg["type"] == "websocket.disconnect":
-            self.open = False
-            raise ConnectionClosed(None, None)
-        text = msg.get("text")
-        return text if text is not None else msg.get("bytes", b"")
-
-    async def send(self, data):
-        if not self.open:
-            raise ConnectionClosed(None, None)
-        await self._send({"type": "websocket.send", "bytes" if isinstance(data, bytes) else "text": data})
-
-    async def close(self, code=1000):
-        if not self.open:
-            return
-        self.open = False
-        try:
-            await self._send({"type": "websocket.close", "code": code})
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
-
-
-def _bearer(auth):
+def _bearer(headers):
+    auth = headers.get("Authorization", "")
     return auth[7:].strip() if len(auth) > 7 and auth[:7].lower() == "bearer " else ""
-
-
-def _clean_next_path(val):
-    ok = isinstance(val, str) and val.startswith("/") and not val.startswith("//") and "\\" not in val
-    return val if ok and all(32 <= ord(c) != 127 for c in val) else "/"
-
-
-def _same_http_origin(hdrs):
-    origin = hdrs.get(b"origin")
-    host = hdrs.get(b"host", b"")
-    return origin is None or (bool(host) and origin.lower() == b"http://" + host.lower())
-
-
-def _cookie_tokens(cookie_bytes, name):
-    if not cookie_bytes:
-        return ()
-    parts = [p.strip().partition("=") for p in cookie_bytes.decode("latin-1").split(";")]
-    return [val for key, sep, val in parts if sep and key == name and val]
-
-
-async def _send_http(send, status, body=b"", headers=()):
-    hdrs = [(b"content-length", str(len(body)).encode("ascii"))] + list(headers)
-    await send({"type": "http.response.start", "status": status, "headers": hdrs})
-    await send({"type": "http.response.body", "body": body, "more_body": False})
 
 
 async def _quiet_close(ws, code=1000):
@@ -266,14 +140,8 @@ class _DirectPeerRuntime:
         self.loop = loop
         self.active = False
         self.server = None
-        self._server_state = None
-        self._base_app = None
         self.listen_ports = ()
         self.local_ips = []
-        self.observed_ip = None
-        self._observed_checked = False
-        self._observed_retry_at = 0.0
-        self._used_nonces = {}
         self.direct_info = None
         self.inbound_channels = set()
         self.outbound_channels = set()
@@ -286,35 +154,29 @@ class _DirectPeerRuntime:
         self._hook = _DisconnectHook(self._on_disconnect)
 
     async def start(self):
-        import uvicorn
-
         self.active = True
-        self._base_app = getattr(self.client, "_direct_base_app", self.client.app)
-        self.client._direct_base_app = self._base_app
-        self.client.app = self._tunnel_app
         try:
             self.local_ips = await self.loop.run_in_executor(
                 None, discover_local_ips, getattr(self.client, "control_url", None)
             )
-            sock = _bind_direct_socket(preferred_port=getattr(self.client, "_preferred_direct_port", None))
+            sock = _bind_direct_socket()
             if sock is not None:
                 try:
                     port = int(sock.getsockname()[1])
-                    cfg = uvicorn.Config(
-                        self._asgi, loop="asyncio", ws="websockets", interface="asgi3",
-                        lifespan="off", access_log=False, log_config=None, proxy_headers=False,
-                        ws_max_size=32 * 1024 * 1024,
-                        ws_ping_interval=20.0, ws_ping_timeout=20.0,
-                    )
-                    cfg.load()
-                    state = uvicorn.server.ServerState()
-                    self._server_state = state
-                    self.server = await self.loop.create_server(
-                        lambda: cfg.http_protocol_class(config=cfg, server_state=state, app_state={}),
+                    self.server = await serve(
+                        self._handle_inbound,
                         sock=sock,
+                        process_request=self._check_handshake,
+                        extra_headers=self._ack_headers,
+                        open_timeout=5,
+                        close_timeout=2,
+                        ping_interval=20,
+                        ping_timeout=20,
+                        max_size=32 * 1024 * 1024,
+                        max_queue=4,
+                        compression=None,
                     )
                     self.listen_ports = (port,)
-                    self.client._preferred_direct_port = port
                     self.direct_info = {"port": port, "addrs": self.local_ips}
                 except OSError:
                     sock.close()
@@ -326,185 +188,28 @@ class _DirectPeerRuntime:
             await self.close()
             raise
 
-    async def _ensure_observed_ip(self):
-        now = time.time()
-        api_url = getattr(self.client, "api_url", None)
-        if self._observed_checked or now < self._observed_retry_at or not api_url:
-            return
-        self._observed_retry_at = now + 10.0
-        ok, ip = await self.loop.run_in_executor(
-            None, discover_observed_ip, api_url, self.client._identity_key,
-            self.client.node_id, getattr(self.client, "name", ""),
+    async def _check_handshake(self, path, headers):
+        if path != PEER_DIRECT_PATH:
+            return http.HTTPStatus.NOT_FOUND, [], b""
+        if "Origin" in headers or "Sec-Fetch-Site" in headers:
+            return http.HTTPStatus.FORBIDDEN, [], b""
+        if not self.active or not self.client.connected or len(self.inbound_channels) >= 64:
+            return http.HTTPStatus.SERVICE_UNAVAILABLE, [], b""
+        if verify_direct_ticket(_bearer(headers), self.client._identity_key, self.client.node_id, time.time()) is None:
+            return http.HTTPStatus.FORBIDDEN, [], b""
+        return None
+
+    def _ack_headers(self, _path, headers):
+        tok = _bearer(headers)
+        return [(PEER_DIRECT_ACK_HEADER, direct_ticket_ack(tok, self.client._identity_key))] if tok else []
+
+    async def _handle_inbound(self, ws):
+        verified = verify_direct_ticket(
+            _bearer(ws.request_headers), self.client._identity_key, self.client.node_id, time.time()
         )
-        if ok:
-            self._observed_checked, self.observed_ip = True, ip
-
-    async def _tunnel_app(self, scope, receive, send):
-        path = scope.get("path", "")
-        if (
-            self.active and self.client.connected and self.listen_ports
-            and scope.get("type") == "http" and scope.get("method") == "GET" and scope.get("scheme") == "http"
-            and not scope.get("pycodex.agent_access") and not scope.get("pycodex.peer_access")
-            and _ENTRY_PATH_RE.fullmatch(path) is not None
-        ):
-            hdrs = {
-                k.lower(): v.decode("latin-1").strip().lower()
-                for k, v in scope.get("headers", ())
-                if k.lower() in (b"accept", b"sec-fetch-dest")
-            }
-            qs = scope.get("query_string", b"").decode("latin-1")
-            if (
-                "text/html" in hdrs.get(b"accept", "")
-                and hdrs.get(b"sec-fetch-dest", "document") == "document"
-                and parse_qs(qs, keep_blank_values=True).get("_direct") != ["0"]
-            ):
-                await self._ensure_observed_ip()
-                addrs = []
-                for item in [self.observed_ip] + list(self.local_ips) + ["127.0.0.1"]:
-                    if item and item not in addrs:
-                        addrs.append(item)
-                await receive()
-                cfg = json.dumps({
-                    "id": self.client.node_id,
-                    "port": self.listen_ports[0],
-                    "addrs": addrs,
-                    "ticket": issue_browser_ticket(self.client.node_id, int(time.time()) + 30, self.client._identity_key),
-                    "next": _clean_next_path(scope["path"] + ("?" + qs if qs else "")),
-                    "ping": BROWSER_PING_PATH,
-                    "handoff": BROWSER_HANDOFF_PATH,
-                }, separators=(",", ":")).replace("<", "\\u003c")
-                await _send_http(
-                    send, 200, _PROBE_TEMPLATE.replace("__CFG__", cfg).encode("utf-8"),
-                    [(b"content-type", b"text/html; charset=utf-8"), (b"cache-control", b"no-store")],
-                )
-                return
-        await self._base_app(scope, receive, send)
-
-    async def _asgi(self, scope, receive, send):
-        if not self.active:
-            cur = getattr(self.client, "_direct_runtime", None)
-            if cur is not None and cur is not self and getattr(cur, "active", False):
-                await cur._asgi(scope, receive, send)
-                return
-            if scope["type"] == "websocket":
-                await receive()
-                await send({"type": "websocket.close", "code": 1013})
-            elif scope["type"] == "http":
-                await _send_http(send, 503)
+        if verified is None:
+            await _quiet_close(ws, 1008)
             return
-
-        path = scope.get("path", "")
-        if path == PEER_DIRECT_PATH:
-            if scope["type"] != "websocket":
-                await _send_http(send, 426)
-                return
-            await receive()
-            hdrs = {k.lower(): v for k, v in scope.get("headers", ())}
-            if b"origin" in hdrs or b"sec-fetch-site" in hdrs:
-                await send({"type": "websocket.close", "code": 1008})
-                return
-            if not self.client.connected or len(self.inbound_channels) >= 64:
-                await send({"type": "websocket.http.response.start", "status": 503, "headers": []})
-                await send({"type": "websocket.http.response.body", "body": b""})
-                return
-            tok = _bearer(hdrs.get(b"authorization", b"").decode("latin-1"))
-            verified = verify_direct_ticket(tok, self.client._identity_key, self.client.node_id, time.time())
-            if verified is None:
-                await send({"type": "websocket.close", "code": 1008})
-                return
-            ack = direct_ticket_ack(tok, self.client._identity_key)
-            await send({
-                "type": "websocket.accept",
-                "headers": [(PEER_DIRECT_ACK_HEADER.encode("ascii"), ack.encode("ascii"))],
-            })
-            await self._handle_inbound(_AsgiServerWS(receive, send), verified)
-            return
-
-        if scope["type"] == "http" and path == BROWSER_PING_PATH:
-            if not self.client.connected:
-                await _send_http(send, 503, b"", _PING_CORS_HEADERS)
-            elif scope.get("method", "GET") == "OPTIONS":
-                await _send_http(send, 204, b"", _PING_CORS_HEADERS)
-            elif scope.get("method", "GET") != "GET":
-                await _send_http(send, 405, b"", _PING_CORS_HEADERS)
-            else:
-                body = json.dumps({"node_id": self.client.node_id}).encode("ascii")
-                await _send_http(send, 200, body, [(b"content-type", b"application/json")] + _PING_CORS_HEADERS)
-            return
-
-        if scope["type"] == "http" and path == BROWSER_HANDOFF_PATH:
-            if not self.client.connected or scope.get("method") != "GET":
-                await _send_http(send, 403)
-                return
-            params = parse_qs(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True)
-            now = time.time()
-            nonce = verify_browser_ticket(
-                (params.get("ticket") or [""])[0], self.client._identity_key, self.client.node_id, now
-            )
-            for k, exp in list(self._used_nonces.items()):
-                if exp <= now:
-                    self._used_nonces.pop(k, None)
-            if nonce is None or nonce in self._used_nonces:
-                await _send_http(send, 403)
-                return
-            if len(self._used_nonces) >= 512:
-                self._used_nonces.pop(next(iter(self._used_nonces)))
-            self._used_nonces[nonce] = now + 60.0
-            cookie_name = "{0}_{1}".format(BROWSER_DIRECT_COOKIE, self.client.node_id[:8])
-            session_tok = issue_browser_session(self.client.node_id, int(now) + 604800, self.client._identity_key)
-            cookie = "{0}={1}; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax".format(
-                cookie_name, session_tok
-            ).encode("ascii")
-            next_path = _clean_next_path((params.get("next") or ["/"])[0])
-            await _send_http(send, 303, b"", [
-                (b"location", next_path.encode("latin-1")),
-                (b"set-cookie", cookie),
-                (b"cache-control", b"no-store"),
-                (b"referrer-policy", b"no-referrer"),
-            ])
-            return
-
-        hdrs = {k.lower(): v for k, v in scope.get("headers", ())}
-        now = time.time()
-        cookie_name = "{0}_{1}".format(BROWSER_DIRECT_COOKIE, self.client.node_id[:8])
-        authed = self.client.connected and _same_http_origin(hdrs) and (
-            external_call_request(scope)
-            or any(
-                verify_browser_session(tok, self.client._identity_key, self.client.node_id, now)
-                for tok in _cookie_tokens(hdrs.get(b"cookie"), cookie_name)
-            )
-        )
-        if not authed:
-            if scope["type"] == "websocket":
-                await receive()
-                await send({"type": "websocket.close", "code": 1008})
-            elif scope["type"] == "http":
-                await _send_http(
-                    send, 403, b'{"error":"direct session authentication required"}',
-                    [(b"content-type", b"application/json"), (b"cache-control", b"no-store")],
-                )
-            return
-
-        clean_scope = dict(scope, **{"pycodex.agent_access": False, "pycodex.peer_access": False})
-        if scope["type"] != "http":
-            await self._base_app(clean_scope, receive, send)
-            return
-
-        async def secured_send(message):
-            if message["type"] == "http.response.start":
-                existing = {k.lower() for k, _ in message.get("headers", ())}
-                extra = []
-                if b"x-frame-options" not in existing:
-                    extra.append((b"x-frame-options", b"SAMEORIGIN"))
-                if b"content-security-policy" not in existing:
-                    extra.append((b"content-security-policy", b"frame-ancestors 'self'"))
-                if extra:
-                    message = dict(message, headers=list(message.get("headers", ())) + extra)
-            await send(message)
-
-        await self._base_app(clean_scope, receive, secured_send)
-
-    async def _handle_inbound(self, ws, verified):
         _caller_id, exp = verified
         self.inbound_channels.add(ws)
         try:
@@ -599,7 +304,7 @@ class _DirectPeerRuntime:
             await send_event(ws.send, message)
 
         try:
-            await self._base_app(clean_scope, receive, send)
+            await self.client.app(clean_scope, receive, send)
         finally:
             pump_task.cancel()
             await asyncio.gather(pump_task, return_exceptions=True)
@@ -646,9 +351,6 @@ class _DirectPeerRuntime:
 
     async def _on_disconnect(self):
         self.client._registered_direct_info = None
-        self.observed_ip = None
-        self._observed_checked = False
-        self._observed_retry_at = 0.0
         if not getattr(self.client, "_direct_in_register", False):
             self.router_supports_direct = None
         await self._reset()
@@ -673,25 +375,16 @@ class _DirectPeerRuntime:
         if not self.active:
             return
         self.active = False
-        if getattr(self.client, "app", None) is self._tunnel_app and self._base_app is not None:
-            self.client.app = self._base_app
         if isinstance(getattr(self.client, "_channels", None), set):
             self.client._channels.discard(self._hook)
         if self._advertise_task is not None:
             self._advertise_task.cancel()
             await asyncio.gather(self._advertise_task, return_exceptions=True)
         await self._reset()
-        state = self._server_state
-        self._server_state = None
-        if state is not None:
-            for conn in list(state.connections):
-                conn.shutdown()
         if self.server is not None:
-            srv = self.server
+            self.server.close()
+            await self.server.wait_closed()
             self.server = None
-            srv.close()
-            if not getattr(state, "tasks", None):
-                await srv.wait_closed()
         self.listen_ports = self.client.direct_ports = ()
 
     async def _dial_direct_url(self, url, ticket, expected_ack, open_timeout=0.8):
@@ -767,7 +460,7 @@ class _DirectPeerRuntime:
         task.add_done_callback(lambda d: self.probing.pop(target_id, None) if self.probing.get(target_id) is d else None)
 
     async def _probe_target(self, target_id):
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.05)
         if not self.active or not self.client.connected:
             return
         grant = await self._request_grant(target_id)

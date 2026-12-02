@@ -12,9 +12,6 @@ from urllib.parse import urlsplit, urlunsplit
 
 PEER_DIRECT_PATH = "/tunnel/peer-direct"
 PEER_DIRECT_ACK_HEADER = "X-Pycodex-Peer-Ack"
-BROWSER_PING_PATH = "/tunnel/browser-ping"
-BROWSER_HANDOFF_PATH = "/tunnel/browser-handoff"
-BROWSER_DIRECT_COOKIE = "pycodex_router_direct"
 _NODE_ID_RE = re.compile(r"^[a-z2-7]{52}$")
 
 
@@ -176,54 +173,6 @@ def direct_ticket_ack(ticket, target_identity_key):
         ("ack:" + ticket).encode("ascii"),
         hashlib.sha256,
     ).hexdigest()
-
-
-def _sign_browser_token(kind, target_id, exp, target_identity_key):
-    if not (isinstance(target_id, str) and _NODE_ID_RE.fullmatch(target_id) and type(exp) is int and exp > 0):
-        raise ValueError("invalid browser direct token parameters")
-    body = "{0}.{1}.{2}".format(target_id, exp, secrets.token_hex(8))
-    mac = hmac.new(direct_node_secret(target_identity_key), ("{0}:{1}".format(kind, body)).encode("ascii"), hashlib.sha256).hexdigest()
-    return body + "." + mac
-
-
-def _verify_browser_token(token, kind, target_identity_key, expected_target_id, now):
-    if not isinstance(token, str) or len(token) > 256:
-        return None
-    parts = token.split(".")
-    if len(parts) != 4:
-        return None
-    target_id, exp_text, nonce, mac = parts
-    if (
-        target_id != expected_target_id
-        or not _NODE_ID_RE.fullmatch(target_id)
-        or not exp_text.isdigit()
-        or int(exp_text) <= now
-        or not re.fullmatch("[0-9a-f]{16}", nonce)
-        or not re.fullmatch("[0-9a-f]{64}", mac)
-    ):
-        return None
-    expected = hmac.new(
-        direct_node_secret(target_identity_key),
-        ("{0}:{1}.{2}.{3}".format(kind, target_id, exp_text, nonce)).encode("ascii"),
-        hashlib.sha256,
-    ).hexdigest()
-    return nonce if secrets.compare_digest(mac, expected) else None
-
-
-def issue_browser_ticket(target_id, exp, target_identity_key):
-    return _sign_browser_token("handoff", target_id, exp, target_identity_key)
-
-
-def verify_browser_ticket(ticket, target_identity_key, expected_target_id, now):
-    return _verify_browser_token(ticket, "handoff", target_identity_key, expected_target_id, now)
-
-
-def issue_browser_session(target_id, exp, target_identity_key):
-    return _sign_browser_token("session", target_id, exp, target_identity_key)
-
-
-def verify_browser_session(token, target_identity_key, expected_target_id, now):
-    return _verify_browser_token(token, "session", target_identity_key, expected_target_id, now) is not None
 
 
 def normalize_direct_ip(host):
