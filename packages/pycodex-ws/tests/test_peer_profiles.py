@@ -2062,7 +2062,7 @@ async def test_rank_direct_candidates_orders_loopback_subnet_and_overlay():
         rank_direct_candidates,
     )
 
-    assert DIRECT_PORT_CANDIDATES == tuple(range(6000, 6017))
+    assert DIRECT_PORT_CANDIDATES == tuple(range(6001, 6017))
 
     s1 = _bind_direct_socket()
     assert s1 is not None
@@ -2668,5 +2668,291 @@ async def test_peer_direct_modern_shell_double_reload_and_edge_lifecycle(
             )
             if shell_b.router._direct_runtime is None:
                 assert shell_b.router.direct_ports == ()
+
+
+async def test_browser_direct_handoff_reload_websocket_and_fallback(
+    tmp_path, monkeypatch
+):
+    import re
+    from urllib.parse import quote
+    from starlette.routing import WebSocketRoute
+    from workspace_server.owned_process import ReloadableApp
+    from pycodex_router.direct import DIRECT_PORT_CANDIDATES, discover_observed_ip
+    from pycodex_router.protocol import (
+        BROWSER_DIRECT_COOKIE,
+        BROWSER_HANDOFF_PATH,
+        BROWSER_PING_PATH,
+    )
+
+    assert 6000 not in DIRECT_PORT_CANDIDATES
+    assert DIRECT_PORT_CANDIDATES == tuple(range(6001, 6017))
+
+    async def noop_preflight():
+        return None
+
+    monkeypatch.setattr("workspace_server.owned_process.preflight_check", noop_preflight)
+    monkeypatch.setattr("workspace_server.owned_process.purge_reloadable_modules", dict)
+
+    # Unit check: public IPv4 extraction from unmodified Router /api/workspaces payload
+    fake_node_id = "a" * 52
+
+    async def fake_workspaces(_req):
+        return JSONResponse(
+            {
+                "nodes": [
+                    {
+                        "id": fake_node_id,
+                        "name": "pycous/35.155.175.83:6007",
+                        "alias": "",
+                        "url": "/n/aaaaa/",
+                        "verified": True,
+                    }
+                ],
+                "workspaces": [],
+            }
+        )
+
+    fake_router_api = RunningASGITestServer(
+        Starlette(routes=[Route("/api/workspaces", fake_workspaces, methods=["GET"])])
+    )
+    fake_router_api.start()
+    try:
+        ok, pub_ip = await asyncio.get_running_loop().run_in_executor(
+            None,
+            discover_observed_ip,
+            fake_router_api.base_url,
+            "11" * 32,
+            fake_node_id,
+            "pycous",
+        )
+        assert (ok, pub_ip) == (True, "35.155.175.83")
+    finally:
+        fake_router_api.stop()
+
+    cfg = tmp_path / "home" / "config.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('model = "m-direct"\n', encoding="utf-8")
+
+    async def echo_ws(ws):
+        await ws.accept()
+        await ws.send_text("direct:" + (await ws.receive_text()))
+        await ws.close()
+
+    def build_node():
+        app, _, _ = build_cli_workspace_app(tmp_path / "ws", cfg, password=None)
+        app.routes.append(WebSocketRoute("/echo-ws", echo_ws))
+        return app
+
+    gate = create_router_app("router-pw", aliases_path=tmp_path / "aliases.json")
+    tunnel = create_tunnel_app(gate.state.router)
+    async with serve(gate) as router_addr, serve(tunnel) as tunnel_addr:
+        gate.state.router.api_port = urlsplit(router_addr).port
+        target = client_target(tunnel_addr, gate.state.router.registration_key)
+
+        shell = ReloadableApp(build_node)
+        shell.router = RouterClient(
+            shell.current_app, target, "direct-node", 6007, shell.router_inventory
+        )
+        cfg2 = tmp_path / "home2" / "config.toml"
+        cfg2.parent.mkdir(parents=True)
+        cfg2.write_text('model = "m-direct-2"\n', encoding="utf-8")
+        shell2 = ReloadableApp(
+            lambda: build_cli_workspace_app(tmp_path / "ws2", cfg2, password=None)[0]
+        )
+        shell2.router = RouterClient(
+            shell2.current_app, target, "direct-node-2", 6008, shell2.router_inventory
+        )
+
+        async with serve(shell), serve(shell2):
+            await eventually(
+                lambda: shell.router.connected
+                and bool(shell.router.direct_ports)
+                and shell2.router.connected
+                and bool(shell2.router.direct_ports)
+            )
+            direct_port = shell.router.direct_ports[0]
+            direct_base = "http://127.0.0.1:{0}".format(direct_port)
+            direct_base2 = "http://127.0.0.1:{0}".format(shell2.router.direct_ports[0])
+            node_id = shell.router.node_id
+            cookie_name = "{0}_{1}".format(BROWSER_DIRECT_COOKIE, node_id[:8])
+
+            async with ip_browser(router_addr) as browser:
+                await login(browser, password="router-pw")
+                short_url = await verify_device(browser, node_id)
+                short_url2 = await verify_device(browser, shell2.router.node_id)
+
+                # Plain http:// browser navigation omits Sec-Fetch-* headers and only sends Accept: text/html
+                nav_headers = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
+                probe_resp = await browser.get(
+                    short_url + "w/work/?builtin=1", headers=nav_headers
+                )
+                assert probe_resp.status_code == 200
+                assert "text/html" in probe_resp.headers["content-type"]
+                m = re.search(r"var cfg = (\{.*?\});", probe_resp.text)
+                assert m is not None
+                probe_cfg = json.loads(m.group(1))
+                assert probe_cfg["id"] == node_id
+                assert probe_cfg["port"] == direct_port
+                assert "127.0.0.1" in probe_cfg["addrs"]
+                assert probe_cfg["next"] == "/w/work/?builtin=1"
+                ticket = probe_cfg["ticket"]
+
+                probe_resp2 = await browser.get(short_url2 + "w/work/", headers=nav_headers)
+                ticket2 = json.loads(re.search(r"var cfg = (\{.*?\});", probe_resp2.text).group(1))["ticket"]
+
+                # Sub-document HTML routes like /board do not trigger the entry probe
+                board_via_router = await browser.get(short_url + "w/work/board", headers=nav_headers)
+                assert "var cfg =" not in board_via_router.text
+
+                # Fallback query param `_direct=0` skips probe and serves real workspace shell
+                fallback_resp = await browser.get(
+                    short_url + "w/work/?_direct=0", headers=nav_headers
+                )
+                assert fallback_resp.status_code == 200
+                assert "var cfg =" not in fallback_resp.text
+                assert "boardFrame" in fallback_resp.text
+
+            # Probe CORS + PNA preflight & unauthenticated rejection on 0.0.0.0 direct port
+            async with httpx.AsyncClient(
+                base_url=direct_base, trust_env=False
+            ) as anon:
+                opt = await anon.options(BROWSER_PING_PATH)
+                assert opt.status_code == 204
+                assert opt.headers["access-control-allow-origin"] == "*"
+                assert opt.headers["access-control-allow-private-network"] == "true"
+
+                ping = await anon.get(BROWSER_PING_PATH)
+                assert ping.status_code == 200
+                assert ping.json() == {"node_id": node_id}
+
+                assert (await anon.get("/w/work/api/sessions")).status_code == 403
+                assert (
+                    await anon.get(
+                        BROWSER_HANDOFF_PATH + "?ticket=forged&next=/w/work/"
+                    )
+                ).status_code == 403
+
+            with pytest.raises(InvalidStatusCode) as ws_unauth:
+                async with connect(
+                    direct_base.replace("http://", "ws://") + "/echo-ws",
+                    origin=direct_base,
+                ):
+                    pass
+            assert ws_unauth.value.status_code == 403
+
+            # Exchange one-time ticket -> sets HttpOnly cookie and serves 100% direct without Router
+            async with httpx.AsyncClient(
+                base_url=direct_base, trust_env=False
+            ) as direct_browser:
+                handoff = await direct_browser.get(
+                    "{0}?ticket={1}&next={2}".format(
+                        BROWSER_HANDOFF_PATH,
+                        quote(ticket),
+                        quote("/w/work/?builtin=1"),
+                    ),
+                    follow_redirects=False,
+                )
+                assert handoff.status_code == 303
+                assert handoff.headers["location"] == "/w/work/?builtin=1"
+                assert cookie_name in direct_browser.cookies
+
+                # Second node on the same IP sets its own cookie without overwriting the first node
+                handoff2 = await direct_browser.get(
+                    "{0}{1}?ticket={2}&next=/w/work/".format(
+                        direct_base2, BROWSER_HANDOFF_PATH, quote(ticket2)
+                    ),
+                    follow_redirects=False,
+                )
+                assert handoff2.status_code == 303
+                assert (
+                    await direct_browser.get(direct_base2 + "/w/work/api/sessions")
+                ).status_code == 200
+
+                # Single-use replay of the same handoff ticket is rejected
+                replay = await direct_browser.get(
+                    "{0}?ticket={1}&next=/w/work/".format(
+                        BROWSER_HANDOFF_PATH, quote(ticket)
+                    ),
+                    follow_redirects=False,
+                )
+                assert replay.status_code == 403
+
+                orig_conn = gate.state.router.connection
+
+                @asynccontextmanager
+                async def _forbid_router_proxy(*_a, **_kw):
+                    raise AssertionError("expected browser traffic to stay direct")
+                    yield
+
+                gate.state.router.connection = _forbid_router_proxy
+                try:
+                    page = await direct_browser.get("/w/work/?builtin=1")
+                    assert page.status_code == 200
+                    assert page.headers["x-frame-options"] == "SAMEORIGIN"
+                    assert "boardFrame" in page.text
+
+                    sessions = await direct_browser.get("/w/work/api/sessions")
+                    assert sessions.status_code == 200
+
+                    # Cross-origin POST & WS are blocked even with valid cookie
+                    csrf = await direct_browser.post(
+                        "/w/work/api/sessions",
+                        json={"title": "csrf"},
+                        headers={"Origin": "http://evil.example"},
+                    )
+                    assert csrf.status_code == 403
+
+                    created = await direct_browser.post(
+                        "/w/work/api/sessions",
+                        json={"title": "Direct Tab"},
+                        headers={"Origin": direct_base},
+                    )
+                    assert created.status_code == 200
+
+                    # Peer endpoints remain forbidden to direct browser callers
+                    assert (
+                        await direct_browser.get("/api/peer-profiles")
+                    ).status_code == 403
+                    assert (
+                        await direct_browser.post("/api/peer-proxy", json={})
+                    ).status_code == 403
+
+                    # WebSocket works with cookie + same-origin, fails cross-origin
+                    cookie_hdr = "{0}={1}".format(
+                        cookie_name,
+                        direct_browser.cookies[cookie_name],
+                    )
+                    async with connect(
+                        direct_base.replace("http://", "ws://") + "/echo-ws",
+                        extra_headers={"Cookie": cookie_hdr},
+                        origin=direct_base,
+                    ) as dws:
+                        await dws.send("ping")
+                        assert await dws.recv() == "direct:ping"
+
+                    with pytest.raises(InvalidStatusCode) as ws_csrf:
+                        async with connect(
+                            direct_base.replace("http://", "ws://") + "/echo-ws",
+                            extra_headers={"Cookie": cookie_hdr},
+                            origin="http://evil.example",
+                        ):
+                            pass
+                    assert ws_csrf.value.status_code == 403
+
+                    # In-page Reboot over direct port preserves port and cookie session!
+                    reloaded = await direct_browser.post(
+                        "/w/work/api/reload",
+                        json={},
+                        headers={"Origin": direct_base},
+                    )
+                    assert reloaded.status_code == 200
+                    assert reloaded.json() == {"ok": True, "status": "reloaded"}
+                    assert shell.router.direct_ports == (direct_port,)
+
+                    after_reload = await direct_browser.get("/w/work/api/sessions")
+                    assert after_reload.status_code == 200
+                finally:
+                    gate.state.router.connection = orig_conn
+
 
 
