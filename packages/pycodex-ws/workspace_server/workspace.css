@@ -125,6 +125,7 @@ body[data-access-role="visitor"] .session-banner[data-admin-only="true"] { displ
 .workspace-settings .settings-danger { border-color: transparent; color: var(--danger); }
 .workspace-settings .settings-danger:hover:not(:disabled) { background: var(--danger-soft); }
 .workspace-settings .settings-note { margin: 20px 0 0; font-size: 12px; }
+.workspace-settings .settings-version { margin: 18px 0 -6px; font-size: 12px; }
 .sharing-status { padding: 10px 12px; border-radius: 8px; background: var(--panel-deep); }
 .settings-link-row { display: flex; align-items: center; gap: 8px; }
 .settings-link-row button { flex: 0 0 auto; }
