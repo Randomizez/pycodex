@@ -71,9 +71,10 @@
 
 ### 2.2 模型目录与 `generationConfig` 映射
 
-- **25 个官方模型**：完整对齐 `OFFICIAL_MODELS` 的 slug、人类可读显示名（如 `Gemini 4 Carbon (High)`）及底层 `api_model` 映射，支持 `model:route` 路由后缀原样透传。
+- **官方 Gemini 与 Claude 模型**：完整对齐 25 个 `OFFICIAL_MODELS` 及 6 个 `OFFICIAL_CLAUDE_MODELS`（`claude-opus-5-5-{high,medium,low}`、`claude-sonnet-5-5-{high,medium,low}`，同时支持 `opus`、`claude-opus`、`claude-opus-5.5`、`sonnet`、`claude-sonnet`、`claude-sonnet-5.5` 别名，并在 `list_models_sync()` 中暴露供 Web 端选模）的 slug、人类可读显示名（如 `Gemini 4 Carbon (High)`、`Claude Opus 5.5 (High)`）及底层 `api_model` 映射，支持 `model:route` 路由后缀原样透传。
 - **推理配置分档**：
   - Gemini 4（Neon / Carbon / Hydrogen / Argon）与 Gemini 3.8 / 3.7 / 3.6 Flash：`maxOutputTokens: 65536`，`thinkingConfig: {"includeThoughts": true, "thinkingLevel": "LOW|MEDIUM|HIGH|XHIGH"}`（仅 `neon` 与 `hydrogen` 保留 `XHIGH`，其余自动收敛至 `HIGH`）。
+  - Claude Opus 5.5 / Claude Sonnet 5.5（基于 `agy 1.5.21` Consumer OAuth 抓包核验，验证日期：`2026-12-02`）：`api_model` 展开为带档位后缀的 `claude-{opus|sonnet}-5-5-{low|medium|high}`，`maxOutputTokens: 128000`，`thinkingConfig: {"includeThoughts": true, "thinkingLevel": "LOW|MEDIUM|HIGH"}`（不含 `thinkingBudget`，`xhigh` / `max` 自动收敛至 `high`）。
   - `gemini-3.1-pro-high` / `gemini-3.1-pro-low`：映射至 `gemini-3.1-pro-preview`，`maxOutputTokens: 65535`，`thinkingConfig` 使用 `thinkingBudget`（`low -> 1024`，`high -> -1`）。
   - 子 Agent 模型分档：`inherit` 继承父模型与显式 effort，`flash_lite -> gemini-3.6-flash-low`，`flash -> gemini-3.8-flash-high`，`pro -> gemini-4-carbon-high`。
 
@@ -87,10 +88,10 @@
 
 - **用户消息锚定包装**：自动包裹 `<USER_REQUEST>` 与带本地时区秒级时间戳的 `<ADDITIONAL_METADATA>`；首轮或模型显示名发生变更时附加 `<USER_SETTINGS_CHANGE>`，未变更轮次不重复附加，历史轮次保持原时间戳不变。
 - **流式思考与签名还原**：
-  - 纯文本回复：合并流式 `thought` 文本分片，并将 `thought` 与正文分片上的 `thoughtSignature`（含流末尾空文本签名分片）按字节拼接后置于最终正文 part。
-  - 工具调用回复：前置 `thought` 仅在自身携带签名时保留，无签名前置 `thought` 自动丢弃；保留各 `functionCall` 原生签名，若整轮无任何签名则在首个 `functionCall` 填充 `skip_thought_signature_validator`；每个 `functionCall` 固定键序 `['args', 'id', 'name']` 并对 `args` 递归按键名排序。
+  - 纯文本回复：合并流式 `thought` 文本分片（Claude 模型下无签名的孤立 `thought` 自动丢弃），并将 `thought` 与正文分片上的 `thoughtSignature`（含流末尾空文本 `signature_delta` 签名分片）按字节拼接后置于最终正文 part。
+  - 工具调用回复：前置 `thought` 仅在携带签名时保留，无签名前置 `thought` 自动丢弃；当流式 `thought` 携带 `signature_delta`（如 Claude 模型）时，按官方 `attachMasterMessageThoughtSignature` 顺序优先将合并签名挂载至同轮正文 `text` 分片，无正文分片时挂载至首个无签名的 `functionCall` 分片；若整轮无任何签名，Gemini 模型在首个 `functionCall` 填充 `skip_thought_signature_validator`，Claude 模型则保持不填充该哨兵值；每个 `functionCall` 固定键序 `['args', 'id', 'name']` 并对 `args` 递归按键名排序。
 - **`functionResponse` 与系统消息拼接**：
-  - 工具返回外层固定 `role: "model"`，同一批次连续工具结果合并为一个 `contents` 条目，且绝不并入前一条 `functionCall` 模型消息。
+  - 工具返回外层在 Gemini 模型下固定 `role: "model"`，在 Claude 模型（`API_PROVIDER_ANTHROPIC_VERTEX`）下对齐官方 `ccpa.BuildRequest` 固定为 `role: "user"`；同一批次连续工具结果合并为一个 `contents` 条目，且绝不并入前一条 `functionCall` 模型消息。
   - 成功结果写入 `response.output`，失败结果写入 `response.error`（自动补齐 `Encountered error in tool execution: ` 前缀）；图片工具结果写入 `functionResponse.parts[].inlineData`，字段顺序保持 `['id', 'name', 'parts', 'response']`。
   - 工具执行期间到达的一个或多个后台任务 / 子 Agent `<SYSTEM_MESSAGE>` 自动以 `\n\n` 追加到紧邻的最后一个 `functionResponse` 文本末尾。
 
@@ -98,13 +99,13 @@
 
 - **工具声明表**：全部 14 个工具的排列顺序、描述文本及 `parametersJsonSchema`（含 `$schema`、`additionalProperties`、`required` 等）与官方首轮请求完全一致。
 - **文件读写编辑**：`read_file`（绝对路径校验、空文件提示、行号切片、`ByteOffset` 续读、单次 800 行 / 46080 字节上限、PNG/JPEG/GIF/WebP 图片多模态读取）、`write_file`（自动建父目录、默认防覆盖、`Overwrite`/`Append` 互斥校验、Artifact 元数据落盘）、`edit_file`（全量精确替换、替换次数及起始行与增删行数统计）。
-- **命令执行与定时任务**：`run_command`（POSIX 使用 PTY 会话与进程组信号清理，Windows 回退到标准管道、`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`、PowerShell UTF-8 `OutputEncoding` 初始化与 `taskkill /F /T` 清理进程树，并将工具描述中的运行环境切换为 `Operating System: windows`；双端统一注入 `TERM=dumb`、`PAGER=cat`、`GIT_PAGER=cat`、`JJ_PAGER=cat`、`GIT_EDITOR=false`、`HGEDITOR=false`、`JJ_EDITOR=false`、`GIT_TERMINAL_PROMPT=0`、`ANTIGRAVITY_AGENT=1`、`ANTIGRAVITY_CONVERSATION_ID` 及默认 `PYTHONUTF8=1`，在 Windows 下对环境变量名做大小写无关去重，并在主 Shell 退出而后台孙进程仍持有 PTY/管道句柄时最多等待 1 秒排空即判定命令完成，避免交互式分页器或孤儿孙进程导致永久卡死；`WaitMsBeforeAsync` 500~10000ms 同步等待或转后台任务、按 Gemini 4 / 3.x / 3.1 Pro 区分后台返回提示语、完成或取消后自动投递 `<SYSTEM_MESSAGE>`）、`manage_task`（`list` / `status` / `send_input` / `kill`）、`schedule`（单次倒计时支持 `TimerCondition` `never`/`any`/`<sender>` 来信早停，5 段式 Cron 支持抖动、`ExactTiming`、`IsDaemon` 与 `MaxIterations`）。`background_work_count` 包含所有仍能唤醒会话的后台命令和定时任务，打印模式只等待非守护任务。`background_work_snapshot` 省略原始命令行与提示词。
+- **命令执行与定时任务**：`run_command`（POSIX 使用 PTY 会话与进程组信号清理，Windows 回退到标准管道、`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`、PowerShell UTF-8 `OutputEncoding` 初始化与 `taskkill /F /T` 清理进程树，并将工具描述中的运行环境切换为 `Operating System: windows`；双端统一注入 `TERM=dumb`、`PAGER=cat`、`GIT_PAGER=cat`、`JJ_PAGER=cat`、`GIT_EDITOR=false`、`HGEDITOR=false`、`JJ_EDITOR=false`、`GIT_TERMINAL_PROMPT=0`、`ANTIGRAVITY_AGENT=1`、`ANTIGRAVITY_CONVERSATION_ID` 及默认 `PYTHONUTF8=1`，在 Windows 下对环境变量名做大小写无关去重，并在主 Shell 退出而后台孙进程仍持有 PTY/管道句柄时最多等待 1 秒排空即判定命令完成，避免交互式分页器或孤儿孙进程导致永久卡死；`WaitMsBeforeAsync` 500~10000ms 同步等待或转后台任务、按 Gemini 4 / 3.x 与 Gemini 3.1 Pro / Claude 区分后台返回提示语、完成或取消后自动投递 `<SYSTEM_MESSAGE>`）、`manage_task`（`list` / `status` / `send_input` / `kill`）、`schedule`（单次倒计时支持 `TimerCondition` `never`/`any`/`<sender>` 来信早停，5 段式 Cron 支持抖动、`ExactTiming`、`IsDaemon` 与 `MaxIterations`）。`background_work_count` 包含所有仍能唤醒会话的后台命令和定时任务，打印模式只等待非守护任务。`background_work_snapshot` 省略原始命令行与提示词。
 - **工具输出 10 KiB 中间截断与步骤文件落盘**：同步 `run_command`、后台 `run_command` 完成时的 `<SYSTEM_MESSAGE>` 结果正文，以及其余非 `read_file` 纯文本工具输出超过 `10,240` UTF-8 字节时，统一按官方格式保留首尾合法 UTF-8 切片与 `\n<truncated X of Y bytes from the middle of the output>\n` 标记，并将完整原始输出写入 `.system_generated/steps/<step_index>/output.txt`（同步与后台完成的 `run_command` 始终落盘步骤输出文件，`read_file` 保持独立的 800 行 / 46,080 字节限制）。
 - **本地恢复扩展**：按会话保存待触发的 `schedule`。恢复时沿用任务 ID、下一次截止时间、取消条件及已触发次数。已过期的 cron 补发一次后按原表达式继续；已取消和完成的任务在关闭前即移除恢复记录。
 - **子 Agent 与跨会话通信**：`define_subagent`（自定义蓝图与写/子 Agent 工具开关）、`invoke_subagent`（支持 `self` / `research` / `image-generator` 及自定义类型、`Workspace` 支持 `inherit` / `branch` 目录克隆 / `share` Git worktree 隔离、按类型构造专属系统提示词与 `<subagent_reminder>`）、`send_message`（父子及同级双向消息投递与唤醒、正常完成且已主动汇报时抑制重复空闲通知；若子 Agent 轮次异常失败或中断，或等待后台任务/孙 Agent 清零后进入空闲，均确保唤醒父会话）、`manage_subagents`（直属子 Agent 列表及递归终止清理派生工作区）；运行中的直属子 Agent 同步通过 `AgySubagentWorkTracker` 纳入父会话 `background_work_count` 与 `background_work_snapshot`。
 
 ### 2.6 上下文压缩、会话恢复与 CLI 模式
 
-- **自动与手动压缩**：按模型阈值（Gemini 4 Neon/Carbon/Argon `512000`，其余官方模型 `256000`，支持环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 整数或 `1%..100%` 覆盖）以 `promptTokenCount + candidatesTokenCount + thoughtsTokenCount` 锚点加尾部未采样增量估算在调用前自动触发压缩（对外 `usage.input_tokens` 按官方语义扣除 `cache_read_tokens`）；支持 `/compact` 与 `/compact <follow-up>` 手动压缩（附加 `ON-DEMAND COMPACTION` 后缀），压缩请求自动切换模型对应的 `compaction_max_output_tokens`（`32768` 或 `16384`）。若普通请求或压缩请求本身遇到 `ContextLengthExceeded`，自动回退至超长 `<SYSTEM_MESSAGE>` / 工具结果截断与最旧工具结果裁剪以完成恢复。
+- **自动与手动压缩**：按模型阈值（Gemini 4 Neon/Carbon/Argon `512000`，Claude Opus/Sonnet 5.5 `500000`，其余官方模型 `256000`，支持环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 整数或 `1%..100%` 覆盖）以 `promptTokenCount + candidatesTokenCount + thoughtsTokenCount` 锚点加尾部未采样增量估算在调用前自动触发压缩（对外 `usage.input_tokens` 按官方语义扣除 `cache_read_tokens`）；支持 `/compact` 与 `/compact <follow-up>` 手动压缩（附加 `ON-DEMAND COMPACTION` 后缀），压缩请求自动切换模型对应的 `compaction_max_output_tokens`（`32768` 或 `16384`）。若普通请求或压缩请求本身遇到 `ContextLengthExceeded`，自动回退至超长 `<SYSTEM_MESSAGE>` / 工具结果截断与最旧工具结果裁剪以完成恢复。
 - **`<CONTEXT_SUMMARY>` 与恢复**：压缩后历史替换为标准 `<CONTEXT_SUMMARY>`（包含最近 10 条用户请求或父 Agent 消息、按 ID 排序的已创建子 Agent 摘要块及日志路径说明），同时写入 `CHECKPOINT` 步骤；`--continue` / `--conversation` 跨进程恢复历史后在下一轮用户消息后自动附带重启提醒 `<SYSTEM_MESSAGE>`。
 - **CLI 输入输出模式**：支持 `-p` 非交互打印、交互式 REPL（`/model`、`/effort`、`/compact`、`/status`）、`models` / `agents` 子命令，以及 `--input-format stream-json` 与 `--output-format text|json|stream-json` 流式事件输出。

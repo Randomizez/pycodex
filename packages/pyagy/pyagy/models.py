@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import os
+import re
 from types import MappingProxyType
 import typing
 
@@ -43,10 +44,32 @@ _KNOWN_BASES = MappingProxyType(
         "gemini-3.6-flash": ("gemini-3.6-flash", "Gemini 3.6 Flash", 65536, "level", 16384, 256000),
         "gemini-3.1-pro": ("gemini-3.1-pro-preview", "Gemini 3.1 Pro", 65535, "budget", 16384, 256000),
         "gemini-3.1-pro-preview": ("gemini-3.1-pro-preview", "Gemini 3.1 Pro", 65535, "budget", 16384, 256000),
+        "claude-opus-5-5": ("claude-opus-5-5", "Claude Opus 5.5", 128000, "tiered_level", 32768, 500000),
+        "claude-sonnet-5-5": ("claude-sonnet-5-5", "Claude Sonnet 5.5", 128000, "tiered_level", 32768, 500000),
+    }
+)
+
+_CLAUDE_BASE_ALIASES = MappingProxyType(
+    {
+        "opus": "claude-opus-5-5",
+        "claude-opus": "claude-opus-5-5",
+        "claude-opus-5.5": "claude-opus-5-5",
+        "sonnet": "claude-sonnet-5-5",
+        "claude-sonnet": "claude-sonnet-5-5",
+        "claude-sonnet-5.5": "claude-sonnet-5-5",
     }
 )
 
 _XHIGH_BASES = frozenset({"gemini-4-neon", "gemini-4-hydrogen"})
+
+OFFICIAL_CLAUDE_MODELS: "typing.Tuple[typing.Tuple[str, str], ...]" = (
+    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+    ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+    ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+    ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+)
 
 OFFICIAL_MODELS: "typing.Tuple[typing.Tuple[str, str], ...]" = (
     ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
@@ -142,12 +165,27 @@ def normalize_effort_level(effort: "typing.Optional[str]", default: "str" = "hig
 
 
 def _split_known_suffix(model: "str") -> "typing.Tuple[str, typing.Optional[str]]":
-    for suffix in ("xhigh", "high", "medium", "low"):
+    norm = re.sub(
+        r"^(claude-(?:opus|sonnet))-5\.5(?=$|-)",
+        r"\1-5-5",
+        model.strip(),
+        flags=re.IGNORECASE,
+    )
+    low_norm = norm.lower()
+    if low_norm in _CLAUDE_BASE_ALIASES:
+        return _CLAUDE_BASE_ALIASES[low_norm], None
+    for suffix in ("xhigh", "max", "high", "medium", "low"):
         token = "-" + suffix
-        if model.endswith(token):
-            base = model[: -len(token)]
-            if base in _KNOWN_BASES:
-                return base, suffix
+        if low_norm.endswith(token):
+            cand_base = norm[: -len(token)]
+            cand_low = cand_base.lower()
+            eff_suffix = "high" if suffix == "max" else suffix
+            if cand_low in _CLAUDE_BASE_ALIASES:
+                return _CLAUDE_BASE_ALIASES[cand_low], eff_suffix
+            if cand_low in _KNOWN_BASES:
+                return cand_low, eff_suffix
+    if low_norm in _KNOWN_BASES:
+        return low_norm, None
     return model, None
 
 
@@ -169,9 +207,6 @@ def resolve_agy_model(
             compaction_max_tokens,
             auto_compact_threshold,
         ) = _KNOWN_BASES[base]
-        effective_api_model = (
-            f"{api_model}:{route_suffix}" if route_sep and route_suffix else api_model
-        )
         if explicit_effort is not None:
             level = normalize_effort_level(explicit_effort)
         elif suffix_level is not None:
@@ -180,6 +215,9 @@ def resolve_agy_model(
             level = normalize_effort_level(config_effort, default="high")
 
         if mode == "budget":
+            effective_api_model = (
+                f"{api_model}:{route_suffix}" if route_sep and route_suffix else api_model
+            )
             is_low = level == "low"
             budget = 1024 if is_low else -1
             label = "Low" if is_low else "High"
@@ -198,6 +236,10 @@ def resolve_agy_model(
 
         if level == "xhigh" and base not in _XHIGH_BASES:
             level = "high"
+        wire_base = f"{api_model}-{level}" if mode == "tiered_level" else api_model
+        effective_api_model = (
+            f"{wire_base}:{route_suffix}" if route_sep and route_suffix else wire_base
+        )
         title_level = _LEVEL_DISPLAY[level]
         return AgyModelSpec(
             requested_model=raw_model,
