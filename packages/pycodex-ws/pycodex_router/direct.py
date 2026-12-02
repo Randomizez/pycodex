@@ -27,7 +27,7 @@ from .protocol import (
 )
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
-DIRECT_PORT_CANDIDATES = tuple(p for p in range(6001, 6017) if p != 6007)
+DIRECT_PORT_CANDIDATES = tuple(range(6000, 6017))
 
 
 def _bind_direct_socket(port_candidates=DIRECT_PORT_CANDIDATES):

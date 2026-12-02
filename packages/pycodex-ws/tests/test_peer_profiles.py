@@ -2062,25 +2062,27 @@ async def test_rank_direct_candidates_orders_loopback_subnet_and_overlay():
         rank_direct_candidates,
     )
 
-    assert 6000 not in DIRECT_PORT_CANDIDATES
-    assert 6007 not in DIRECT_PORT_CANDIDATES
-    assert min(DIRECT_PORT_CANDIDATES) == 6001
-    assert max(DIRECT_PORT_CANDIDATES) == 6016
+    assert DIRECT_PORT_CANDIDATES == tuple(range(6000, 6017))
 
     s1 = _bind_direct_socket()
     assert s1 is not None
     try:
-        assert s1.getsockname()[1] in DIRECT_PORT_CANDIDATES
+        assert 6000 <= s1.getsockname()[1] <= 6016
+        # Occupied port in candidate list is skipped cleanly via OS bind check
         busy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         busy.bind(("127.0.0.1", 0))
         busy.listen(1)
+        free_probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        free_probe.bind(("127.0.0.1", 0))
+        free_port = free_probe.getsockname()[1]
+        free_probe.close()
         try:
-            fallback = _bind_direct_socket((busy.getsockname()[1],))
-            assert fallback is not None
+            avoided = _bind_direct_socket((busy.getsockname()[1], free_port))
+            assert avoided is not None
             try:
-                assert fallback.getsockname()[1] != busy.getsockname()[1]
+                assert avoided.getsockname()[1] != busy.getsockname()[1]
             finally:
-                fallback.close()
+                avoided.close()
         finally:
             busy.close()
     finally:
