@@ -24,6 +24,7 @@ from .utils.get_env import (
 DEFAULT_BASE_INSTRUCTIONS_PATH = (
     Path(__file__).resolve().parent / "prompts" / "default_base_instructions.md"
 )
+DEFAULT_MODEL_SLUG = "step-5"
 DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT = 95
 PERMISSIONS_SANDBOX_PROMPTS_PATH = (
     Path(__file__).resolve().parent / "prompts" / "permissions" / "sandbox_mode"
@@ -399,6 +400,9 @@ class ContextManager:
         resolved = self._resolve_model_instructions()
         if resolved is not None:
             return resolved
+        fallback = self._resolve_instructions_for_slug(DEFAULT_MODEL_SLUG)
+        if fallback is not None:
+            return fallback
         return self._default_base_instructions
 
     def resolve_code_mode_only(self) -> "bool":
@@ -460,10 +464,18 @@ class ContextManager:
         return _normalize_int(metadata.get("auto_compact_token_limit"))
 
     def _resolve_model_instructions(self) -> "typing.Union[str, None]":
-        model_slug = self.config.model_slug or self.config.model
+        return self._resolve_instructions_for_slug(
+            self.config.model_slug or self.config.model
+        )
+
+    def _resolve_instructions_for_slug(
+        self, model_slug: "typing.Union[str, None]"
+    ) -> "typing.Union[str, None]":
         if model_slug is None:
             return None
         metadata = model_metadata(model_slug, self.config.model_catalog)
+        if metadata is None and model_slug == DEFAULT_MODEL_SLUG:
+            metadata = model_metadata(model_slug)
         if metadata is None:
             return None
 

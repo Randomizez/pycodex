@@ -12,7 +12,7 @@
 | 模板 | 接口 | 示例模型 | Key 环境变量 |
 | --- | --- | --- | --- |
 | [responses.config.toml](responses.config.toml) | 原生 Responses | `gpt-6-astra` | `RESPONSES_API_KEY` |
-| [stepfun.config.toml](stepfun.config.toml) | StepFun Coding Plan，Chat Completions | `step-5-preview` | `STEP_API_KEY` |
+| [stepfun.config.toml](stepfun.config.toml) | StepFun Coding Plan，Chat Completions | `step-5` | `STEP_API_KEY` |
 | [chat-completions.config.toml](chat-completions.config.toml) | 通用 Chat Completions / vLLM | `step-3.5-flash` | `CHAT_API_KEY` |
 | [claude.config.toml](claude.config.toml) | Claude Messages，Bearer 网关 | `claude-opus-5-5` | `CLAUDE_API_KEY` |
 | [gemini.config.toml](gemini.config.toml) | Gemini 原生 API（`pycodex` 运行时） | `gemini-4-argon-high` | `GEMINI_API_KEY` |

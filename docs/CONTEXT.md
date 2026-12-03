@@ -26,11 +26,11 @@
   显式 slug 随 profile 继承，切换请求模型和创建子 Agent 时继续保留。
   单独构造 provider/context 配置的 Python 调用方须给两者传入同一 slug。
 - Base instructions 的优先级仍是显式 override、config
-  `base_instructions`、`model_instructions_file`、模型 prompt、通用默认。
+  `base_instructions`、`model_instructions_file`、模型 prompt、默认模型 slug（`DEFAULT_MODEL_SLUG = "step-5"`）。
 - 模型专用 prompt 在 `pycodex/prompts/models.json`，不通过字符串补丁或
   另一套 serialized-tools 通道覆盖请求。
   本地 `step-3.5-flash`、`step-3.5-flash-2603`、`step-3.7-flash`、
-  `step-5-preview` 均通过该表接入；新增模型也应沿用这个入口。
+  `step-5-preview`、`step-5` 均通过该表接入；新增模型也应沿用这个入口。
   Step 的调用指引使用当前工具接口和声明名称，不引用未注册的并行工具。
   `gemini-4` 系列使用基于 Antigravity CLI 1.4.12 官方模板的统一条目，
   沿用同样的 `model_messages.instructions_template` 和 personality 变量。
@@ -64,8 +64,8 @@ AGY 运行时段落（artifacts / conversation_transcript / slash_commands / mes
 subagents / skills / user_information，描述 pycodex 不具备的能力与路径）、
 AGY 工具名与 `thinkingBudget: -1`（会破坏 pycodex 工具执行或丢掉 effort 控制）。
 不引入 Antigravity 专用 UI、KI 目录或未验证的模型条件分支；这是本地适配，
-不表示与官方最终请求的完整 system prompt 相同。未匹配到模型条目时仍使用
-`default_base_instructions.md`；显式 prompt 配置继续优先。
+不表示与官方最终请求的完整 system prompt 相同。未匹配到模型条目时 system prompt 回退到默认 slug
+`step-5`（`model_metadata` 自身仍为 `None`）；显式 prompt 配置继续优先。
 
 ## 配置读取与 profile
 

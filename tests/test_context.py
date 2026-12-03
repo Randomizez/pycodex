@@ -14,6 +14,7 @@ from pycodex import (
     ToolResult,
     UserMessage,
 )
+from pycodex.context import DEFAULT_MODEL_SLUG
 from pycodex.utils.model_metadata import load_models_by_slug, model_metadata
 from tests.fakes import ScriptedModelClient, make_agent
 
@@ -253,7 +254,7 @@ def test_context_manager_accepts_explicit_cwd(tmp_path, monkeypatch) -> "None":
 
 @pytest.mark.parametrize(
     "model",
-    ["step-3.5-flash", "step-3.5-flash-2603", "step-3.7-flash"],
+    ["step-3.5-flash", "step-3.5-flash-2603", "step-3.7-flash", "step-5"],
 )
 def test_context_manager_resolves_model_instructions_from_step_models_json_entry(
     model,
@@ -267,6 +268,26 @@ def test_context_manager_resolves_model_instructions_from_step_models_json_entry
     assert "You are a deeply pragmatic, effective software engineer." in instructions
     assert "Always use apply_patch for manual code edits." in instructions
     assert "multi_tool_use.parallel" not in instructions
+
+
+def test_context_manager_unmatched_model_falls_back_to_default_model_slug() -> "None":
+    assert DEFAULT_MODEL_SLUG == "step-5"
+    step5_manager = ContextManager(
+        config=ContextConfig(model="step-5", personality="pragmatic")
+    )
+    assert step5_manager.resolve_model_max_context_window() == 512000
+
+    unmatched = ContextManager(
+        config=ContextConfig(model="unknown-custom-model", personality="pragmatic")
+    )
+    assert unmatched.resolve_model_max_context_window() is None
+    assert (
+        unmatched.resolve_base_instructions()
+        == step5_manager.resolve_base_instructions()
+    )
+    assert ContextManager(ContextConfig()).resolve_base_instructions().startswith(
+        "You are Codex, a coding agent based on Step-5."
+    )
 
 
 def test_context_manager_builds_official_style_context_messages(

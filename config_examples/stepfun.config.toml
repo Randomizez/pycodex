@@ -1,6 +1,6 @@
 # StepFun Coding Plan. Set STEP_API_KEY in the environment or adjacent .env.
 # For other StepFun services, use that service's endpoint, key and model ID.
-model = "step-5-preview"
+model = "step-5"
 model_provider = "stepfun"
 compat_api = "chat_completions"
 model_reasoning_effort = "high"
