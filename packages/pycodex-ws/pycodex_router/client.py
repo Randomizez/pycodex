@@ -11,11 +11,22 @@ from websockets.legacy.client import connect
 
 from .direct import direct_peer_forward, ensure_direct_runtime, stop_direct_runtime
 from .protocol import (
-    decode, device_id, encode, normalize_api_url, parse_target, send_event, tunnel_url,
+    decode,
+    device_id,
+    encode,
+    normalize_api_url,
+    parse_tunnel_target,
+    send_event,
+    tunnel_url,
 )
+from .tls import build_pinned_client_ssl_context, pinned_client_protocol
 
 
 class NodeIdInUse(Exception):
+    pass
+
+
+class _RetryRegisterWithoutDirect(Exception):
     pass
 
 
@@ -354,7 +365,9 @@ class RouterClient:
         identity_key=None,
     ):
         self.app = app
-        address, self._registration_key = parse_target(target)
+        address, self._registration_key, self._tunnel_cert_sha256 = parse_tunnel_target(
+            target
+        )
         self.control_url = tunnel_url(address, "control")
         self.data_url = tunnel_url(address, "data")
         self.peer_url = tunnel_url(address, "peer")
@@ -383,16 +396,21 @@ class RouterClient:
         self._logger = logging.getLogger(__name__)
 
     def _connect(self, url):
-        return connect(
-            url,
-            extra_headers={"Authorization": "Bearer " + self._registration_key},
-            open_timeout=10,
-            close_timeout=2,
-            ping_interval=20,
-            ping_timeout=20,
-            max_size=32 * 1024 * 1024,
-            max_queue=4,
-        )
+        options = {
+            "extra_headers": {"Authorization": "Bearer " + self._registration_key},
+            "open_timeout": 10,
+            "close_timeout": 2,
+            "ping_interval": 20,
+            "ping_timeout": 20,
+            "max_size": 32 * 1024 * 1024,
+            "max_queue": 4,
+        }
+        if self._tunnel_cert_sha256:
+            options["ssl"] = build_pinned_client_ssl_context()
+            options["create_protocol"] = pinned_client_protocol(
+                self._tunnel_cert_sha256
+            )
+        return connect(url, **options)
 
     async def start(self):
         if self._task is not None:
@@ -420,16 +438,21 @@ class RouterClient:
         delay = self.reconnect_seconds
         while True:
             failure = None
+            was_connected = False
+            retry_immediately = False
             try:
                 async with self._connect(self.control_url) as channel:
                     await self._register(channel)
                     self.connected = True
+                    was_connected = True
                     delay = self.reconnect_seconds
                     self._logger.info("Workspace connected to router as %s", self.name)
                     await self._session(channel)
             except asyncio.CancelledError:
                 # close() performs cleanup after stopping this loop.
                 raise
+            except _RetryRegisterWithoutDirect:
+                retry_immediately = True
             except Exception as exc:
                 failure = exc
             finally:
@@ -437,6 +460,8 @@ class RouterClient:
                 self.api_url = None
                 self._router_supports_direct = None
                 self._registered_direct_info = None
+                if was_connected:
+                    self._direct_in_register = True
 
             try:
                 await self._close_channels()
@@ -444,6 +469,9 @@ class RouterClient:
                 raise
             except Exception as exc:
                 failure = exc
+
+            if retry_immediately and failure is None:
+                continue
 
             # Retry every failure, including registration and connection cleanup.
             # Peer-supplied close reasons and URLs must not enter the log.
@@ -474,11 +502,26 @@ class RouterClient:
         }
         rt = getattr(self, "_direct_runtime", None)
         sent_direct = None
-        if rt is not None and getattr(rt, "direct_info", None) is not None and getattr(rt, "listen_ports", ()):
+        if (
+            self._direct_in_register
+            and rt is not None
+            and getattr(rt, "direct_info", None) is not None
+            and getattr(rt, "listen_ports", ())
+        ):
             sent_direct = rt.direct_info
             payload["direct"] = sent_direct
         await channel.send(encode(payload))
-        reply = decode(await asyncio.wait_for(channel.recv(), 10))
+        try:
+            reply = decode(await asyncio.wait_for(channel.recv(), 10))
+        except ConnectionClosed as exc:
+            if (
+                sent_direct is not None
+                and exc.rcvd is not None
+                and exc.rcvd.code == 1008
+            ):
+                self._direct_in_register = False
+                raise _RetryRegisterWithoutDirect() from exc
+            raise
         if reply.get("type") == "rejected":
             raise NodeIdInUse("router node id is still registered")
         if reply.get("type") != "registered" or reply.get("id") != self.node_id:

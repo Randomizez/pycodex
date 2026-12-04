@@ -43,9 +43,13 @@ Start the router with `pycodex-router --password` and enter the browser login
 password at the hidden prompt. With redirected stdin, the router reads one line.
 `pycodex-router --password VALUE` also accepts the password as a command-line argument.
 
-With `pycodex-ws --listen-to KEY@router:6000`, the OS assigns a free local
-loopback port. The CLI prints the local URL and registers that port with the
-router. Add `--listen 127.0.0.1:6007` to use a fixed port.
+With `pycodex-ws --listen-to wss://KEY.PIN@router:6000` (copied from the router
+CLI or the **Connect a device** panel; legacy `KEY@router:6000` also remains
+accepted unless `--require-tunnel-tls` is set on the router), the OS assigns a
+free local loopback port. The CLI prints the local URL and registers that port
+with the router over pinned TLS (1.2+, TLS 1.3 when supported); peer-to-peer
+direct shortcuts also use automatic pinned self-signed TLS. Add
+`--listen 127.0.0.1:6007` to use a fixed port.
 
 New devices appear as **Unverified** in the router directory. Sign in and
 choose **Verify and unfold** on the device group (or **Verify** in Online

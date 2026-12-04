@@ -2475,7 +2475,8 @@ async def test_registration_key_is_not_exposed_by_an_app_without_a_password():
 
 
 async def test_registration_key_includes_configured_device_port():
-    gate = create_app("router-password", device_port=6123)
+    pin = "ab" * 32
+    gate = create_app("router-password", device_port=6123, tunnel_cert_sha256=pin)
     async with serve_router(gate) as (address, _target):
         async with ip_browser(address) as browser:
             await login(browser)
@@ -2484,8 +2485,10 @@ async def test_registration_key_includes_configured_device_port():
             assert response.json() == {
                 "key": gate.state.router.registration_key,
                 "device_port": 6123,
+                "cert_sha256": pin,
             }
             gate.state.router.device_port = 0
+            gate.state.router.tunnel_cert_sha256 = None
             response = await browser.get("/api/registration-key")
             assert response.json() == {"key": gate.state.router.registration_key}
 
@@ -2629,10 +2632,20 @@ async def test_cli_starts_two_listeners_and_attaches_an_owned_workspace(
         registration_key = (Path(os.environ["CODEX_HOME"]) / "router.key").read_text(
             encoding="ascii"
         ).strip()
-        target_address, target_key = parse_target(target)
+        cert_file = Path(os.environ["CODEX_HOME"]) / "router-tunnel.pem"
+        key_file = Path(os.environ["CODEX_HOME"]) / "router-tunnel.key"
+        assert cert_file.exists() and key_file.exists()
+        if os.name == "posix":
+            assert key_file.stat().st_mode & 0o777 == 0o600
+        from pycodex_router.protocol import parse_tunnel_target
+        from pycodex_router.tls import cert_pem_sha256
+
+        expected_pin = cert_pem_sha256(cert_file.read_text(encoding="ascii"))
+        target_address, target_key, target_pin = parse_tunnel_target(target)
         assert target_key == registration_key
+        assert target_pin == expected_pin
         assert urlsplit(target_address).port == urlsplit(tunnel).port
-        assert urlsplit(target_address).scheme == "ws"
+        assert urlsplit(target_address).scheme == "wss"
         if tunnel_host == "0.0.0.0":
             assert "ROUTER_HOST" in target
             target = target.replace("ROUTER_HOST", "127.0.0.1")
@@ -2644,6 +2657,21 @@ async def test_cli_starts_two_listeners_and_attaches_an_owned_workspace(
             await probe._register(channel)
             assert urlsplit(probe.api_url).port == urlsplit(public).port
             assert urlsplit(probe.api_url).hostname == urlsplit(probe.control_url).hostname
+        # Dual-mode default also keeps legacy plaintext ws:// clients working on the same port.
+        plain_target = "{0}@{1}:{2}".format(
+            registration_key,
+            urlsplit(target_address).hostname if tunnel_host != "0.0.0.0" else "127.0.0.1",
+            urlsplit(tunnel).port,
+        )
+        plain_probe = RouterClient(Starlette(), plain_target, "plain-probe", 0, lambda: [])
+        async with plain_probe._connect(plain_probe.control_url) as plain_channel:
+            await plain_probe._register(plain_channel)
+        # Wrong TLS pin is rejected before HTTP Upgrade.
+        wrong_pin_target = target.replace(expected_pin, "0" * 64)
+        bad_probe = RouterClient(Starlette(), wrong_pin_target, "bad-pin", 0, lambda: [])
+        with pytest.raises(InvalidHandshake):
+            async with bad_probe._connect(bad_probe.control_url):
+                pass
         workspace = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
@@ -2697,6 +2725,7 @@ async def test_cli_starts_two_listeners_and_attaches_an_owned_workspace(
             aliases_file = Path(os.environ["CODEX_HOME"]) / "router-aliases.json"
             assert json.loads(aliases_file.read_text(encoding="utf-8")) == {
                 probe.node_id: "",
+                plain_probe.node_id: "",
                 node["id"]: "CLI device",
             }
             assert (await browser.get(node["url"])).status_code == 200
@@ -2841,6 +2870,611 @@ def test_invalid_router_target_errors_do_not_include_the_key(target):
         parse_target(target.format(key=key))
     assert "router-generated registration key" in str(error.value)
     assert key not in str(error.value)
+
+
+def test_router_tunnel_target_pin_parsing_and_validation():
+    from pycodex_router.protocol import direct_ticket_ack, parse_tunnel_target
+
+    key = "a" * 22
+    pin = "0123456789abcdef" * 4
+    address, parsed_key, parsed_pin = parse_tunnel_target(
+        "wss://{0}.{1}@router.example:6000".format(key, pin.upper())
+    )
+    assert address == "wss://router.example:6000"
+    assert parsed_key == key
+    assert parsed_pin == pin
+
+    address2, parsed_key2, parsed_pin2 = parse_tunnel_target(
+        "https://{0}.{1}@router.example/remote".format(key, pin)
+    )
+    assert address2 == "https://router.example/remote"
+    assert parsed_key2 == key
+    assert parsed_pin2 == pin
+
+    ipv6_addr, ipv6_key, ipv6_pin = parse_tunnel_target(
+        "wss://{0}.{1}@[::1]:6000".format(key, pin)
+    )
+    assert ipv6_addr == "wss://[::1]:6000"
+    assert ipv6_key == key
+    assert ipv6_pin == pin
+
+    # Legacy 2-tuple parse_target rejects pinned targets so callers cannot drop TLS pinning.
+    with pytest.raises(ValueError) as pin_err:
+        parse_target("wss://{0}.{1}@router.example:6000".format(key, pin))
+    assert key not in str(pin_err.value)
+    assert pin not in str(pin_err.value)
+
+    for invalid in (
+        "ws://{0}.{1}@127.0.0.1:6000".format(key, pin),
+        "{0}.{1}@127.0.0.1:6000".format(key, pin),
+        "wss://{0}.not-a-pin@127.0.0.1:6000".format(key),
+        "wss://{0}.{1}ff@127.0.0.1:6000".format(key, pin),
+    ):
+        with pytest.raises(ValueError) as error:
+            parse_tunnel_target(invalid)
+        assert key not in str(error.value)
+        assert pin not in str(error.value)
+
+    # direct_ticket_ack binds cert_sha256 into the HMAC.
+    identity = "02" * 32
+    ack_plain = direct_ticket_ack("ticket-1", identity)
+    ack_bound = direct_ticket_ack("ticket-1", identity, cert_sha256=pin)
+    ack_other = direct_ticket_ack("ticket-1", identity, cert_sha256="ff" * 32)
+    assert ack_bound != ack_plain
+    assert ack_bound != ack_other
+
+
+def test_self_signed_cert_persistence_and_permissions(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import ssl
+    from pycodex_router.tls import generate_self_signed_cert, load_or_create_cert_files
+
+    cert_path = tmp_path / "tls" / "router-tunnel.pem"
+    key_path = tmp_path / "tls" / "router-tunnel.key"
+    cert_pem, fp1, ctx1 = load_or_create_cert_files(cert_path, key_path)
+    assert isinstance(ctx1, ssl.SSLContext)
+    assert re.fullmatch("[0-9a-f]{64}", fp1)
+    if os.name == "posix":
+        assert key_path.stat().st_mode & 0o777 == 0o600
+    cert_pem2, fp2, _ctx2 = load_or_create_cert_files(cert_path, key_path)
+    assert cert_pem2 == cert_pem
+    assert fp2 == fp1
+
+    # Concurrent startups on a fresh directory converge on one matching pair.
+    race_dir = tmp_path / "race"
+    race_cert = race_dir / "router-tunnel.pem"
+    race_key = race_dir / "router-tunnel.key"
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(
+            pool.map(
+                lambda _i: load_or_create_cert_files(race_cert, race_key), range(6)
+            )
+        )
+    assert len({fp for _pem, fp, _ctx in results}) == 1
+    assert len({pem for pem, _fp, _ctx in results}) == 1
+
+    # Mismatched existing cert/key pair fails loudly.
+    other_cert, _other_key, _other_fp = generate_self_signed_cert("other")
+    mismatch_dir = tmp_path / "mismatch"
+    mismatch_dir.mkdir()
+    (mismatch_dir / "router-tunnel.pem").write_text(other_cert, encoding="ascii")
+    (mismatch_dir / "router-tunnel.key").write_text(
+        key_path.read_text(encoding="ascii"), encoding="ascii"
+    )
+    if os.name == "posix":
+        os.chmod(str(mismatch_dir / "router-tunnel.key"), 0o600)
+    with pytest.raises(ssl.SSLError):
+        load_or_create_cert_files(
+            mismatch_dir / "router-tunnel.pem", mismatch_dir / "router-tunnel.key"
+        )
+
+    if os.name == "posix":
+        os.chmod(str(key_path), 0o644)
+        with pytest.raises(PermissionError):
+            load_or_create_cert_files(cert_path, key_path)
+        os.chmod(str(key_path), 0o600)
+
+    cert_path.unlink()
+    with pytest.raises(ValueError):
+        load_or_create_cert_files(cert_path, key_path)
+
+
+async def test_dual_mode_and_require_tunnel_tls_enforces_pin_before_upgrade(tmp_path):
+    from websockets.legacy.server import serve as ws_serve
+    from pycodex_router.tls import (
+        build_server_ssl_context,
+        dual_tls_http_protocol,
+        generate_self_signed_cert,
+    )
+
+    cert_pem, key_pem, cert_sha256 = generate_self_signed_cert("pycodex-dual-test")
+    ssl_ctx = build_server_ssl_context(cert_pem=cert_pem, key_pem=key_pem)
+
+    # 1. Dual-mode tunnel listener accepts BOTH pinned wss:// (with large payload) and legacy ws://
+    gate = create_app("router-password", tunnel_cert_sha256=cert_sha256)
+    tunnel = create_tunnel_app(gate.state.router)
+
+    async def large_echo(_request):
+        return Response("Z" * (140 * 1024), media_type="text/plain")
+
+    node_app = Starlette(routes=[Route("/w/big/payload", large_echo)])
+
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(128)
+    tunnel_port = listener.getsockname()[1]
+
+    dual_server = TestServer(
+        uvicorn.Config(
+            tunnel,
+            loop="asyncio",
+            http=dual_tls_http_protocol(ssl_ctx, tls_port=tunnel_port, require_tls=False),
+            ws="websockets",
+            access_log=False,
+            log_level="error",
+            ws_max_size=32 * 1024 * 1024,
+        )
+    )
+    dual_task = asyncio.create_task(dual_server.serve(sockets=[listener]))
+    try:
+        await eventually(lambda: dual_server.started or dual_task.done())
+        if dual_task.done():
+            dual_task.result()
+        async with serve(gate) as router_addr:
+            wss_target = "wss://{0}.{1}@127.0.0.1:{2}".format(
+                gate.state.router.registration_key, cert_sha256, tunnel_port
+            )
+            ws_target = "{0}@127.0.0.1:{1}".format(
+                gate.state.router.registration_key, tunnel_port
+            )
+            async with device(node_app, wss_target, "tls-node") as tls_client, device(
+                node_app, ws_target, "plain-node"
+            ) as plain_client:
+                async with ip_browser(router_addr) as browser:
+                    await login(browser)
+                    await verify_device(browser, tls_client.node_id)
+                    await verify_device(browser, plain_client.node_id)
+                    for cid in (tls_client.node_id, plain_client.node_id):
+                        resp = await browser.get(node_url(router_addr, cid) + "w/big/payload")
+                        assert resp.status_code == 200
+                        assert resp.text == "Z" * (140 * 1024)
+    finally:
+        dual_server.should_exit = True
+        await asyncio.wait_for(asyncio.shield(dual_task), 10)
+        listener.close()
+
+    # 2. Strict --require-tunnel-tls rejects plaintext ws:// while accepting pinned wss://
+    strict_sock = socket.socket()
+    strict_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    strict_sock.bind(("127.0.0.1", 0))
+    strict_sock.listen(128)
+    strict_port = strict_sock.getsockname()[1]
+    strict_server = TestServer(
+        uvicorn.Config(
+            tunnel,
+            loop="asyncio",
+            http=dual_tls_http_protocol(ssl_ctx, tls_port=strict_port, require_tls=True),
+            ws="websockets",
+            access_log=False,
+            log_level="error",
+            ws_max_size=32 * 1024 * 1024,
+        )
+    )
+    strict_task = asyncio.create_task(strict_server.serve(sockets=[strict_sock]))
+    try:
+        await eventually(lambda: strict_server.started or strict_task.done())
+        plain_client = RouterClient(
+            node_app,
+            "{0}@127.0.0.1:{1}".format(gate.state.router.registration_key, strict_port),
+            "rejected-plain",
+            0,
+            lambda: [],
+        )
+        with pytest.raises((InvalidHandshake, ConnectionClosedError, OSError)):
+            async with plain_client._connect(plain_client.control_url):
+                pass
+        pinned_client = RouterClient(
+            node_app,
+            "wss://{0}.{1}@127.0.0.1:{2}".format(
+                gate.state.router.registration_key, cert_sha256, strict_port
+            ),
+            "accepted-tls",
+            0,
+            lambda: [],
+        )
+        async with pinned_client._connect(pinned_client.control_url) as ch:
+            await pinned_client._register(ch)
+    finally:
+        strict_server.should_exit = True
+        await asyncio.wait_for(asyncio.shield(strict_task), 10)
+        strict_sock.close()
+
+    # 3. MITM presenting a different TLS cert must fail BEFORE receiving Authorization: Bearer KEY
+    mitm_cert, mitm_key, mitm_fp = generate_self_signed_cert("pycodex-mitm")
+    assert mitm_fp != cert_sha256
+    mitm_ssl = build_server_ssl_context(cert_pem=mitm_cert, key_pem=mitm_key)
+    mitm_seen_headers = []
+
+    async def mitm_check(_path, headers):
+        mitm_seen_headers.append(headers.get("Authorization", ""))
+        return None
+
+    async def mitm_handler(ws):
+        await ws.wait_closed()
+
+    mitm_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    mitm_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    mitm_sock.bind(("127.0.0.1", 0))
+    mitm_port = mitm_sock.getsockname()[1]
+    mitm_srv = await ws_serve(
+        mitm_handler, sock=mitm_sock, ssl=mitm_ssl, process_request=mitm_check
+    )
+    try:
+        victim = RouterClient(
+            node_app,
+            "wss://{0}.{1}@127.0.0.1:{2}".format(
+                gate.state.router.registration_key, cert_sha256, mitm_port
+            ),
+            "victim",
+            0,
+            lambda: [],
+        )
+        with pytest.raises(InvalidHandshake):
+            async with victim._connect(victim.control_url):
+                pass
+        assert mitm_seen_headers == []
+    finally:
+        mitm_srv.close()
+        await mitm_srv.wait_closed()
+
+
+async def test_dual_tls_protocol_close_notify_eof_backpressure_and_flow_control():
+    import ssl
+    from pycodex_router.tls import (
+        DualTLSProtocol,
+        build_pinned_client_ssl_context,
+        build_server_ssl_context,
+        generate_self_signed_cert,
+    )
+
+    cert_pem, key_pem, _fp = generate_self_signed_cert("pycodex-proto-test")
+    server_ctx = build_server_ssl_context(cert_pem=cert_pem, key_pem=key_pem)
+    client_ctx = build_pinned_client_ssl_context()
+    loop = asyncio.get_running_loop()
+
+    # 1. Peer close_notify triggers server close_notify + transport close, with exactly one eof_received.
+    events = []
+    closed_event = asyncio.Event()
+
+    class RecordingProtocol(asyncio.Protocol):
+        def __init__(self, keep_open=False, pause_after_first=False, echo_pong=True):
+            self.keep_open = keep_open
+            self.pause_after_first = pause_after_first
+            self.echo_pong = echo_pong
+            self.transport = None
+            self.received = bytearray()
+
+        def connection_made(self, transport):
+            self.transport = transport
+            events.append("made")
+
+        def data_received(self, data):
+            self.received.extend(data)
+            events.append(("data", len(data)))
+            if self.pause_after_first:
+                self.pause_after_first = False
+                self.transport.pause_reading()
+                self.transport.pause_reading()  # Idempotent on Python 3.7+
+            elif self.echo_pong and not self.keep_open:
+                self.transport.write(b"pong")
+
+        def eof_received(self):
+            events.append("eof")
+            if self.keep_open:
+                self.transport.write(b"half-close-reply")
+                self.transport.close()
+                return True
+            return False
+
+        def connection_lost(self, exc):
+            events.append("lost")
+            closed_event.set()
+
+    inner_holder = []
+
+    def make_server(
+        keep_open=False, pause_after_first=False, echo_pong=True, timeout=10.0
+    ):
+        def factory():
+            proto = RecordingProtocol(
+                keep_open=keep_open,
+                pause_after_first=pause_after_first,
+                echo_pong=echo_pong,
+            )
+            inner_holder.append(proto)
+            return proto
+
+        return loop.create_server(
+            lambda: DualTLSProtocol(factory, server_ctx, handshake_timeout=timeout),
+            "127.0.0.1",
+            0,
+        )
+
+    srv = await make_server(keep_open=False)
+    port = srv.sockets[0].getsockname()[1]
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=client_ctx)
+        writer.write(b"ping")
+        await writer.drain()
+        assert await asyncio.wait_for(reader.readexactly(4), 2) == b"pong"
+        # Clean TLS close_notify via writer.close() without hanging server.
+        writer.close()
+        await asyncio.wait_for(closed_event.wait(), 2)
+        await writer.wait_closed()
+        assert events.count("eof") == 1
+        assert events.count("lost") == 1
+    finally:
+        srv.close()
+        await srv.wait_closed()
+
+    # 2. Half-close (eof_received returns True) can still write reply then close cleanly.
+    events.clear()
+    closed_event.clear()
+    srv2 = await make_server(keep_open=True)
+    port2 = srv2.sockets[0].getsockname()[1]
+    try:
+        # Drive client with raw MemoryBIO so we can send TLS close_notify and keep reading server's reply.
+        in_bio = ssl.MemoryBIO()
+        out_bio = ssl.MemoryBIO()
+        c_ssl = client_ctx.wrap_bio(in_bio, out_bio, server_side=False)
+        raw_r, raw_w = await asyncio.open_connection("127.0.0.1", port2)
+        while True:
+            try:
+                c_ssl.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                out = out_bio.read()
+                if out:
+                    raw_w.write(out)
+                    await raw_w.drain()
+                in_bio.write(await asyncio.wait_for(raw_r.read(4096), 2))
+        out = out_bio.read()
+        if out:
+            raw_w.write(out)
+            await raw_w.drain()
+        # Send TLS close_notify WITHOUT TCP FIN yet; server must reply & then close cleanly.
+        try:
+            c_ssl.unwrap()
+        except ssl.SSLWantReadError:
+            pass
+        raw_w.write(out_bio.read())
+        await raw_w.drain()
+        reply = bytearray()
+        got_server_close_notify = False
+        while True:
+            chunk = await asyncio.wait_for(raw_r.read(4096), 2)
+            if not chunk:
+                break
+            in_bio.write(chunk)
+            while True:
+                try:
+                    plain = c_ssl.read(4096)
+                except ssl.SSLZeroReturnError:
+                    got_server_close_notify = True
+                    break
+                except ssl.SSLWantReadError:
+                    break
+                if not plain:
+                    got_server_close_notify = True
+                    break
+                reply.extend(plain)
+        assert bytes(reply) == b"half-close-reply"
+        assert got_server_close_notify is True
+        await asyncio.wait_for(closed_event.wait(), 2)
+        raw_w.close()
+        await raw_w.wait_closed()
+        assert events.count("eof") == 1
+    finally:
+        srv2.close()
+        await srv2.wait_closed()
+
+    # 2b. Paused reading with buffered TLS data + EOF delivers all data before EOF on resume.
+    events.clear()
+    closed_event.clear()
+    srv2b = await make_server(keep_open=False, pause_after_first=True, echo_pong=False)
+    port2b = srv2b.sockets[0].getsockname()[1]
+    try:
+        r_bp, w_bp = await asyncio.open_connection("127.0.0.1", port2b, ssl=client_ctx)
+        payload = b"A" * 2048 + b"B" * (80 * 1024)
+        w_bp.write(payload)
+        await w_bp.drain()
+        w_bp.close()
+        await eventually(lambda: bool(inner_holder) and inner_holder[-1].transport is not None and not inner_holder[-1].transport.is_reading())
+        assert events.count("eof") == 0
+        inner_holder[-1].transport.resume_reading()
+        await asyncio.wait_for(closed_event.wait(), 2)
+        await w_bp.wait_closed()
+        assert bytes(inner_holder[-1].received) == payload
+        assert events.count("eof") == 1
+    finally:
+        srv2b.close()
+        await srv2b.wait_closed()
+
+    # 3. Handshake timeout and >64 KiB 0x16 garbage close cleanly without invoking inner protocol.
+    inner_before = len(inner_holder)
+    srv3 = await make_server(timeout=0.15)
+    port3 = srv3.sockets[0].getsockname()[1]
+    try:
+        r_idle, w_idle = await asyncio.open_connection("127.0.0.1", port3)
+        assert await asyncio.wait_for(r_idle.read(16), 2) == b""
+        w_idle.close()
+        await w_idle.wait_closed()
+
+        r_big, w_big = await asyncio.open_connection("127.0.0.1", port3)
+        w_big.write(b"\x16" + b"\x00" * (70 * 1024))
+        try:
+            await w_big.drain()
+        except OSError:
+            pass
+        assert await asyncio.wait_for(r_big.read(16), 2) == b""
+        w_big.close()
+        await w_big.wait_closed()
+        assert len(inner_holder) == inner_before
+    finally:
+        srv3.close()
+        await srv3.wait_closed()
+
+    # 4. Write flow-control sync across set_protocol + fail-closed when sockname is None.
+    pause_log = []
+
+    class FlowProto(asyncio.Protocol):
+        def __init__(self, tag):
+            self.tag = tag
+
+        def pause_writing(self):
+            pause_log.append((self.tag, "pause"))
+
+        def resume_writing(self):
+            pause_log.append((self.tag, "resume"))
+
+    class FakeTransport(asyncio.Transport):
+        def __init__(self, sockname):
+            super().__init__()
+            self._sockname = sockname
+            self.closed = False
+
+        def get_extra_info(self, name, default=None):
+            return self._sockname if name == "sockname" else default
+
+        def is_closing(self):
+            return self.closed
+
+        def close(self):
+            self.closed = True
+
+    bad_transport = FakeTransport(None)
+    fail_closed = DualTLSProtocol(lambda: FlowProto("never"), server_ctx, tls_port=6000)
+    fail_closed.connection_made(bad_transport)
+    assert bad_transport.closed is True
+
+    proto = DualTLSProtocol(lambda: FlowProto("p1"), server_ctx)
+    proto._inner = FlowProto("p1")
+    proto.pause_writing()
+    proto._set_inner_protocol(FlowProto("p2"))
+    proto.resume_writing()
+    proto.resume_writing()  # Extra resume must not fire on unpaused p2
+    assert pause_log == [("p1", "pause"), ("p2", "pause"), ("p2", "resume")]
+
+
+async def test_new_router_client_falls_back_against_pre_tls_router(tmp_path):
+    from websockets.legacy.server import serve as ws_serve
+    from pycodex_router.protocol import validate_direct_info
+
+    # Simulate a pre-TLS (v0.7.9) router that rejects direct_info containing cert_sha256 with 1008.
+    seen_registers = []
+
+    async def legacy_router_ws(ws):
+        path = ws.path
+        if path == "/tunnel/control":
+            reg = decode(await ws.recv())
+            seen_registers.append(reg)
+            if reg.get("direct") is not None and set(reg["direct"]) != {"port", "addrs"}:
+                await ws.close(1008)
+                return
+            await ws.send(
+                encode({"type": "registered", "id": device_id(reg["identity_key"]), "api_url": None})
+            )
+            try:
+                async for _msg in ws:
+                    pass
+            except Exception:
+                pass
+        elif path == "/tunnel/peer":
+            msg = decode(await ws.recv())
+            if msg.get("type") == "direct_advertise":
+                await ws.close(1008)
+                return
+            await ws.close(1000)
+        else:
+            await ws.close(1008)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    srv = await ws_serve(legacy_router_ws, sock=sock)
+    try:
+        client = RouterClient(
+            Starlette(), "Key123@127.0.0.1:{0}".format(port), "compat-node", 6007, lambda: []
+        )
+        await client.start()
+        try:
+            await eventually(lambda: client.connected)
+            assert len(seen_registers) == 2
+            assert "cert_sha256" in seen_registers[0]["direct"]
+            assert "direct" not in seen_registers[1]
+        finally:
+            await client.close()
+    finally:
+        srv.close()
+        await srv.wait_closed()
+
+
+async def test_cli_require_tunnel_tls_rejects_plaintext_and_accepts_pinned(tmp_path):
+    from pycodex_router.protocol import parse_tunnel_target
+
+    router = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "pycodex_router",
+        "--listen",
+        "127.0.0.1:0",
+        "--tunnel-listen",
+        "127.0.0.1:0",
+        "--require-tunnel-tls",
+        "--password",
+        "router-password",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        router.stdin.close()
+        target = None
+        while target is None:
+            line = await asyncio.wait_for(router.stdout.readline(), 10)
+            assert line, "router exited before printing target"
+            prefix = b"  pycodex-ws --listen-to "
+            if line.startswith(prefix):
+                target = line[len(prefix) :].decode("ascii").strip()
+        target_address, target_key, target_pin = parse_tunnel_target(target)
+        assert target_pin is not None
+        tunnel_port = urlsplit(target_address).port
+
+        # Plaintext ws:// is rejected under --require-tunnel-tls.
+        plain = RouterClient(
+            Starlette(),
+            "{0}@127.0.0.1:{1}".format(target_key, tunnel_port),
+            "plain",
+            0,
+            lambda: [],
+        )
+        with pytest.raises((InvalidHandshake, ConnectionClosedError, OSError)):
+            async with plain._connect(plain.control_url):
+                pass
+
+        # Pinned wss:// succeeds.
+        tls_client = RouterClient(Starlette(), target, "tls", 0, lambda: [])
+        async with tls_client._connect(tls_client.control_url) as ch:
+            await tls_client._register(ch)
+    finally:
+        router.terminate()
+        try:
+            await asyncio.wait_for(router.wait(), 10)
+        except asyncio.TimeoutError:
+            router.kill()
+            await router.wait()
 
 
 def test_load_node_identity_key_persists_and_validates(tmp_path):

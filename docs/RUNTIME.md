@@ -838,6 +838,18 @@ The router CLI requires `--password [PASSWORD]` for browser login. A bare
 `--password` prompts with echo disabled on a terminal or reads one line from
 redirected stdin. Device connections use the persistent registration key in
 `<codex-home>/router.key` and reconnect automatically after a router restart.
+The CLI router also generates and persists a self-signed ECDSA P-256 TLS
+certificate (`<codex-home>/router-tunnel.pem` and `0600`
+`<codex-home>/router-tunnel.key`) and runs `--tunnel-listen` in dual mode by
+default: accepting both TLS (1.2+, negotiating TLS 1.3 when supported, with
+pre-Upgrade SHA-256 certificate fingerprint pinning via
+`wss://KEY.<cert_sha256>@host:port`) and legacy plaintext `ws://`
+(`KEY@host:port` or plain TLS-terminating reverse proxies) on the same port
+without affecting the browser HTTP listener (`--listen`). Pass
+`--require-tunnel-tls` to reject plaintext `ws://` connections on
+`--tunnel-listen`. Both the CLI startup banner and `/api/registration-key`
+advertise `cert_sha256` so newly connected devices use pinned `wss://` by
+default.
 
 New node IDs appear in the browser directory with `verified: false`. Their
 workspace inventories and HTTP/WebSocket routes become available when a signed-in
@@ -873,23 +885,30 @@ key while preserving the alias and its position.
 persists a `0600` 64-hex key file), maintains pre-warmed standby `/tunnel/data`
 channels (falling back cleanly if the router closes standby with `1008`),
 pools `WebSocket /tunnel/peer` connections, and binds an automatic local
-`/tunnel/peer-direct` WebSocket shortcut listener (preferring a free port in
-`6000–6016` and falling back to an OS-assigned port when all are in use). `/tunnel/peer` on the router
+`/tunnel/peer-direct` TLS WebSocket shortcut listener (`wss://`, using an
+ephemeral self-signed ECDSA P-256 certificate generated at runtime, preferring
+a free port in `6000–6016` and falling back to an OS-assigned port when all are
+in use). `/tunnel/peer` on the router
 authenticates the caller with the tunnel registration key plus an active
 verified device's `identity_key` and supports persistent connection reuse across
 `"peers"` (verified online peer `{id, name, alias}` in saved alias order, excluding the
-caller), `"direct_advertise"` / `"direct_grant"` (endpoint registration and
-short-lived `HMAC-SHA256` tickets plus mutual handshake acks derived from the
-target's `identity_key`), and `"open"` (streaming HTTP relay to a target
+caller), `"direct_advertise"` / `"direct_grant"` (endpoint + `cert_sha256`
+registration and short-lived `HMAC-SHA256` tickets plus mutual handshake acks
+derived from the target's `identity_key` and bound to `cert_sha256`), and
+`"open"` (streaming HTTP relay to a target
 `node_id` over a standby or newly connected `/tunnel/data` channel with
 `scope["pycodex.peer_access"] = True` and full caller headers preserved,
 restricted by `peer_profile_request` to `GET /api/peer-profiles*` and
 `/api/peer-proxy`). `peer_forward` sends cold requests immediately over
-`/tunnel/peer` while probing direct candidates in the background, reuses pooled
-direct WebSockets once verified, and transparently falls back to `/tunnel/peer`
-if a direct channel is unavailable before `open.ack`. In-process `POST api/reload`
-starts or replaces the direct listener on existing outer shells without
-restarting the server process.
+`/tunnel/peer` while probing direct candidates over pinned TLS (1.2+,
+negotiating TLS 1.3 when supported) in the
+background (verifying `cert_sha256` before sending HTTP Upgrade / `ticket`, and
+falling back to `/tunnel/peer` if a target does not advertise `cert_sha256`),
+reuses pooled direct WebSockets once verified, and transparently falls back to
+`/tunnel/peer` if a direct channel is unavailable before `open.ack`. In-process
+`POST api/reload` starts or replaces the direct listener (rotating its
+ephemeral certificate) on existing outer shells without restarting the server
+process.
 
 CLI workspace servers launched with `--listen-to` persist a per-workspace-config
 node identity key in `<codex-home>/router-nodes/<sha256>.key` (`0600`) so the

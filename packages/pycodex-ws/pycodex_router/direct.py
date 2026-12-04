@@ -25,6 +25,14 @@ from .protocol import (
     send_event,
     verify_direct_ticket,
 )
+from .tls import (
+    build_pinned_client_ssl_context,
+    build_server_ssl_context,
+    generate_self_signed_cert,
+    normalize_cert_sha256,
+    peer_cert_sha256,
+    pinned_client_protocol,
+)
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 DIRECT_PORT_CANDIDATES = tuple(range(6000, 6017))
@@ -134,6 +142,13 @@ async def _quiet_close(ws, code=1000):
         pass
 
 
+def _create_peer_direct_tls():
+    cert_pem, key_pem, cert_sha256 = generate_self_signed_cert(
+        common_name="pycodex-peer", validity_days=3650
+    )
+    return cert_sha256, build_server_ssl_context(cert_pem=cert_pem, key_pem=key_pem)
+
+
 class _DirectPeerRuntime:
     def __init__(self, client, loop):
         self.client = client
@@ -142,6 +157,7 @@ class _DirectPeerRuntime:
         self.server = None
         self.listen_ports = ()
         self.local_ips = []
+        self.cert_sha256 = None
         self.direct_info = None
         self.inbound_channels = set()
         self.outbound_channels = set()
@@ -162,10 +178,15 @@ class _DirectPeerRuntime:
             sock = _bind_direct_socket()
             if sock is not None:
                 try:
+                    cert_sha256, server_ssl = await self.loop.run_in_executor(
+                        None, _create_peer_direct_tls
+                    )
                     port = int(sock.getsockname()[1])
+                    self.cert_sha256 = cert_sha256
                     self.server = await serve(
                         self._handle_inbound,
                         sock=sock,
+                        ssl=server_ssl,
                         process_request=self._check_handshake,
                         extra_headers=self._ack_headers,
                         open_timeout=5,
@@ -177,9 +198,18 @@ class _DirectPeerRuntime:
                         compression=None,
                     )
                     self.listen_ports = (port,)
-                    self.direct_info = {"port": port, "addrs": self.local_ips}
+                    self.direct_info = {
+                        "port": port,
+                        "addrs": self.local_ips,
+                        "cert_sha256": cert_sha256,
+                    }
                 except OSError:
+                    self.cert_sha256 = None
                     sock.close()
+                except BaseException:
+                    self.cert_sha256 = None
+                    sock.close()
+                    raise
             self.client.direct_ports = self.listen_ports
             if isinstance(getattr(self.client, "_channels", None), set):
                 self.client._channels.add(self._hook)
@@ -201,7 +231,12 @@ class _DirectPeerRuntime:
 
     def _ack_headers(self, _path, headers):
         tok = _bearer(headers)
-        return [(PEER_DIRECT_ACK_HEADER, direct_ticket_ack(tok, self.client._identity_key))] if tok else []
+        if not tok:
+            return []
+        ack = direct_ticket_ack(
+            tok, self.client._identity_key, cert_sha256=self.cert_sha256
+        )
+        return [(PEER_DIRECT_ACK_HEADER, ack)]
 
     async def _handle_inbound(self, ws):
         verified = verify_direct_ticket(
@@ -387,9 +422,16 @@ class _DirectPeerRuntime:
             self.server = None
         self.listen_ports = self.client.direct_ports = ()
 
-    async def _dial_direct_url(self, url, ticket, expected_ack, open_timeout=0.8):
+    async def _dial_direct_url(
+        self, url, ticket, expected_ack, cert_sha256, open_timeout=0.8
+    ):
+        expected_fp = normalize_cert_sha256(cert_sha256)
+        if not url.startswith("wss://"):
+            raise ValueError("peer direct TLS requires wss://")
         ws = await connect(
             url,
+            ssl=build_pinned_client_ssl_context(),
+            create_protocol=pinned_client_protocol(expected_fp),
             extra_headers={"Authorization": "Bearer " + ticket},
             open_timeout=open_timeout,
             close_timeout=1.0,
@@ -400,6 +442,9 @@ class _DirectPeerRuntime:
             compression=None,
         )
         try:
+            actual = peer_cert_sha256(ws.transport)
+            if not actual or not secrets.compare_digest(actual, expected_fp):
+                raise ValueError("peer direct TLS fingerprint mismatch")
             vals = ws.response_headers.get_all(PEER_DIRECT_ACK_HEADER)
             if len(vals) != 1 or not secrets.compare_digest(vals[0], expected_ack):
                 raise ValueError("peer direct ack mismatch")
@@ -468,9 +513,19 @@ class _DirectPeerRuntime:
             self.cooldowns[target_id] = self.loop.time() + 60.0
             return
         ticket, ack, exp = grant.get("ticket"), grant.get("ack"), grant.get("exp")
+        try:
+            cert_sha256 = normalize_cert_sha256(grant.get("cert_sha256"))
+        except ValueError:
+            self.cooldowns[target_id] = self.loop.time() + 60.0
+            return
         own_port = self.listen_ports[0] if self.listen_ports else 0
         candidates = rank_direct_candidates(grant, self.local_ips, own_port)
-        if not (isinstance(ticket, str) and isinstance(ack, str) and type(exp) is int and candidates):
+        if not (
+            isinstance(ticket, str)
+            and isinstance(ack, str)
+            and type(exp) is int
+            and candidates
+        ):
             self.cooldowns[target_id] = self.loop.time() + 60.0
             return
 
@@ -482,9 +537,11 @@ class _DirectPeerRuntime:
                 await asyncio.sleep(0.06 * idx)
             if winner or not self.active or not self.client.connected:
                 return
-            url = "ws://{0}:{1}{2}".format(host, port, PEER_DIRECT_PATH)
+            url = "wss://{0}:{1}{2}".format(host, port, PEER_DIRECT_PATH)
             try:
-                ws = await self._dial_direct_url(url, ticket, ack, 0.8)
+                ws = await self._dial_direct_url(
+                    url, ticket, ack, cert_sha256, open_timeout=0.8
+                )
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -513,7 +570,13 @@ class _DirectPeerRuntime:
             await _quiet_close(ws)
             return
         self.cooldowns.pop(target_id, None)
-        self.grants[target_id] = {"url": url, "ticket": ticket, "ack": ack, "exp": exp}
+        self.grants[target_id] = {
+            "url": url,
+            "ticket": ticket,
+            "ack": ack,
+            "exp": exp,
+            "cert_sha256": cert_sha256,
+        }
         self.outbound_channels.add(ws)
         self.pools.setdefault(target_id, deque()).append((ws, exp))
 
@@ -611,7 +674,12 @@ async def direct_peer_forward(client, target_node_id, scope, receive, send):
                 rt.maybe_probe(target_node_id)
                 return False
             try:
-                ch = await rt._dial_direct_url(grant["url"], grant["ticket"], grant["ack"])
+                ch = await rt._dial_direct_url(
+                    grant["url"],
+                    grant["ticket"],
+                    grant["ack"],
+                    grant["cert_sha256"],
+                )
             except asyncio.CancelledError:
                 raise
             except (OSError, InvalidHandshake, ValueError, asyncio.TimeoutError):

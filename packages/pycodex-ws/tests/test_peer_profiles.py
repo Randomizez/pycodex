@@ -4,6 +4,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 from urllib.parse import urlsplit
@@ -14,7 +15,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
-from websockets.exceptions import ConnectionClosedError, InvalidStatusCode
+from websockets.exceptions import ConnectionClosedError, InvalidHandshake, InvalidStatusCode
 from websockets.legacy.client import connect
 
 from pycodex_router.client import RouterClient
@@ -237,7 +238,10 @@ async def test_peer_node_discovery_and_profile_catalog(tmp_path):
                     "profiles": ["deep", "fast"],
                     "default_profile": "fast",
                 }
-                assert client_b._peer_pool[0] is warm_peer_ch
+                await eventually(
+                    lambda: bool(client_b._peer_pool)
+                    and client_b._peer_pool[0] is warm_peer_ch
+                )
                 # Consumed standby channel on Node A automatically replenishes back to 2
                 await eventually(
                     lambda: len(gate.state.router.nodes[client_a.node_id].standby) == 2
@@ -2248,6 +2252,12 @@ async def test_peer_direct_security_imposter_collision_and_self_port_guard(tmp_p
     from websockets.legacy.server import serve as ws_serve
     from pycodex_router.client import peer_http_request
     from pycodex_router.protocol import PEER_DIRECT_ACK_HEADER, PEER_DIRECT_PATH
+    from pycodex_router.tls import (
+        build_pinned_client_ssl_context,
+        build_server_ssl_context,
+        generate_self_signed_cert,
+        pinned_client_protocol,
+    )
 
     cfg_a = tmp_path / "a" / "config.toml"
     cfg_a.parent.mkdir(parents=True)
@@ -2262,6 +2272,10 @@ async def test_peer_direct_security_imposter_collision_and_self_port_guard(tmp_p
     imposter_messages = []
     imposter_auth_headers = []
 
+    async def rogue_check(_path, headers):
+        imposter_auth_headers.append(headers.get("Authorization", ""))
+        return None
+
     async def rogue_ws_handler(ws):
         imposter_auth_headers.append(ws.request_headers.get("Authorization", ""))
         try:
@@ -2269,6 +2283,8 @@ async def test_peer_direct_security_imposter_collision_and_self_port_guard(tmp_p
         except Exception:
             pass
 
+    rogue_cert, rogue_key, _rogue_fp = generate_self_signed_cert("rogue-imposter")
+    rogue_ssl = build_server_ssl_context(cert_pem=rogue_cert, key_pem=rogue_key)
     rogue_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     rogue_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     rogue_sock.bind(("127.0.0.1", 0))
@@ -2276,6 +2292,8 @@ async def test_peer_direct_security_imposter_collision_and_self_port_guard(tmp_p
     rogue_srv = await ws_serve(
         rogue_ws_handler,
         sock=rogue_sock,
+        ssl=rogue_ssl,
+        process_request=rogue_check,
         extra_headers=[(PEER_DIRECT_ACK_HEADER, "forged-ack")],
     )
     try:
@@ -2301,11 +2319,23 @@ async def test_peer_direct_security_imposter_collision_and_self_port_guard(tmp_p
             ):
                 b_direct_port = client_b.direct_ports[0]
                 c_direct_port = client_c.direct_ports[0]
+                b_cert_sha256 = client_b._direct_runtime.cert_sha256
+                assert re.fullmatch("[0-9a-f]{64}", b_cert_sha256)
 
-                # 1. Forged/missing ticket and browser Origin are rejected on direct port
-                with pytest.raises(InvalidStatusCode) as exc_forged:
+                # 0. Plaintext ws:// against direct TLS listener is rejected
+                with pytest.raises((InvalidHandshake, ConnectionClosedError, OSError)):
                     async with connect(
                         "ws://127.0.0.1:{0}{1}".format(b_direct_port, PEER_DIRECT_PATH),
+                        extra_headers={"Authorization": "Bearer forged.ticket.9999999999.aa"},
+                    ):
+                        pass
+
+                # 1. Forged/missing ticket and browser Origin are rejected on direct TLS port
+                with pytest.raises(InvalidStatusCode) as exc_forged:
+                    async with connect(
+                        "wss://127.0.0.1:{0}{1}".format(b_direct_port, PEER_DIRECT_PATH),
+                        ssl=build_pinned_client_ssl_context(),
+                        create_protocol=pinned_client_protocol(b_cert_sha256),
                         extra_headers={"Authorization": "Bearer forged.ticket.9999999999.aa"},
                     ):
                         pass
@@ -2315,10 +2345,13 @@ async def test_peer_direct_security_imposter_collision_and_self_port_guard(tmp_p
                     client_b.node_id
                 )
                 assert grant_ab["supported"] is True
+                assert grant_ab["cert_sha256"] == b_cert_sha256
 
                 with pytest.raises(InvalidStatusCode) as exc_origin:
                     async with connect(
-                        "ws://127.0.0.1:{0}{1}".format(b_direct_port, PEER_DIRECT_PATH),
+                        "wss://127.0.0.1:{0}{1}".format(b_direct_port, PEER_DIRECT_PATH),
+                        ssl=build_pinned_client_ssl_context(),
+                        create_protocol=pinned_client_protocol(b_cert_sha256),
                         extra_headers={"Authorization": "Bearer " + grant_ab["ticket"]},
                         origin="http://evil.example",
                     ):
@@ -2327,7 +2360,9 @@ async def test_peer_direct_security_imposter_collision_and_self_port_guard(tmp_p
 
                 # 2. Valid ticket still enforces peer_profile_request path whitelist on target!
                 async with connect(
-                    "ws://127.0.0.1:{0}{1}".format(b_direct_port, PEER_DIRECT_PATH),
+                    "wss://127.0.0.1:{0}{1}".format(b_direct_port, PEER_DIRECT_PATH),
+                    ssl=build_pinned_client_ssl_context(),
+                    create_protocol=pinned_client_protocol(b_cert_sha256),
                     extra_headers={"Authorization": "Bearer " + grant_ab["ticket"]},
                 ) as raw_direct:
                     await raw_direct.send(
@@ -2385,8 +2420,8 @@ async def test_peer_direct_security_imposter_collision_and_self_port_guard(tmp_p
                             await u_peer.recv()
                         assert u_closed.value.rcvd.code == 1008
 
-                # 4. Cross-LAN IP collision: place rogue server AND Node C ahead of Node B ->
-                # A must reject both imposters without sending `open` and connect to real B!
+                # 4. Cross-LAN IP collision: place rogue TLS server AND Node C ahead of Node B ->
+                # A must reject both imposters BEFORE sending Authorization/open and connect to real B!
                 import pycodex_router.direct as direct_mod
 
                 orig_rank = direct_mod.rank_direct_candidates
@@ -2400,9 +2435,14 @@ async def test_peer_direct_security_imposter_collision_and_self_port_guard(tmp_p
                 finally:
                     direct_mod.rank_direct_candidates = orig_rank
 
+                assert imposter_auth_headers == []
                 assert imposter_messages == []
-                assert client_a._direct_runtime.grants[client_b.node_id]["url"].endswith(
-                    ":{0}{1}".format(b_direct_port, PEER_DIRECT_PATH)
+                assert client_a._direct_runtime.grants[client_b.node_id]["url"] == (
+                    "wss://127.0.0.1:{0}{1}".format(b_direct_port, PEER_DIRECT_PATH)
+                )
+                assert (
+                    client_a._direct_runtime.grants[client_b.node_id]["cert_sha256"]
+                    == b_cert_sha256
                 )
 
                 # 5. /api/peer-proxy self-target guard blocks B's own direct listener port!
@@ -2478,6 +2518,8 @@ async def test_peer_direct_modern_shell_double_reload_and_edge_lifecycle(
                 lambda: shell_a.router.connected and shell_b.router.connected
             )
             ctrl_ws_b = gate.state.router.nodes[shell_b.router.node_id].websocket
+            cert_gen1 = shell_b.router._direct_runtime.cert_sha256
+            assert re.fullmatch("[0-9a-f]{64}", cert_gen1)
 
             async with ip_browser(router_addr) as browser:
                 await login(browser, password="router-password")
@@ -2501,12 +2543,18 @@ async def test_peer_direct_modern_shell_double_reload_and_edge_lifecycle(
                     is ctrl_ws_b
                 )
                 port_gen2 = shell_b.router.direct_ports[0]
+                cert_gen2 = shell_b.router._direct_runtime.cert_sha256
                 assert port_gen2 > 0
+                assert cert_gen2 != cert_gen1
                 await eventually(
-                    lambda: gate.state.router.nodes[shell_b.router.node_id].direct[
-                        "port"
-                    ]
-                    == port_gen2
+                    lambda: (
+                        gate.state.router.nodes[shell_b.router.node_id].direct["port"]
+                        == port_gen2
+                        and gate.state.router.nodes[shell_b.router.node_id].direct.get(
+                            "cert_sha256"
+                        )
+                        == cert_gen2
+                    )
                 )
 
                 # Trigger probe from A -> B and verify direct shortcut hits new port_gen2!
@@ -2547,6 +2595,15 @@ async def test_peer_direct_modern_shell_double_reload_and_edge_lifecycle(
                     gate.state.router.peer_connection = orig_peer_conn
 
             # Duplicate ACK headers close socket cleanly and raise ValueError
+            from pycodex_router.tls import (
+                build_pinned_client_ssl_context,
+                build_server_ssl_context,
+                generate_self_signed_cert,
+                pinned_client_protocol,
+            )
+
+            dup_cert, dup_key, dup_fp = generate_self_signed_cert("dup-ack")
+            dup_ssl = build_server_ssl_context(cert_pem=dup_cert, key_pem=dup_key)
             dup_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             dup_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             dup_sock.bind(("127.0.0.1", 0))
@@ -2563,6 +2620,7 @@ async def test_peer_direct_modern_shell_double_reload_and_edge_lifecycle(
             dup_srv = await ws_serve(
                 _dup_handler,
                 sock=dup_sock,
+                ssl=dup_ssl,
                 extra_headers=[
                     (PEER_DIRECT_ACK_HEADER, "a1"),
                     (PEER_DIRECT_ACK_HEADER, "a2"),
@@ -2571,9 +2629,10 @@ async def test_peer_direct_modern_shell_double_reload_and_edge_lifecycle(
             try:
                 with pytest.raises(ValueError):
                     await shell_a.router._direct_runtime._dial_direct_url(
-                        "ws://127.0.0.1:{0}{1}".format(dup_port, PEER_DIRECT_PATH),
+                        "wss://127.0.0.1:{0}{1}".format(dup_port, PEER_DIRECT_PATH),
                         "tok",
                         "a1",
+                        dup_fp,
                     )
                 await eventually(lambda: bool(dup_conns) and not dup_conns[0].open)
             finally:
@@ -2581,7 +2640,8 @@ async def test_peer_direct_modern_shell_double_reload_and_edge_lifecycle(
                 await dup_srv.wait_closed()
 
             # Malformed body event wakes & exits cleanly; expired idle connection releases slot
-            b_ws_url = "ws://127.0.0.1:{0}{1}".format(
+            b_cert_gen2 = shell_b.router._direct_runtime.cert_sha256
+            b_ws_url = "wss://127.0.0.1:{0}{1}".format(
                 shell_b.router.direct_ports[0], PEER_DIRECT_PATH
             )
             short_ticket = issue_direct_ticket(
@@ -2591,7 +2651,10 @@ async def test_peer_direct_modern_shell_double_reload_and_edge_lifecycle(
                 shell_b.router._identity_key,
             )
             async with connect(
-                b_ws_url, extra_headers={"Authorization": "Bearer " + short_ticket}
+                b_ws_url,
+                ssl=build_pinned_client_ssl_context(),
+                create_protocol=pinned_client_protocol(b_cert_gen2),
+                extra_headers={"Authorization": "Bearer " + short_ticket},
             ) as bad_body_ws:
                 await bad_body_ws.send(
                     encode(
@@ -2626,7 +2689,10 @@ async def test_peer_direct_modern_shell_double_reload_and_edge_lifecycle(
                 shell_b.router._identity_key,
             )
             idle_ws = await connect(
-                b_ws_url, extra_headers={"Authorization": "Bearer " + ticket2}
+                b_ws_url,
+                ssl=build_pinned_client_ssl_context(),
+                create_protocol=pinned_client_protocol(b_cert_gen2),
+                extra_headers={"Authorization": "Bearer " + ticket2},
             )
             try:
                 await idle_ws.send(
@@ -2668,5 +2734,44 @@ async def test_peer_direct_modern_shell_double_reload_and_edge_lifecycle(
             )
             if shell_b.router._direct_runtime is None:
                 assert shell_b.router.direct_ports == ()
+
+
+async def test_peer_direct_legacy_target_without_cert_falls_back_to_relay(tmp_path):
+    cfg_a = tmp_path / "a" / "config.toml"
+    cfg_a.parent.mkdir(parents=True)
+    cfg_a.write_text('model = "m-a"\n', encoding="utf-8")
+    cfg_b = tmp_path / "b" / "config.toml"
+    cfg_b.parent.mkdir(parents=True)
+    cfg_b.write_text('model = "m-b"\n[profiles.legacy]\nmodel = "m-legacy"\n', encoding="utf-8")
+
+    gate = create_router_app("router-password", aliases_path=tmp_path / "aliases.json")
+    tunnel = create_tunnel_app(gate.state.router)
+    async with serve(gate) as router_addr, serve(tunnel) as tunnel_addr:
+        gate.state.router.api_port = urlsplit(router_addr).port
+        target = client_target(tunnel_addr, gate.state.router.registration_key)
+        app_a, _, _ = build_cli_workspace_app(tmp_path / "ws_a", cfg_a)
+        app_b, _, _ = build_cli_workspace_app(tmp_path / "ws_b", cfg_b)
+
+        async with serve_router_node(app_a, target, "host-a") as (
+            client_a,
+            a_url,
+        ), serve_router_node(app_b, target, "host-b") as (
+            client_b,
+            _b_url,
+        ):
+            # Simulate a pre-TLS target node advertising only port + addrs (no cert_sha256).
+            node_b = gate.state.router.nodes[client_b.node_id]
+            node_b.direct = {"port": node_b.direct["port"], "addrs": list(node_b.direct["addrs"])}
+
+            await client_a._direct_runtime._probe_target(client_b.node_id)
+            assert client_b.node_id not in client_a._direct_runtime.grants
+            assert client_b.node_id in client_a._direct_runtime.cooldowns
+
+            async with httpx.AsyncClient(base_url=a_url, trust_env=False) as browser_a:
+                resp = await browser_a.get(
+                    "/w/work/api/peer-nodes/{0}/profiles".format(client_b.node_id)
+                )
+                assert resp.status_code == 200
+                assert resp.json()["profiles"] == ["legacy"]
 
 

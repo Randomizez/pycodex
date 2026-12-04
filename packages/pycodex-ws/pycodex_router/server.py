@@ -46,6 +46,11 @@ from .protocol import (
     trusted_agent_request,
     validate_direct_info,
 )
+from .tls import (
+    dual_tls_http_protocol,
+    load_or_create_cert_files,
+    normalize_cert_sha256,
+)
 
 
 class TunnelUnavailable(Exception):
@@ -212,10 +217,16 @@ class Router:
         api_port=None,
         verified_path=None,
         device_port=None,
+        tunnel_cert_sha256=None,
     ):
         self.api_url = normalize_api_url(api_url) if api_url is not None else None
         self.api_port = api_port
         self.device_port = device_port
+        self.tunnel_cert_sha256 = (
+            normalize_cert_sha256(tunnel_cert_sha256)
+            if tunnel_cert_sha256 is not None
+            else None
+        )
         self.registration_key = (
             base58_encode(os.urandom(16))
             if registration_key is None
@@ -745,19 +756,21 @@ class Router:
                     ticket = issue_direct_ticket(
                         caller.id, target.id, exp, target.identity_key
                     )
-                    await websocket.send_text(
-                        encode(
-                            {
-                                "type": "direct_grant",
-                                "supported": True,
-                                "port": target.direct["port"],
-                                "addrs": self._direct_grant_addrs(target),
-                                "ticket": ticket,
-                                "ack": direct_ticket_ack(ticket, target.identity_key),
-                                "exp": exp,
-                            }
-                        )
-                    )
+                    cert_sha256 = target.direct.get("cert_sha256")
+                    grant = {
+                        "type": "direct_grant",
+                        "supported": True,
+                        "port": target.direct["port"],
+                        "addrs": self._direct_grant_addrs(target),
+                        "ticket": ticket,
+                        "ack": direct_ticket_ack(
+                            ticket, target.identity_key, cert_sha256=cert_sha256
+                        ),
+                        "exp": exp,
+                    }
+                    if cert_sha256:
+                        grant["cert_sha256"] = cert_sha256
+                    await websocket.send_text(encode(grant))
                     continue
                 if action != "open":
                     raise ValueError("unknown router peer action")
@@ -883,11 +896,13 @@ def create_app(
     api_port=None,
     verified_path=None,
     device_port=None,
+    tunnel_cert_sha256=None,
 ):
     router = Router(
         connect_timeout, max_connections, registration_key, aliases_path, api_url, api_port,
         verified_path=verified_path,
         device_port=device_port,
+        tunnel_cert_sha256=tunnel_cert_sha256,
     )
 
     async def index(request):
@@ -902,6 +917,8 @@ def create_app(
         payload = {"key": router.registration_key}
         if router.device_port:
             payload["device_port"] = router.device_port
+        if router.tunnel_cert_sha256:
+            payload["cert_sha256"] = router.tunnel_cert_sha256
         return JSONResponse(
             payload,
             headers={"Cache-Control": "no-store"},
@@ -962,7 +979,8 @@ def build_parser():
         description="Publish reverse-connected pycodex workspaces.",
         epilog=(
             "Sign in to the router page to copy its device connect command. "
-            "Clients connect with --listen-to KEY@host:port. Verify each new "
+            "Clients connect with --listen-to wss://KEY.PIN@host:port (or legacy "
+            "KEY@host:port unless --require-tunnel-tls is set). Verify each new "
             "device in the router directory. Verified device pages share "
             "the router's browser origin."
         ),
@@ -970,6 +988,14 @@ def build_parser():
     parser.add_argument("--listen", default="0.0.0.0:6007", help="Browser host:port.")
     parser.add_argument(
         "--tunnel-listen", default="0.0.0.0:6000", help="Device host:port."
+    )
+    parser.add_argument(
+        "--require-tunnel-tls",
+        action="store_true",
+        help=(
+            "Reject plaintext ws:// connections on --tunnel-listen and require "
+            "TLS (wss://)."
+        ),
     )
     parser.add_argument(
         "--api-url",
@@ -1013,12 +1039,20 @@ def main(argv=None):
         parser.error("browser and device listeners must use different ports")
     codex_home = resolve_codex_home()
     key_path = codex_home / "router.key"
+    tunnel_cert_path = codex_home / "router-tunnel.pem"
+    tunnel_key_path = codex_home / "router-tunnel.key"
+    _tunnel_cert_pem, tunnel_cert_sha256, tunnel_ssl_context = (
+        load_or_create_cert_files(
+            tunnel_cert_path, tunnel_key_path, common_name="pycodex-router"
+        )
+    )
     app = create_app(
         args.password,
         registration_key=load_registration_key(key_path),
         aliases_path=codex_home / "router-aliases.json",
         verified_path=codex_home / "router-verified.json",
         api_url=args.api_url,
+        tunnel_cert_sha256=tunnel_cert_sha256,
     )
     tunnel_app = create_tunnel_app(app.state.router)
     sockets = []
@@ -1034,15 +1068,20 @@ def main(argv=None):
                 host = "ROUTER_HOST"
             elif ":" in host:
                 host = "[" + host + "]"
-            target = "{0}@{1}:{2}".format(
+            target = "wss://{0}.{1}@{2}:{3}".format(
                 app.state.router.registration_key,
+                app.state.router.tunnel_cert_sha256,
                 host,
                 sockets[1].getsockname()[1],
             )
+            display_target = "'{0}'".format(target) if host.startswith("[") else target
             print(
                 "Device registration key stored in {0}\n"
+                "Tunnel TLS certificate stored in {1}\n"
                 "Connect a device:\n"
-                "  pycodex-ws --listen-to {1}".format(key_path, target),
+                "  pycodex-ws --listen-to {2}".format(
+                    key_path, tunnel_cert_path, display_target
+                ),
                 flush=True,
             )
             if wildcard:
@@ -1064,7 +1103,6 @@ def main(argv=None):
         await target(scope, receive, send)
 
     try:
-        config = None
         for host, port in addresses:
             listener = uvicorn.Config(
                 dispatch,
@@ -1075,12 +1113,23 @@ def main(argv=None):
                 ws_max_size=32 * 1024 * 1024,
             )
             sockets.append(listener.bind_socket())
-            if config is None:
-                config = listener
         if sockets[0].getsockname()[1] == sockets[1].getsockname()[1]:
             raise ValueError("browser and device listeners must use different ports")
         app.state.router.api_port = sockets[0].getsockname()[1]
         app.state.router.device_port = sockets[1].getsockname()[1]
+        config = uvicorn.Config(
+            dispatch,
+            host=addresses[0][0],
+            port=addresses[0][1],
+            loop="asyncio",
+            http=dual_tls_http_protocol(
+                tunnel_ssl_context,
+                tls_port=app.state.router.device_port,
+                require_tls=args.require_tunnel_tls,
+            ),
+            ws="websockets",
+            ws_max_size=32 * 1024 * 1024,
+        )
         RouterServer(config).run(sockets=sockets)
     finally:
         for listener_socket in sockets:

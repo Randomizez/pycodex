@@ -167,10 +167,13 @@ def verify_direct_ticket(ticket, target_identity_key, expected_target_id, now):
     return caller_id, exp
 
 
-def direct_ticket_ack(ticket, target_identity_key):
+def direct_ticket_ack(ticket, target_identity_key, cert_sha256=None):
+    payload = "ack:" + ticket
+    if cert_sha256 is not None:
+        payload += ":" + cert_sha256
     return hmac.new(
         direct_node_secret(target_identity_key),
-        ("ack:" + ticket).encode("ascii"),
+        payload.encode("ascii"),
         hashlib.sha256,
     ).hexdigest()
 
@@ -196,7 +199,10 @@ def normalize_direct_ip(host):
 
 
 def validate_direct_info(value):
-    if not isinstance(value, dict) or set(value) != {"port", "addrs"}:
+    if (
+        not isinstance(value, dict)
+        or not {"port", "addrs"} <= set(value) <= {"port", "addrs", "cert_sha256"}
+    ):
         raise ValueError("invalid router direct metadata")
     port = value["port"]
     raw_addrs = value["addrs"]
@@ -214,7 +220,13 @@ def validate_direct_info(value):
             raise ValueError("invalid router direct address")
         if addr.compressed not in addrs:
             addrs.append(addr.compressed)
-    return {"port": port, "addrs": addrs}
+    result = {"port": port, "addrs": addrs}
+    raw_cert = value.get("cert_sha256")
+    if raw_cert is not None:
+        if not isinstance(raw_cert, str) or not re.fullmatch("[0-9a-f]{64}", raw_cert):
+            raise ValueError("invalid router direct TLS fingerprint")
+        result["cert_sha256"] = raw_cert
+    return result
 
 
 def tunnel_url(target, endpoint):
@@ -242,17 +254,25 @@ def tunnel_url(target, endpoint):
     )
 
 
-def parse_target(target):
-    """Separate a registration key from the address used on the wire."""
+def parse_tunnel_target(target):
+    """Separate registration key and optional TLS cert pin from the wire address."""
     try:
         has_scheme = "://" in target
         parsed = urlsplit(target if has_scheme else "ws://" + target)
-        key = parsed.username
-        if (
-            not key
-            or not re.fullmatch("[1-9A-HJ-NP-Za-km-z]{1,22}", key)
-            or parsed.password is not None
-        ):
+        userinfo = parsed.username
+        if not userinfo or parsed.password is not None:
+            raise ValueError("invalid registration key")
+        cert_sha256 = None
+        if "." in userinfo:
+            key, raw_pin = userinfo.split(".", 1)
+            if not re.fullmatch("[0-9a-fA-F]{64}", raw_pin):
+                raise ValueError("invalid TLS certificate pin")
+            if parsed.scheme not in {"wss", "https"}:
+                raise ValueError("TLS certificate pin requires wss:// or https://")
+            cert_sha256 = raw_pin.lower()
+        else:
+            key = userinfo
+        if not re.fullmatch("[1-9A-HJ-NP-Za-km-z]{1,22}", key):
             raise ValueError("invalid registration key")
         authority = parsed.netloc.rsplit("@", 1)[1]
         if not has_scheme and parsed.port is None:
@@ -263,9 +283,21 @@ def parse_target(target):
         tunnel_url(address, "control")
     except ValueError:
         raise ValueError(
-            "router address must be KEY@host[:port] or ws(s)://KEY@host[:port], "
+            "router address must be KEY@host[:port] or ws(s)://KEY[.pin]@host[:port], "
             "using the router-generated registration key"
         ) from None
+    return address, key, cert_sha256
+
+
+def parse_target(target):
+    """Separate a registration key from an unpinned router address."""
+    address, key, cert_sha256 = parse_tunnel_target(target)
+    if cert_sha256 is not None:
+        raise ValueError(
+            "pinned router targets require parse_tunnel_target; "
+            "router address must be KEY@host[:port] or ws(s)://KEY@host[:port], "
+            "using the router-generated registration key"
+        )
     return address, key
 
 

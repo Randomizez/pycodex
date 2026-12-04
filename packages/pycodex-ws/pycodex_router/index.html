@@ -592,10 +592,13 @@
 
     // -- Device registration -------------------------------------------------
 
-    function formatListenCommand(key, port) {
+    function formatListenCommand(data) {
       const rawHost = window.location.hostname || "ROUTER_ADDRESS";
       const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
-      const target = `${key}@${host}:${port}`;
+      const port = data.device_port || 6000;
+      const target = data.cert_sha256
+        ? `wss://${data.key}.${data.cert_sha256}@${host}:${port}`
+        : `${data.key}@${host}:${port}`;
       return host.startsWith("[")
         ? `pycodex-ws --listen-to '${target}'`
         : `pycodex-ws --listen-to ${target}`;
@@ -646,7 +649,7 @@
         try {
           const data = await requestJson("api/registration-key", {cache: "no-store"});
           if (!data || !deviceConnection.open || token !== registrationToken) return;
-          registrationCommand.value = formatListenCommand(data.key, data.device_port || 6000);
+          registrationCommand.value = formatListenCommand(data);
           copyCommandButton.disabled = false;
           setText(registrationStatus, "");
         } catch (error) {
