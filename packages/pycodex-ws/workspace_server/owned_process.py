@@ -23,19 +23,25 @@ class ReloadableApp:
     connected; router request handling stays in the reloadable app.
     """
 
-    def __init__(self, build):
+    def __init__(self, build, router_factory=None):
         self.build = build
         self.app = build()
         self.state = {}
+        self.router_factory = router_factory
         self.router = None
         self._lifespan = None
         self._lock = None
+        self._router_lock = None
+        self._router_swap_task = None
+        self._shutting_down = False
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "lifespan":
             await AgentSocketAccess(self.app)(scope, receive, send)
             return
         self._lock = asyncio.Lock()
+        self._router_lock = asyncio.Lock()
+        self._shutting_down = False
         await receive()
         try:
             await self._start(self.app)
@@ -47,10 +53,17 @@ class ReloadableApp:
         await send({"type": "lifespan.startup.complete"})
         await receive()
         try:
-            if self.router is not None:
-                await self.router.close()
+            if self._router_swap_task is not None:
+                await asyncio.gather(self._router_swap_task, return_exceptions=True)
+                self._router_swap_task = None
+            async with self._router_lock:
+                self._shutting_down = True
+                if self.router is not None:
+                    await self.router.close()
             async with self._lock:
-                await self._lifespan.aclose()
+                if self._lifespan is not None:
+                    await self._lifespan.aclose()
+                    self._lifespan = None
         except BaseException as exc:
             await send({"type": "lifespan.shutdown.failed", "message": str(exc)})
             raise
@@ -72,6 +85,35 @@ class ReloadableApp:
         await lifespan.enter_async_context(app.router.lifespan_context(app))
         self._lifespan = lifespan
 
+    async def _swap_router(self, after_task=None):
+        if after_task is not None:
+            await asyncio.gather(after_task, return_exceptions=True)
+        if self._router_lock is None:
+            self._router_lock = asyncio.Lock()
+        async with self._router_lock:
+            if (
+                self._shutting_down
+                or self._lifespan is None
+                or self.router is None
+                or self.router_factory is None
+            ):
+                return
+            old_router = self.router
+            new_router = self.router_factory()
+            await old_router.close()
+            try:
+                await new_router.start()
+            except BaseException:
+                await new_router.close()
+                await old_router.start()
+                self.router = old_router
+                self.app.state.router_client = old_router
+                if after_task is None:
+                    raise
+                return
+            self.router = new_router
+            self.app.state.router_client = new_router
+
     async def reload(self, upgrade=None):
         """Restart like a new process after active turns finish naturally."""
         async with self._lock:
@@ -85,15 +127,32 @@ class ReloadableApp:
                 raise RuntimeError(
                     "the upgrade is installed but was not loaded: {0}".format(exc)
                 ) from exc
+            want_router_reload = (
+                self.router is not None and self.router_factory is not None
+            )
+            current_task = asyncio.current_task()
+            in_band = want_router_reload and current_task in getattr(
+                self.router, "_requests", ()
+            )
             await self.app.state.drain()
             await self._lifespan.aclose()
+            self._lifespan = None
             purged = purge_reloadable_modules()
             try:
                 await self._start(self.build())
             except BaseException:
+                if self._lifespan is not None:
+                    await self._lifespan.aclose()
+                    self._lifespan = None
                 restore_modules(purged)
                 await self._start(self.build())
                 raise
+            if want_router_reload and in_band:
+                self._router_swap_task = asyncio.create_task(
+                    self._swap_router(after_task=current_task)
+                )
+        if want_router_reload and not in_band:
+            await self._swap_router()
 
 
 def _configure_agent_access(state, cleanup, listener):
@@ -176,7 +235,8 @@ def run_owned_server(
                 flush=True,
             )
         if listen_to:
-            from pycodex_router.client import RouterClient, load_node_identity_key
+            from importlib import import_module
+            from pycodex_router.client import load_node_identity_key
             from .peer_profiles import node_identity_key_path
 
             node_key = identity_key
@@ -191,14 +251,27 @@ def run_owned_server(
                 node_key = load_node_identity_key(
                     node_identity_key_path(codex_home, workspace_config_path)
                 )
-            shell.router = RouterClient(
-                shell.current_app,
-                listen_to,
-                socket.gethostname(),
-                actual_port,
-                shell.router_inventory,
-                identity_key=node_key,
-            )
+            hostname = socket.gethostname()
+
+            def make_router():
+                nonlocal node_key
+                existing = getattr(shell.router, "_identity_key", None)
+                if existing is not None:
+                    node_key = existing
+                client_cls = import_module("pycodex_router.client").RouterClient
+                client = client_cls(
+                    shell.current_app,
+                    listen_to,
+                    hostname,
+                    actual_port,
+                    shell.router_inventory,
+                    identity_key=node_key,
+                )
+                node_key = client._identity_key
+                return client
+
+            shell.router_factory = make_router
+            shell.router = make_router()
         _configure_agent_access(shell.state, cleanup, listener)
         try:
             server.run(sockets=[listener])

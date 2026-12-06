@@ -720,8 +720,6 @@ def _sessions_response(
 
 
 async def _peer_nodes_response(request: Request) -> JSONResponse:
-    if request.scope.get("pycodex.agent_access"):
-        raise HTTPException(status_code=403, detail="browser session access required")
     router_client = getattr(request.app.state, "router_client", None)
     if router_client is None or not router_client.connected:
         return JSONResponse(
@@ -729,10 +727,24 @@ async def _peer_nodes_response(request: Request) -> JSONResponse:
             status_code=503,
             headers={"Cache-Control": "no-store"},
         )
+
+    async def _list_with_routes():
+        items = await peer_list_nodes(router_client)
+        rt = getattr(router_client, "_direct_runtime", None)
+        routes = getattr(rt, "route_status", None) if rt is not None else None
+        if not routes:
+            return items
+        enriched = []
+        for item in items:
+            row = dict(item)
+            route = routes.get(row.get("id"))
+            if route is not None:
+                row["route"] = dict(route)
+            enriched.append(row)
+        return enriched
+
     try:
-        nodes = await call_on_router_loop(
-            router_client, lambda: peer_list_nodes(router_client)
-        )
+        nodes = await call_on_router_loop(router_client, _list_with_routes)
     except (OSError, ValueError) as exc:
         return JSONResponse(
             {"error": str(exc)},

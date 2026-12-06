@@ -5,10 +5,12 @@ import os
 from pathlib import Path
 import re
 import secrets
+import time
 
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatusCode
 from websockets.legacy.client import connect
 
+from pycodex.utils.compat import importlib_metadata
 from .direct import direct_peer_forward, ensure_direct_runtime, stop_direct_runtime
 from .protocol import (
     decode,
@@ -28,6 +30,13 @@ class NodeIdInUse(Exception):
 
 class _RetryRegisterWithoutDirect(Exception):
     pass
+
+
+def _package_version():
+    try:
+        return importlib_metadata.version("pycodex-ws")
+    except Exception:
+        return ""
 
 
 def load_node_identity_key(path):
@@ -468,7 +477,10 @@ class RouterClient:
         self.api_url = None
         self.loop = None
         self.direct_ports = ()
+        self.version = _package_version()
+        self.started_at = int(time.time())
         self._direct_in_register = True
+        self._meta_in_register = True
         self._router_supports_direct = None
         self._registered_direct_info = None
         self._direct_runtime = None
@@ -546,6 +558,7 @@ class RouterClient:
                 self._registered_direct_info = None
                 if was_connected:
                     self._direct_in_register = True
+                    self._meta_in_register = True
 
             try:
                 await self._close_channels()
@@ -594,16 +607,25 @@ class RouterClient:
         ):
             sent_direct = rt.direct_info
             payload["direct"] = sent_direct
+        sent_meta = False
+        if self._meta_in_register and self.version:
+            payload["meta"] = {
+                "version": self.version,
+                "started_at": self.started_at,
+                "direct_tls": bool(sent_direct and sent_direct.get("cert_sha256")),
+            }
+            sent_meta = True
         await channel.send(encode(payload))
         try:
             reply = decode(await asyncio.wait_for(channel.recv(), 10))
         except ConnectionClosed as exc:
             if (
-                sent_direct is not None
+                (sent_direct is not None or sent_meta)
                 and exc.rcvd is not None
                 and exc.rcvd.code == 1008
             ):
                 self._direct_in_register = False
+                self._meta_in_register = False
                 raise _RetryRegisterWithoutDirect() from exc
             raise
         if reply.get("type") == "rejected":

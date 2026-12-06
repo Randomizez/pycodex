@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 import http
 import ipaddress
+import logging
 import secrets
 import socket
 import time
@@ -165,9 +166,28 @@ class _DirectPeerRuntime:
         self.grants = {}
         self.cooldowns = {}
         self.probing = {}
+        self.route_status = {}
         self.router_supports_direct = None
         self._advertise_task = None
         self._hook = _DisconnectHook(self._on_disconnect)
+        self._logger = logging.getLogger(__name__)
+
+    def _record_route(self, target_id, mode, reason=None):
+        prev = self.route_status.get(target_id)
+        entry = {"mode": mode}
+        if reason:
+            entry["reason"] = reason
+        self.route_status[target_id] = entry
+        if mode == "relay" and reason and (
+            prev is None
+            or prev.get("mode") != "relay"
+            or prev.get("reason") != reason
+        ):
+            self._logger.warning(
+                "Direct peer %s unavailable (%s); using router relay",
+                target_id[:8],
+                reason,
+            )
 
     async def start(self):
         self.active = True
@@ -400,6 +420,7 @@ class _DirectPeerRuntime:
         self.grants.clear()
         self.cooldowns.clear()
         self.pools.clear()
+        self.route_status.clear()
         conns = tuple(self.outbound_channels) + tuple(self.inbound_channels)
         self.outbound_channels.clear()
         self.inbound_channels.clear()
@@ -492,11 +513,15 @@ class _DirectPeerRuntime:
         support = getattr(self.client, "_router_supports_direct", None)
         if support is None:
             support = self.router_supports_direct
+        if not self.active or not self.client.connected:
+            return
+        if support is False:
+            self._record_route(
+                target_id, "relay", "router does not support direct grants"
+            )
+            return
         if (
-            not self.active
-            or not self.client.connected
-            or support is False
-            or target_id in self.probing
+            target_id in self.probing
             or self.loop.time() < self.cooldowns.get(target_id, 0.0)
         ):
             return
@@ -510,13 +535,23 @@ class _DirectPeerRuntime:
             return
         grant = await self._request_grant(target_id)
         if not isinstance(grant, dict) or not grant.get("supported"):
+            if isinstance(grant, dict) and grant.get("offline"):
+                return
             self.cooldowns[target_id] = self.loop.time() + 60.0
+            self._record_route(
+                target_id,
+                "relay",
+                "router does not support direct grants"
+                if self.router_supports_direct is False
+                else "peer does not advertise direct endpoint",
+            )
             return
         ticket, ack, exp = grant.get("ticket"), grant.get("ack"), grant.get("exp")
         try:
             cert_sha256 = normalize_cert_sha256(grant.get("cert_sha256"))
         except ValueError:
             self.cooldowns[target_id] = self.loop.time() + 60.0
+            self._record_route(target_id, "relay", "peer missing cert_sha256")
             return
         own_port = self.listen_ports[0] if self.listen_ports else 0
         candidates = rank_direct_candidates(grant, self.local_ips, own_port)
@@ -527,9 +562,11 @@ class _DirectPeerRuntime:
             and candidates
         ):
             self.cooldowns[target_id] = self.loop.time() + 60.0
+            self._record_route(target_id, "relay", "no reachable direct candidates")
             return
 
         winner = []
+        dial_errors = []
         found = asyncio.Event()
 
         async def try_one(idx, host, port):
@@ -544,7 +581,14 @@ class _DirectPeerRuntime:
                 )
             except asyncio.CancelledError:
                 raise
+            except (ValueError, InvalidHandshake):
+                dial_errors.append("direct TLS handshake failed")
+                return
+            except OSError:
+                dial_errors.append("direct connection refused")
+                return
             except Exception:
+                dial_errors.append("direct dial timed out")
                 return
             if winner or not self.active or not self.client.connected:
                 await _quiet_close(ws)
@@ -564,6 +608,13 @@ class _DirectPeerRuntime:
 
         if not winner:
             self.cooldowns[target_id] = self.loop.time() + 60.0
+            if "direct TLS handshake failed" in dial_errors:
+                reason = "direct TLS handshake failed"
+            elif "direct connection refused" in dial_errors:
+                reason = "direct connection refused"
+            else:
+                reason = "direct dial timed out"
+            self._record_route(target_id, "relay", reason)
             return
         url, ws = winner[0]
         if not self.active or not self.client.connected:
@@ -577,6 +628,7 @@ class _DirectPeerRuntime:
             "exp": exp,
             "cert_sha256": cert_sha256,
         }
+        self._record_route(target_id, "direct")
         self.outbound_channels.add(ws)
         self.pools.setdefault(target_id, deque()).append((ws, exp))
 
@@ -600,7 +652,7 @@ class _DirectPeerRuntime:
         self.outbound_channels.discard(ws)
         await _quiet_close(ws)
 
-    async def invalidate(self, target_id):
+    async def invalidate(self, target_id, reason="direct connection lost"):
         self.grants.pop(target_id, None)
         pool = self.pools.pop(target_id, None)
         if pool:
@@ -609,6 +661,8 @@ class _DirectPeerRuntime:
                 self.outbound_channels.discard(ws)
             await asyncio.gather(*(_quiet_close(ws) for ws in stale), return_exceptions=True)
         self.cooldowns[target_id] = self.loop.time() + 15.0
+        if self.active and self.client.connected and reason:
+            self._record_route(target_id, "relay", reason)
 
 
 def _lock_for(client):
@@ -696,6 +750,7 @@ async def direct_peer_forward(client, target_node_id, scope, receive, send):
             if decode(await asyncio.wait_for(ch.recv(), 2.0)).get("type") != "open.ack":
                 raise ValueError("direct peer rejected opening")
             committed = True
+            rt._record_route(target_node_id, "direct")
             reusable = await _relay_client_http(ch, receive, send, send_disconnect=True)
             return True
         except asyncio.CancelledError:

@@ -387,7 +387,7 @@ def test_profile_creation_and_restore(
     saved = store.load_tabs()
     assert saved[1]["profile"] == "review"
     assert saved[1]["rollout_path"]
-    assert all(set(tab) <= {"title", "cwd", "rollout_path", "profile"} for tab in saved)
+    assert all(set(tab) <= {"id", "title", "cwd", "rollout_path", "profile"} for tab in saved)
     agents.clear()
     # Changing the launch default must not change any saved tab's configuration,
     # including explicit null (base configuration).

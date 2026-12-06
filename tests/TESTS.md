@@ -221,10 +221,10 @@ Markdown 预览的相对目录、裸文件名不自动变成域名、明确 URL 
   保存的显式基础配置仍保持不变；`test_portable.py` 验证两种格式混用及默认
   selector 经上传/下载后仍可加载，基础和各 profile 的相对指令文件均保留。
 - `test_peer_profiles.py` 覆盖通过 `pycodex-router` `/tunnel/peer` 的在线节点与
-  profile 目录发现、点对点 `/tunnel/peer-direct` 自动直连 shortcut（自签 TLS 1.2+/1.3 + Upgrade 前证书指纹钉扎防私网 IP 撞车与 ticket 泄露、拒绝明文 `ws://`、候选排序、双向票据握手、连接池复用、直连中断及旧目标无指纹时无感回退 `/tunnel/peer` 与热重载证书轮换）、`/api/peer-proxy` 跨节点无条件 HTTP/SSE 代理（方法/请求头/查询串/gzip 响应、流断开即时回收与本机监听端口回环防护）、
+  profile 目录发现、点对点 `/tunnel/peer-direct` 自动直连 shortcut（自签 TLS 1.2+/1.3 + Upgrade 前证书指纹钉扎防私网 IP 撞车与 ticket 泄露、拒绝明文 `ws://`、候选排序、双向票据握手、连接池复用、直连中断及旧目标无指纹时状态变迁告警 + `/api/peer-nodes` `route` 状态暴露 + 无感回退 `/tunnel/peer` 与热重载证书轮换）、`/tunnel/peer` 复用连接断连时的多片流式请求体缓存重放/超限拒重放/响应已开始禁重试与跨循环 `bridge_receive` 取消不丢帧、`PeerLoopbackBridge` 对对端节点瞬态重启 `503` 的退避吸收（同时保持真实上游模型 `503` 直透不重放）、`/api/peer-proxy` 跨节点无条件 HTTP/SSE 代理（方法/请求头/查询串/gzip 响应、流断开即时回收与本机监听端口回环防护）、
   跨节点 compat / 原生 `/v1/responses` / `pyagy`（含 `search_web`）薄配置代理与本地工具隔离、
   对端 `.env` 密钥轮换恢复（不污染全局 `os.environ`）、本机配置损坏时降级选择对端 profile、离线缓存恢复与持久化节点身份，
-  以及无密码工作区与隧道路径的 403/1008 鉴权边界。节点/profile 二级选择弹窗的独立 Node
+  以及无密码工作区与隧道路径的 403/1008 鉴权边界。`test_router.py` 还覆盖节点只读 `meta`（`version`/`started_at`/`direct_tls`）注册展示、本地与经 Router 隧道内带 `POST /api/reload` 自动重建 `RouterClient`（不自锁当前请求）、以及受信任 Agent API 按指定 profile 创建/清理协作会话。节点/profile 二级选择弹窗的独立 Node
   测试手动运行：`node packages/pycodex-ws/tests/workspace_peer_dialog.mjs`。
 - `test_doctor.py` 验证诊断报告显示顶层默认 selector 选中的 profile。
 - `ResponsesModelClient` 默认 `stream_max_retries = 5`。CLI/REPL 测试若要求

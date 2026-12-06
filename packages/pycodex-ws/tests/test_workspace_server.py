@@ -1293,6 +1293,7 @@ def test_boardless_workspace_preserves_context_and_tools(
         assert response.status_code == 200
         assert response.json()["workspace"]["board_path"] == ""
         saved_prefix = response.json()["workspace"]["state_path"]
+        alpha_id = response.json()["workspace"]["sessions"][0]["id"]
         browser.post("/w/alpha/api/session/message", json={"prompt": "fix"})
         state = wait_snapshot(
             browser,
@@ -1307,7 +1308,7 @@ def test_boardless_workspace_preserves_context_and_tools(
     assert load_workspace_definitions(config)[0].board_path is None
     store = WorkspaceStateStore(Path(saved_prefix + ".pycodex-ws.json"))
     assert store.load_tabs() == [
-        {"title": "fix", "rollout_path": state["rollout_path"], "cwd": str(tmp_path / "repo"), "profile": None}
+        {"id": alpha_id, "title": "fix", "rollout_path": state["rollout_path"], "cwd": str(tmp_path / "repo"), "profile": None}
     ]
     restored_registry = WorkspaceRegistry(
         [
@@ -1317,7 +1318,9 @@ def test_boardless_workspace_preserves_context_and_tools(
         config_path=config,
     )
     with TestClient(create_multi_workspace_app(restored_registry)) as browser:
-        restored = browser.get("/w/alpha/api/session").json()["snapshot"]
+        restored_payload = browser.get("/w/alpha/api/session").json()
+        assert restored_payload["session_id"] == alpha_id
+        restored = restored_payload["snapshot"]
         assert restored["title"] == "fix"
         assert [
             (turn["prompt"], turn["response"]) for turn in restored["turns"]
@@ -1352,7 +1355,7 @@ def test_sessions_persist_titles_and_restore_history(
             lambda item: item["turns"] and item["turns"][-1]["response"] == "done",
         )
         assert store.load_tabs() == [
-            {"title": "saved prompt", "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
+            {"id": first_id, "title": "saved prompt", "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
         ]
         if explicit_title:
             response = browser.post(
@@ -1367,10 +1370,12 @@ def test_sessions_persist_titles_and_restore_history(
     assert board.read_text(encoding="utf-8") == "unchanged board"
     title = "saved" if explicit_title else "saved prompt"
     assert store.load_tabs() == [
-        {"title": title, "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
+        {"id": first_id, "title": title, "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
     ]
     with TestClient(create_app(session_factory, board.with_suffix(""))) as browser:
-        restored = browser.get("/api/session").json()["snapshot"]
+        restored_resp = browser.get("/api/session").json()
+        assert restored_resp["session_id"] == first_id
+        restored = restored_resp["snapshot"]
         assert restored["title"] == title
         assert [(turn["prompt"], turn["response"]) for turn in restored["turns"]] == [
             ("saved prompt", "done")
@@ -1419,6 +1424,7 @@ def test_workspace_rejects_fork_and_restores_original_session(tmp_path, threaded
         ]
 
     with TestClient(create_app(session_factory, board.with_suffix(""))) as browser:
+        first_id = browser.get("/api/session").json()["session_id"]
         send(browser, "saved prompt")
         state = wait_reply(browser, "saved prompt")
         original_path = Path(state["rollout_path"])
@@ -1436,7 +1442,7 @@ def test_workspace_rejects_fork_and_restores_original_session(tmp_path, threaded
     if continue_after_error:
         expected.append(("after error", "done"))
     assert store.load_tabs() == [
-        {"title": "saved", "rollout_path": str(original_path), "cwd": str(Path.cwd()), "profile": None}
+        {"id": first_id, "title": "saved", "rollout_path": str(original_path), "cwd": str(Path.cwd()), "profile": None}
     ]
 
     with TestClient(create_app(session_factory, board.with_suffix(""))) as browser:
@@ -1452,7 +1458,7 @@ def test_workspace_rejects_fork_and_restores_original_session(tmp_path, threaded
 
     assert original_path.read_bytes().startswith(original_bytes)
     assert store.load_tabs() == [
-        {"title": "saved", "rollout_path": str(restored_path), "cwd": str(Path.cwd()), "profile": None}
+        {"id": first_id, "title": "saved", "rollout_path": str(restored_path), "cwd": str(Path.cwd()), "profile": None}
     ]
 
 
@@ -1460,7 +1466,9 @@ def test_workspace_rejects_fork_and_restores_original_session(tmp_path, threaded
 def test_empty_workspace_tabs_survive_restart(tmp_path, threaded):
     board = tmp_path / "board.html"
     store = WorkspaceStateStore(board.with_suffix(".pycodex-ws.json"))
-    empty_tab = {"title": "", "rollout_path": "", "cwd": str(Path.cwd()), "profile": None}
+
+    def empty_tab(tab_id):
+        return {"id": tab_id, "title": "", "rollout_path": "", "cwd": str(Path.cwd()), "profile": None}
 
     def session_factory():
         if threaded:
@@ -1470,13 +1478,13 @@ def test_empty_workspace_tabs_survive_restart(tmp_path, threaded):
         return make_session()
 
     with TestClient(create_app(session_factory, board.with_suffix(""))) as browser:
-        assert store.load_tabs() == [empty_tab]
         first_id = browser.get("/api/sessions").json()["sessions"][0]["id"]
+        assert store.load_tabs() == [empty_tab(first_id)]
         second_id = browser.post("/api/sessions").json()["session_id"]
-        browser.post("/api/sessions")
-        assert store.load_tabs() == [empty_tab] * 3
+        third_id = browser.post("/api/sessions").json()["session_id"]
+        assert store.load_tabs() == [empty_tab(first_id), empty_tab(second_id), empty_tab(third_id)]
         assert browser.delete("/api/sessions/" + second_id).status_code == 200
-        assert store.load_tabs() == [empty_tab] * 2
+        assert store.load_tabs() == [empty_tab(first_id), empty_tab(third_id)]
         snapshot = browser.get(
             "/api/session", params={"session_id": first_id}
         ).json()["snapshot"]
@@ -1484,8 +1492,8 @@ def test_empty_workspace_tabs_survive_restart(tmp_path, threaded):
 
     with TestClient(create_app(session_factory, board.with_suffix(""))) as browser:
         tabs = browser.get("/api/sessions").json()["sessions"]
-        assert len(tabs) == 2
-        assert store.load_tabs() == [empty_tab] * 2
+        assert [tab["id"] for tab in tabs] == [first_id, third_id]
+        assert store.load_tabs() == [empty_tab(first_id), empty_tab(third_id)]
         for tab in tabs:
             snapshot = browser.get(
                 "/api/session", params={"session_id": tab["id"]}
@@ -1499,11 +1507,12 @@ def test_titled_empty_workspace_tab_survives_restart(tmp_path):
     board = tmp_path / "board.html"
     store = WorkspaceStateStore(board.with_suffix(".pycodex-ws.json"))
     with TestClient(create_app(make_session, board.with_suffix(""))) as browser:
+        tab_id = browser.get("/api/session").json()["session_id"]
         response = browser.post("/api/session/message", json={"prompt": "/title empty"})
         assert response.status_code == 200
         path = Path(response.json()["snapshot"]["rollout_path"])
         assert not path.exists()
-    assert store.load_tabs() == [{"title": "empty", "rollout_path": "", "cwd": str(Path.cwd()), "profile": None}]
+    assert store.load_tabs() == [{"id": tab_id, "title": "empty", "rollout_path": "", "cwd": str(Path.cwd()), "profile": None}]
 
     with TestClient(create_app(make_session, board.with_suffix(""))) as browser:
         state = browser.get("/api/session").json()["snapshot"]
@@ -1515,7 +1524,7 @@ def test_titled_empty_workspace_tab_survives_restart(tmp_path):
             lambda item: item["turns"] and item["turns"][-1]["response"] == "done",
         )
     assert store.load_tabs() == [
-        {"title": "empty", "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
+        {"id": tab_id, "title": "empty", "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
     ]
 
 
@@ -1589,17 +1598,18 @@ def test_workspace_explicit_save_keeps_unchanged_state(tmp_path, command):
     board = tmp_path / "board.html"
     store = WorkspaceStateStore(board.with_suffix(".pycodex-ws.json"))
     with TestClient(create_app(make_session, board.with_suffix(""))) as browser:
+        tab_id = browser.get("/api/session").json()["session_id"]
         browser.post("/api/session/message", json={"prompt": "saved prompt"})
         state = wait_snapshot(
             browser, lambda s: s["turns"] and s["turns"][-1]["response"] == "done"
         )
         assert store.load_tabs() == [
-            {"title": "saved prompt", "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
+            {"id": tab_id, "title": "saved prompt", "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
         ]
         response = browser.post("/api/session/message", json={"prompt": command})
         assert response.status_code == 200
     assert store.load_tabs() == [
-        {"title": "saved prompt", "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
+        {"id": tab_id, "title": "saved prompt", "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
     ]
 
 
@@ -1617,6 +1627,7 @@ def test_workspace_keeps_recorded_target_after_compact_or_failure(tmp_path, next
         return make_session(ScriptedModelClient(response_factory=respond))
 
     with TestClient(create_app(session_factory, board.with_suffix(""))) as browser:
+        tab_id = browser.get("/api/session").json()["session_id"]
         browser.post("/api/session/message", json={"prompt": "saved prompt"})
         state = wait_snapshot(
             browser, lambda s: s["turns"] and s["turns"][-1]["response"] == "done"
@@ -1627,7 +1638,7 @@ def test_workspace_keeps_recorded_target_after_compact_or_failure(tmp_path, next
         if next_input == "failed turn":
             wait_snapshot(browser, lambda s: s["turns"][-1]["status"] == "error")
     assert original_path.is_file()
-    assert store.load_tabs() == [{"title": "saved", "rollout_path": str(original_path), "cwd": str(Path.cwd()), "profile": None}]
+    assert store.load_tabs() == [{"id": tab_id, "title": "saved", "rollout_path": str(original_path), "cwd": str(Path.cwd()), "profile": None}]
     with TestClient(create_app(session_factory, board.with_suffix(""))) as browser:
         assert browser.get("/api/session").json()["snapshot"]["rollout_path"] == str(
             original_path
@@ -1649,6 +1660,7 @@ async def test_workspace_close_persists_session_after_stopping_turn(tmp_path):
     board = tmp_path / "board.html"
     manager = WorkspaceSessionManager(lambda: session, board.with_suffix(""))
     await manager.start()
+    tab_id = manager.list_sessions()[0]["id"]
     first = await session.runtime.submit_input("first")
     await first.future
     await session.submit("/title saved")
@@ -1665,7 +1677,7 @@ async def test_workspace_close_persists_session_after_stopping_turn(tmp_path):
     with pytest.raises(SubmissionInterrupted):
         await second.future
     assert WorkspaceStateStore(board.with_suffix(".pycodex-ws.json")).load_tabs() == [
-        {"title": "saved", "rollout_path": str(rollout_path), "cwd": str(Path.cwd()), "profile": None}
+        {"id": tab_id, "title": "saved", "rollout_path": str(rollout_path), "cwd": str(Path.cwd()), "profile": None}
     ]
 
 
@@ -1991,11 +2003,11 @@ def test_unread_survives_compact_but_clears_on_restart(tmp_path, threaded, read)
         assert state["last_final_id"] == final_id
         assert browser.get("/api/sessions").json()["sessions"][0]["unread"] is (not read)
         assert store.load_tabs() == [
-            {"title": "question", "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
+            {"id": session_id, "title": "question", "rollout_path": state["rollout_path"], "cwd": str(Path.cwd()), "profile": None}
         ]
     with TestClient(create_app(factory, state_path)) as browser:
         payload = browser.get("/api/session").json()
-        assert payload["session_id"] != session_id
+        assert payload["session_id"] == session_id
         assert payload["snapshot"]["last_final_id"] == ""
         assert all(not turn["final_id"] for turn in payload["snapshot"]["turns"])
         assert not payload["sessions"][0]["unread"]
@@ -2671,3 +2683,64 @@ def test_web_view_exposes_tag_visibility_without_polluting_prompt_or_user_order(
     }]
     summary = view.summary()
     assert summary["last_user_at"] < summary["last_message_at"]
+
+
+@pytest.mark.asyncio
+async def test_workspace_tab_id_validation_and_degraded_persistence(tmp_path):
+    state_prefix = tmp_path / "tab_ids"
+    state_file = tmp_path / "tab_ids.pycodex-ws.json"
+    for invalid_tabs in (
+        [{"id": "", "title": "t", "rollout_path": ""}],
+        [{"id": 123, "title": "t", "rollout_path": ""}],
+        [{"id": "bad/id", "title": "t", "rollout_path": ""}],
+        [{"id": "bad id", "title": "t", "rollout_path": ""}],
+        [{"id": "x" * 129, "title": "t", "rollout_path": ""}],
+        [
+            {"id": "dup-id", "title": "a", "rollout_path": ""},
+            {"id": "dup-id", "title": "b", "rollout_path": ""},
+        ],
+    ):
+        raw = json.dumps({"version": 1, "tabs": invalid_tabs})
+        state_file.write_text(raw, encoding="utf-8")
+        mgr = WorkspaceSessionManager(make_session, state_prefix)
+        with pytest.raises(ValueError, match="tab id"):
+            await mgr.start()
+        assert state_file.read_text(encoding="utf-8") == raw
+
+    # Degraded startup restores saved tab ID and preserves it across live promotion.
+    state_file.unlink()
+    store = WorkspaceStateStore(state_file)
+    store.save_tabs(
+        [
+            {
+                "id": "stable-degraded-tab-01",
+                "title": "Degraded Tab",
+                "rollout_path": "",
+                "cwd": str(tmp_path),
+                "profile": "recover",
+            }
+        ]
+    )
+    broken = {"fail": True}
+
+    def loader():
+        if broken["fail"]:
+            raise ValueError("broken local config")
+        return {"recover": lambda: make_session(cwd=tmp_path)}, "recover"
+
+    mgr = WorkspaceSessionManager(
+        lambda: make_session(cwd=tmp_path),
+        state_prefix,
+        profile_loader=loader,
+        allow_degraded_startup=True,
+    )
+    await mgr.start()
+    try:
+        assert [s["id"] for s in mgr.list_sessions()] == ["stable-degraded-tab-01"]
+        assert store.load_tabs()[0]["id"] == "stable-degraded-tab-01"
+        broken["fail"] = False
+        await mgr._promote_degraded_session("stable-degraded-tab-01")
+        assert [s["id"] for s in mgr.list_sessions()] == ["stable-degraded-tab-01"]
+        assert store.load_tabs()[0]["id"] == "stable-degraded-tab-01"
+    finally:
+        await mgr.close()

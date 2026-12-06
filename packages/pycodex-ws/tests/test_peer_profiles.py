@@ -3082,3 +3082,361 @@ async def test_bridge_receive_and_buffered_receive_preserve_chunk_on_cancellatio
         t.join(timeout=5)
         router_loop.close()
 
+
+async def test_peer_bridge_absorbs_transient_peer_offline_503_and_exposes_fallback_route(
+    tmp_path, monkeypatch, caplog
+):
+    from contextlib import AsyncExitStack
+    import gzip
+    import logging
+    from pycodex_router.protocol import device_id
+    import workspace_server.peer_profiles as peer_mod
+
+    monkeypatch.setattr(peer_mod, "_PEER_OFFLINE_RETRY_DELAYS", (0.06, 0.12, 0.2, 0.3))
+
+    upstream_mode = {"status": 200}
+    upstream_calls = []
+
+    async def upstream_echo(request):
+        raw = await request.body()
+        if request.headers.get("content-encoding", "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        upstream_calls.append(raw)
+        if upstream_mode["status"] == 503:
+            return JSONResponse(
+                {"error": {"message": "upstream model overloaded"}}, status_code=503
+            )
+        return JSONResponse({"ok": True, "size": len(raw)})
+
+    upstream = RunningASGITestServer(
+        Starlette(routes=[Route("/v1/upload", upstream_echo, methods=["POST"])])
+    )
+    upstream.start()
+    try:
+        home_a = tmp_path / "home_a"
+        home_a.mkdir()
+        cfg_a = home_a / "config.toml"
+        cfg_a.write_text('model = "m-a"\n', encoding="utf-8")
+
+        home_b = tmp_path / "home_b"
+        home_b.mkdir()
+        (home_b / ".env").write_text("B_KEY=secret-b\n", encoding="utf-8")
+        cfg_b = home_b / "config.toml"
+        cfg_b.write_text(
+            'model = "m-b"\n'
+            'model_provider = "up"\n'
+            '[model_providers.up]\n'
+            'base_url = "{0}/v1"\n'
+            'env_key = "B_KEY"\n'.format(upstream.base_url),
+            encoding="utf-8",
+        )
+
+        gate = create_router_app("router-password", aliases_path=tmp_path / "aliases.json")
+        tunnel = create_tunnel_app(gate.state.router)
+        async with serve(gate) as router_addr, serve(tunnel) as tunnel_addr:
+            gate.state.router.api_port = urlsplit(router_addr).port
+            target = client_target(tunnel_addr, gate.state.router.registration_key)
+            key_b = secrets.token_hex(32)
+            node_b_id = device_id(key_b)
+
+            app_a, _, _ = build_cli_workspace_app(tmp_path / "ws_a", cfg_a)
+            app_b1, _, _ = build_cli_workspace_app(tmp_path / "ws_b", cfg_b)
+
+            async with serve_router_node(app_a, target, "node-a") as (
+                client_a,
+                a_url,
+            ):
+                # Verify both A and B on Router while B1 is connected, then take B1 offline!
+                async with serve_router_node(
+                    app_b1, target, "node-b", identity_key=key_b
+                ) as (_client_b1, _b1_url):
+                    async with ip_browser(router_addr) as admin:
+                        await login(admin)
+                        await verify_device(admin, client_a.node_id)
+                        await verify_device(admin, node_b_id)
+
+                await eventually(lambda: node_b_id not in gate.state.router.nodes)
+
+                bridge_url = (
+                    app_a.state.peer_bridge.url_for(node_b_id, "base") + "/upload"
+                )
+                bridge_hdrs = {
+                    "Authorization": "Bearer " + os.environ[PEER_BRIDGE_API_KEY_ENV],
+                    "Content-Encoding": "gzip",
+                }
+                raw_payload = (b"transient-restart-body-" * 6000)[:130000]
+                gz_payload = gzip.compress(raw_payload)
+
+                b2_stack = AsyncExitStack()
+
+                async def bring_b_back_soon():
+                    await asyncio.sleep(0.12)
+                    app_b2, _, _ = build_cli_workspace_app(tmp_path / "ws_b", cfg_b)
+                    return await b2_stack.enter_async_context(
+                        serve_router_node(
+                            app_b2, target, "node-b", identity_key=key_b
+                        )
+                    )
+
+                revive_task = asyncio.create_task(bring_b_back_soon())
+                try:
+                    async with httpx.AsyncClient(
+                        trust_env=False, timeout=10.0
+                    ) as hc, httpx.AsyncClient(
+                        base_url=a_url, trust_env=False
+                    ) as browser_a:
+                        # (1) Request arrives while B is offline (Router returns 503 offline),
+                        # retries automatically with intact multi-chunk gzip body once B reconnects!
+                        resp = await hc.post(
+                            bridge_url, content=gz_payload, headers=bridge_hdrs
+                        )
+                        await revive_task
+                        assert resp.status_code == 200, resp.text
+                        assert resp.json() == {"ok": True, "size": len(raw_payload)}
+                        assert upstream_calls == [raw_payload]
+
+                        # Wait for background direct TLS probe to establish direct route
+                        await eventually(
+                            lambda: client_a._direct_runtime.route_status.get(node_b_id)
+                            == {"mode": "direct"}
+                        )
+                        peers_direct = (
+                            await browser_a.get("/w/work/api/peer-nodes")
+                        ).json()["peer_nodes"]
+                        assert peers_direct[0]["route"] == {"mode": "direct"}
+
+                        # (2) Genuine upstream model 503 is NOT retried by PeerLoopbackBridge.
+                        upstream_mode["status"] = 503
+                        upstream_calls.clear()
+                        resp_503 = await hc.post(
+                            bridge_url, content=gz_payload, headers=bridge_hdrs
+                        )
+                        assert resp_503.status_code == 503
+                        assert (
+                            resp_503.json()["error"]["message"]
+                            == "upstream model overloaded"
+                        )
+                        assert len(upstream_calls) == 1
+
+                        # (2-b) Upstream 503 whose connection breaks mid-body (OSError after
+                        # 503 response.start without tunnel-error header) must NOT retry POST
+                        # and must keep the truncated stream error visible to the caller,
+                        # and committed=True OSError after open.ack must NOT retry POST either!
+                        orig_pf = peer_mod.peer_forward
+                        mid_503_calls = []
+
+                        async def broken_503_pf(rc, nid, sc, b_recv, b_send):
+                            mid_503_calls.append(1)
+                            while True:
+                                ev = await b_recv()
+                                if not ev.get("more_body", False):
+                                    break
+                            await b_send(
+                                {
+                                    "type": "http.response.start",
+                                    "status": 503,
+                                    "headers": [[b"content-type", b"application/json"]],
+                                }
+                            )
+                            await b_send(
+                                {
+                                    "type": "http.response.body",
+                                    "body": b'{"error":',
+                                    "more_body": True,
+                                }
+                            )
+                            raise OSError("peer tunnel error (ConnectionClosedError)")
+
+                        monkeypatch.setattr(peer_mod, "peer_forward", broken_503_pf)
+                        try:
+                            with pytest.raises(httpx.HTTPError):
+                                await hc.post(
+                                    bridge_url, content=gz_payload, headers=bridge_hdrs
+                                )
+                            assert len(mid_503_calls) == 1
+                        finally:
+                            monkeypatch.setattr(peer_mod, "peer_forward", orig_pf)
+
+                        committed_calls = []
+
+                        async def committed_drop_pf(rc, nid, sc, b_recv, b_send):
+                            committed_calls.append(1)
+                            while True:
+                                ev = await b_recv()
+                                if not ev.get("more_body", False):
+                                    break
+                            err = OSError("peer tunnel error (ConnectionClosedError)")
+                            err.committed = True
+                            raise err
+
+                        monkeypatch.setattr(peer_mod, "peer_forward", committed_drop_pf)
+                        try:
+                            resp_comm = await hc.post(
+                                bridge_url, content=gz_payload, headers=bridge_hdrs
+                            )
+                            assert resp_comm.status_code == 503
+                            assert len(committed_calls) == 1
+                        finally:
+                            monkeypatch.setattr(peer_mod, "peer_forward", orig_pf)
+
+                        # (2-c) Single-reader ASGI receive() invariant across backoff retries:
+                        # concurrent pending receive() calls on PeerLoopbackBridge never exceed 1.
+                        active_recvs = [0]
+                        max_active_recvs = [0]
+                        req_delivered = [False]
+                        disc_gate = asyncio.Event()
+
+                        async def tracked_asgi_receive():
+                            active_recvs[0] += 1
+                            if active_recvs[0] > max_active_recvs[0]:
+                                max_active_recvs[0] = active_recvs[0]
+                            try:
+                                if not req_delivered[0]:
+                                    req_delivered[0] = True
+                                    return {
+                                        "type": "http.request",
+                                        "body": b"single-reader",
+                                        "more_body": False,
+                                    }
+                                await disc_gate.wait()
+                                return {"type": "http.disconnect"}
+                            finally:
+                                active_recvs[0] -= 1
+
+                        offline_attempts = [0]
+
+                        async def transient_then_check_disc(rc, nid, sc, b_recv, b_send):
+                            offline_attempts[0] += 1
+                            msg = await b_recv()
+                            assert msg["body"] == b"single-reader"
+                            if offline_attempts[0] == 1:
+                                await b_send(
+                                    {
+                                        "type": "http.response.start",
+                                        "status": 503,
+                                        "headers": [
+                                            [b"content-type", b"application/json"],
+                                            [b"x-pycodex-peer-tunnel-error", b"unavailable"],
+                                        ],
+                                    }
+                                )
+                                await b_send(
+                                    {
+                                        "type": "http.response.body",
+                                        "body": b'{"error":{"message":"Workspace device is offline."}}',
+                                        "more_body": False,
+                                    }
+                                )
+                                return
+                            # On attempt 2, also start a background read past body_complete while
+                            # disconnect_waiter from backoff is already pending!
+                            extra = asyncio.create_task(b_recv())
+                            await asyncio.sleep(0.03)
+                            extra.cancel()
+                            await asyncio.gather(extra, return_exceptions=True)
+                            await b_send(
+                                {
+                                    "type": "http.response.start",
+                                    "status": 200,
+                                    "headers": [[b"content-type", b"application/json"]],
+                                }
+                            )
+                            await b_send(
+                                {
+                                    "type": "http.response.body",
+                                    "body": b'{"ok":true}',
+                                    "more_body": False,
+                                }
+                            )
+
+                        sent_events = []
+
+                        async def collect_send(ev):
+                            sent_events.append(ev)
+
+                        monkeypatch.setattr(
+                            peer_mod, "peer_forward", transient_then_check_disc
+                        )
+                        try:
+                            raw_scope = {
+                                "type": "http",
+                                "method": "POST",
+                                "path": "/p/{0}/base/upload".format(node_b_id),
+                                "raw_path": ("/p/{0}/base/upload".format(node_b_id)).encode(
+                                    "ascii"
+                                ),
+                                "headers": [
+                                    (
+                                        b"authorization",
+                                        (
+                                            "Bearer "
+                                            + os.environ[PEER_BRIDGE_API_KEY_ENV]
+                                        ).encode("ascii"),
+                                    )
+                                ],
+                            }
+                            await app_a.state.peer_bridge._asgi_app(
+                                raw_scope, tracked_asgi_receive, collect_send
+                            )
+                        finally:
+                            disc_gate.set()
+                            monkeypatch.setattr(peer_mod, "peer_forward", orig_pf)
+                        assert offline_attempts[0] == 2
+                        assert max_active_recvs[0] == 1
+                        assert sent_events[0]["status"] == 200
+
+                        # (3) Simulate legacy peer without cert_sha256: logs warning once
+                        # and exposes degraded fallback reason on /api/peer-nodes.
+                        upstream_mode["status"] = 200
+                        await client_a._direct_runtime.invalidate(node_b_id, reason="")
+                        client_a._direct_runtime.cooldowns.pop(node_b_id, None)
+                        client_a._direct_runtime.route_status.pop(node_b_id, None)
+                        gate.state.router.nodes[node_b_id].direct = {
+                            "port": 6011,
+                            "addrs": ["127.0.0.1"],
+                        }
+                        caplog.set_level(logging.WARNING, logger="pycodex_router.direct")
+                        caplog.clear()
+                        assert (
+                            await hc.post(
+                                bridge_url, content=gz_payload, headers=bridge_hdrs
+                            )
+                        ).status_code == 200
+                        await eventually(
+                            lambda: client_a._direct_runtime.route_status.get(node_b_id)
+                            == {
+                                "mode": "relay",
+                                "reason": "peer missing cert_sha256",
+                            }
+                        )
+                        # Second request during cooldown must NOT spam duplicate warnings
+                        client_a._direct_runtime.cooldowns.pop(node_b_id, None)
+                        assert (
+                            await hc.post(
+                                bridge_url, content=gz_payload, headers=bridge_hdrs
+                            )
+                        ).status_code == 200
+                        await asyncio.sleep(0.1)
+                        warnings = [
+                            rec.getMessage()
+                            for rec in caplog.records
+                            if "peer missing cert_sha256" in rec.getMessage()
+                        ]
+                        assert len(warnings) == 1
+                        peers_degraded = (
+                            await browser_a.get("/w/work/api/peer-nodes")
+                        ).json()["peer_nodes"]
+                        assert peers_degraded[0]["route"] == {
+                            "mode": "relay",
+                            "reason": "peer missing cert_sha256",
+                        }
+                finally:
+                    if not revive_task.done():
+                        revive_task.cancel()
+                    await asyncio.gather(revive_task, return_exceptions=True)
+                    await b2_stack.aclose()
+    finally:
+        upstream.stop()
+
+
+

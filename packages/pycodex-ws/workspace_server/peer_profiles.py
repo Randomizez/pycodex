@@ -43,6 +43,7 @@ from pycodex.utils.codex_config import list_codex_profiles, read_codex_config
 from pycodex.utils.dotenv import DOTENV_FILENAME, ILLEGAL_ENV_VAR_PREFIX, parse_dotenv
 from pycodex.utils.http_headers import build_http_headers
 from pycodex.utils.model_metadata import load_models_by_slug
+import pycodex_router.client as _router_client_mod
 from pycodex_router.client import (
     peer_forward,
     peer_http_request,
@@ -81,7 +82,16 @@ _HOP_BY_HOP_HEADERS = frozenset(
     )
 )
 _STRIPPED_RESPONSE_HEADERS = _HOP_BY_HOP_HEADERS | frozenset(
-    ("content-encoding", "content-length")
+    ("content-encoding", "content-length", "x-pycodex-peer-tunnel-error")
+)
+_PEER_OFFLINE_RETRY_DELAYS = (0.5, 1.0, 2.0, 3.5, 5.0)
+_TRANSIENT_TUNNEL_503_MESSAGES = frozenset(
+    (
+        "Workspace device is offline.",
+        "Workspace device disconnected.",
+        "Workspace device has too many open requests.",
+        "Connection lost. Check the session before retrying a message.",
+    )
 )
 _REQUEST_PROTECTED_HEADERS = frozenset(
     (
@@ -398,6 +408,52 @@ async def _send_json_asgi(send, status: int, payload) -> None:
     await send({"type": "http.response.body", "body": body, "more_body": False})
 
 
+def _format_response_start(event) -> "typing.Dict[str, typing.Any]":
+    clean = [
+        [k.encode("latin-1"), v.encode("latin-1")]
+        for k, v in _filter_response_headers(event.get("headers", ()))
+    ]
+    is_sse = any(
+        k == b"content-type" and v.lower().startswith(b"text/event-stream")
+        for k, v in clean
+    )
+    if is_sse:
+        if not any(k.lower() == b"cache-control" for k, _ in clean):
+            clean.append([b"cache-control", b"no-cache"])
+        clean.append([b"connection", b"close"])
+    return {
+        "type": "http.response.start",
+        "status": event["status"],
+        "headers": clean,
+    }
+
+
+def _has_tunnel_error_header(raw_headers) -> bool:
+    for raw_name, _raw_value in raw_headers:
+        name = (
+            raw_name.decode("latin-1")
+            if isinstance(raw_name, bytes)
+            else str(raw_name)
+        )
+        if name.lower() == "x-pycodex-peer-tunnel-error":
+            return True
+    return False
+
+
+def _is_transient_tunnel_503(raw_headers, body: bytes) -> bool:
+    if _has_tunnel_error_header(raw_headers):
+        return True
+    if len(body) > 512:
+        return False
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except Exception:
+        return False
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    msg = error.get("message") if isinstance(error, dict) else error
+    return isinstance(msg, str) and msg in _TRANSIENT_TUNNEL_503_MESSAGES
+
+
 def _parse_bridge_path(raw_path: str) -> "typing.Tuple[str, str, str]":
     if not raw_path.startswith("/p/"):
         raise ValueError("invalid peer bridge path")
@@ -414,6 +470,7 @@ def _parse_bridge_path(raw_path: str) -> "typing.Tuple[str, str, str]":
         if PEER_PROFILE_NAME_RE.fullmatch(prof_name):
             return node_id, "named/" + prof_name, (slash + tail) if slash else ""
     raise ValueError("invalid peer profile selector")
+
 
 def _make_bridge_receive(receive, bridge_loop, router_loop, on_disconnect=None):
     pending_msgs = deque()
@@ -641,14 +698,7 @@ class PeerLoopbackBridge:
             await _send_json_asgi(send, 400, {"error": {"message": str(exc)}})
             return
 
-        router_client = self.router_client
-        router_loop = router_client_loop(router_client)
-        if (
-            router_client is None
-            or not router_client.connected
-            or router_loop is None
-            or not router_loop.is_running()
-        ):
+        if self.router_client is None:
             await _send_json_asgi(
                 send, 503, {"error": {"message": "router tunnel is not connected"}}
             )
@@ -686,55 +736,254 @@ class PeerLoopbackBridge:
         bridge_loop = asyncio.get_running_loop()
         started = False
         disconnected = False
+        recorded_chunks: "typing.List[typing.Dict[str, typing.Any]]" = []
+        recorded_bytes = 0
+        body_complete = False
+        unreplayable = False
+        disconnect_waiter: "typing.Optional[asyncio.Task]" = None
 
         def _mark_disconnected():
             nonlocal disconnected
             disconnected = True
 
-        bridge_receive, cleanup_bridge_receive = _make_bridge_receive(
-            receive, bridge_loop, router_loop, _mark_disconnected
-        )
+        def _ensure_disconnect_waiter():
+            nonlocal disconnect_waiter
+            if disconnect_waiter is None:
+                disconnect_waiter = asyncio.create_task(receive())
+            return disconnect_waiter
 
-        async def bridge_send(event):
-            nonlocal started
-            if disconnected:
+        async def _sleep_or_disconnect(delay: float) -> None:
+            nonlocal disconnected
+            if disconnected or delay <= 0:
                 return
-            if event["type"] == "http.response.start":
-                started = True
-                clean = [
-                    [k.encode("latin-1"), v.encode("latin-1")]
-                    for k, v in _filter_response_headers(event.get("headers", ()))
-                ]
-                is_sse = any(
-                    k == b"content-type" and v.lower().startswith(b"text/event-stream")
-                    for k, v in clean
-                )
-                if is_sse:
-                    if not any(k.lower() == b"cache-control" for k, _ in clean):
-                        clean.append([b"cache-control", b"no-cache"])
-                    clean.append([b"connection", b"close"])
-                event = {"type": "http.response.start", "status": event["status"], "headers": clean}
-            conc = asyncio.run_coroutine_threadsafe(send(event), bridge_loop)
-            try:
-                await asyncio.wrap_future(conc)
-            except asyncio.CancelledError:
-                conc.cancel()
-                raise
+            if body_complete:
+                waiter_task = _ensure_disconnect_waiter()
+                sleep_task = asyncio.create_task(asyncio.sleep(delay))
+                try:
+                    done, _ = await asyncio.wait(
+                        (sleep_task, waiter_task),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if waiter_task in done:
+                        disconnected = True
+                finally:
+                    if not sleep_task.done():
+                        sleep_task.cancel()
+                        await asyncio.gather(sleep_task, return_exceptions=True)
+                return
+            await asyncio.sleep(delay)
 
-        fut = asyncio.run_coroutine_threadsafe(
-            peer_forward(router_client, node_id, peer_scope, bridge_receive, bridge_send),
-            router_loop,
-        )
+        delays = tuple(_PEER_OFFLINE_RETRY_DELAYS)
+        last_offline: "typing.Optional[typing.Tuple[typing.Optional[typing.Dict[str, typing.Any]], bytes, str]]" = None
         try:
-            await asyncio.wrap_future(fut)
-        except asyncio.CancelledError:
-            fut.cancel()
-            raise
-        except Exception as exc:
-            if not started and not disconnected:
-                await _send_json_asgi(send, 503, {"error": {"message": str(exc)}})
+            for attempt_idx in range(len(delays) + 1):
+                if disconnected:
+                    return
+                can_retry_later = attempt_idx < len(delays) and not unreplayable
+                router_client = self.router_client
+                router_loop = router_client_loop(router_client)
+                if (
+                    router_client is None
+                    or not router_client.connected
+                    or router_loop is None
+                    or not router_loop.is_running()
+                ):
+                    last_offline = (None, b"", "router tunnel is not connected")
+                    if router_client is not None and can_retry_later:
+                        await _sleep_or_disconnect(delays[attempt_idx])
+                        continue
+                    break
+
+                cursor = 0
+                held_503_start: "typing.Optional[typing.Dict[str, typing.Any]]" = None
+                held_503_body = bytearray()
+                intercepted_offline = False
+
+                async def attempt_receive():
+                    nonlocal cursor, recorded_bytes, body_complete, unreplayable, disconnected
+                    if disconnected:
+                        return {"type": "http.disconnect"}
+                    if cursor < len(recorded_chunks):
+                        msg = recorded_chunks[cursor]
+                        cursor += 1
+                        return msg
+                    if body_complete:
+                        msg = await asyncio.shield(_ensure_disconnect_waiter())
+                        if msg.get("type") == "http.disconnect":
+                            disconnected = True
+                        return msg
+                    msg = await receive()
+                    if msg.get("type") == "http.disconnect":
+                        disconnected = True
+                        return msg
+                    if not msg.get("more_body", False):
+                        body_complete = True
+                    if not unreplayable:
+                        chunk_len = len(msg.get("body", b""))
+                        max_buf = getattr(
+                            _router_client_mod,
+                            "_MAX_RETRY_BUFFER_BYTES",
+                            4 * 1024 * 1024,
+                        )
+                        if recorded_bytes + chunk_len <= max_buf:
+                            recorded_chunks.append(msg)
+                            recorded_bytes += chunk_len
+                            cursor += 1
+                        else:
+                            unreplayable = True
+                            recorded_chunks.clear()
+                    return msg
+
+                bridge_receive, cleanup_bridge_receive = _make_bridge_receive(
+                    attempt_receive, bridge_loop, router_loop, _mark_disconnected
+                )
+
+                async def _send_downstream(ev):
+                    conc = asyncio.run_coroutine_threadsafe(send(ev), bridge_loop)
+                    try:
+                        await asyncio.wrap_future(conc)
+                    except asyncio.CancelledError:
+                        conc.cancel()
+                        raise
+
+                async def bridge_send(event):
+                    nonlocal started, held_503_start, intercepted_offline, last_offline
+                    if disconnected:
+                        return
+                    if event["type"] == "http.response.start":
+                        if (
+                            event["status"] == 503
+                            and attempt_idx < len(delays)
+                            and not unreplayable
+                        ):
+                            held_503_start = event
+                            return
+                        started = True
+                        event = _format_response_start(event)
+                    elif held_503_start is not None and event["type"] == "http.response.body":
+                        chunk = event.get("body", b"")
+                        if chunk:
+                            held_503_body.extend(chunk)
+                        more = bool(event.get("more_body", False))
+                        if len(held_503_body) > 1024 or unreplayable:
+                            start_ev = _format_response_start(held_503_start)
+                            held_503_start = None
+                            started = True
+                            await _send_downstream(start_ev)
+                            await _send_downstream(
+                                {
+                                    "type": "http.response.body",
+                                    "body": bytes(held_503_body),
+                                    "more_body": more,
+                                }
+                            )
+                            return
+                        if more:
+                            return
+                        body_bytes = bytes(held_503_body)
+                        if _is_transient_tunnel_503(
+                            held_503_start.get("headers", ()), body_bytes
+                        ):
+                            intercepted_offline = True
+                            last_offline = (held_503_start, body_bytes, "")
+                            held_503_start = None
+                            return
+                        start_ev = _format_response_start(held_503_start)
+                        held_503_start = None
+                        started = True
+                        await _send_downstream(start_ev)
+                        await _send_downstream(
+                            {
+                                "type": "http.response.body",
+                                "body": body_bytes,
+                                "more_body": False,
+                            }
+                        )
+                        return
+                    await _send_downstream(event)
+
+                fut = asyncio.run_coroutine_threadsafe(
+                    peer_forward(
+                        router_client,
+                        node_id,
+                        dict(peer_scope),
+                        bridge_receive,
+                        bridge_send,
+                    ),
+                    router_loop,
+                )
+                try:
+                    await asyncio.wrap_future(fut)
+                except asyncio.CancelledError:
+                    fut.cancel()
+                    raise
+                except Exception as exc:
+                    if started or disconnected:
+                        return
+                    if held_503_start is not None:
+                        if (
+                            _has_tunnel_error_header(held_503_start.get("headers", ()))
+                            and attempt_idx < len(delays)
+                            and not unreplayable
+                        ):
+                            held_503_start = None
+                            last_offline = (None, b"", str(exc))
+                            await _sleep_or_disconnect(delays[attempt_idx])
+                            continue
+                        start_ev = _format_response_start(held_503_start)
+                        partial_body = bytes(held_503_body)
+                        held_503_start = None
+                        started = True
+                        await send(start_ev)
+                        if partial_body:
+                            await send(
+                                {
+                                    "type": "http.response.body",
+                                    "body": partial_body,
+                                    "more_body": True,
+                                }
+                            )
+                        raise
+                    last_offline = (None, b"", str(exc))
+                    if (
+                        isinstance(exc, OSError)
+                        and not getattr(exc, "committed", False)
+                        and attempt_idx < len(delays)
+                        and not unreplayable
+                    ):
+                        await _sleep_or_disconnect(delays[attempt_idx])
+                        continue
+                    break
+                finally:
+                    await cleanup_bridge_receive()
+
+                if intercepted_offline:
+                    if attempt_idx < len(delays) and not unreplayable:
+                        await _sleep_or_disconnect(delays[attempt_idx])
+                        continue
+                    break
+                return
+
+            if not started and not disconnected and last_offline is not None:
+                start_ev, body_bytes, err_msg = last_offline
+                if start_ev is not None:
+                    await send(_format_response_start(start_ev))
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": body_bytes,
+                            "more_body": False,
+                        }
+                    )
+                else:
+                    await _send_json_asgi(
+                        send, 503, {"error": {"message": err_msg}}
+                    )
         finally:
-            await cleanup_bridge_receive()
+            if disconnect_waiter is not None:
+                if not disconnect_waiter.done():
+                    disconnect_waiter.cancel()
+                await asyncio.gather(disconnect_waiter, return_exceptions=True)
 
 
 def _apply_local_permissions(

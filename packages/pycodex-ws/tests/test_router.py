@@ -317,8 +317,12 @@ async def test_reload_through_router_keeps_the_node_and_serves_new_app(tmp_path,
                 )).status_code == 200
                 reloaded = await browser.post(base + "w/shared/api/reload", json={})
                 assert reloaded.json() == {"ok": True, "status": "reloaded"}
-                assert second.state.router_client is first.state.router_client
-                assert second.state.router_client.connected
+                await eventually(
+                    lambda: getattr(second.state, "router_client", None) is not None
+                    and second.state.router_client is not first.state.router_client
+                    and second.state.router_client.connected
+                )
+                assert second.state.router_client.node_id == node_id
                 assert (await browser.get(base + "w/shared/api/session")).status_code == 401
                 assert (await browser.post(
                     base + "login", json={"password": "local-password"},
@@ -3728,3 +3732,257 @@ async def test_peer_tunnel_relays_authorized_requests_reuses_channels_and_suppor
             await caller.close()
             await peer.close()
             await legacy_peer.close()
+
+
+@pytest.mark.asyncio
+async def test_reload_router_rebuilds_router_client_and_exposes_node_meta(
+    tmp_path, monkeypatch
+):
+    async def passed():
+        return None
+
+    upgraded = []
+
+    async def fake_upgrade(req):
+        upgraded.append(req)
+
+    monkeypatch.setattr("workspace_server.owned_process.preflight_check", passed)
+    monkeypatch.setattr("workspace_server.owned_process.purge_reloadable_modules", dict)
+    monkeypatch.setattr("workspace_server.owned_process.upgrade_packages", fake_upgrade)
+
+    gate = create_app("router-password")
+    apps = [
+        workspace_app(tmp_path / "ws1", "local-pw")[0],
+        workspace_app(tmp_path / "ws2", "local-pw")[0],
+        workspace_app(tmp_path / "ws3", "local-pw")[0],
+        workspace_app(tmp_path / "ws4", "local-pw")[0],
+        workspace_app(tmp_path / "ws5", "local-pw")[0],
+    ]
+    builds = iter(apps)
+    built = []
+
+    def next_build():
+        app = next(builds)
+        built.append(app)
+        return app
+
+    read_fd, write_fd = os.pipe()
+    async with serve_router(gate) as (address, target):
+        # Malformed node meta on control tunnel is rejected with 1008.
+        async with tunnel_connect(target) as bad_meta_ws:
+            await bad_meta_ws.send(
+                encode(
+                    {
+                        "type": "register",
+                        "version": 2,
+                        "identity_key": secrets.token_hex(32),
+                        "name": "bad-meta",
+                        "port": 6007,
+                        "workspaces": [workspace_record()],
+                        "meta": {"version": "0.7.10", "unknown": 1},
+                    }
+                )
+            )
+            with pytest.raises(ConnectionClosedError) as closed:
+                await bad_meta_ws.recv()
+            assert closed.value.rcvd.code == 1008
+
+        task = asyncio.get_running_loop().run_in_executor(
+            None,
+            run_owned_server,
+            next_build,
+            "127.0.0.1",
+            0,
+            read_fd,
+            target,
+        )
+        try:
+            await eventually(
+                lambda: getattr(apps[0].state, "router_client", None) is not None
+                and apps[0].state.router_client.connected
+            )
+            rc1 = apps[0].state.router_client
+            node_id = rc1.node_id
+            local_url = apps[0].state.local_api_url
+            base = node_url(address, node_id)
+
+            async with ip_browser(address) as browser, httpx.AsyncClient(
+                base_url=local_url, trust_env=False
+            ) as local_admin:
+                await login(browser)
+                await verify_device(browser, node_id)
+                inv = (await browser.get("/api/workspaces")).json()
+                node_entry = next(n for n in inv["nodes"] if n["id"] == node_id)
+                assert node_entry["meta"]["version"]
+                assert isinstance(node_entry["meta"]["started_at"], int)
+                assert node_entry["meta"]["direct_tls"] is True
+
+                # (1) Local reload synchronously swaps RouterClient.
+                assert (
+                    await local_admin.post("/login", json={"password": "local-pw"})
+                ).status_code == 200
+                local_reload = await local_admin.post(
+                    "/w/shared/api/reload", json={}
+                )
+                assert local_reload.status_code == 200
+                rc2 = apps[1].state.router_client
+                assert rc2 is not rc1
+                assert rc2.node_id == node_id
+                await eventually(lambda: rc2.connected)
+
+                # (2) In-band reload through Router with upgrade=True returns HTTP 200
+                # cleanly without deadlocking _requests, then swaps RouterClient!
+                assert (
+                    await browser.post(base + "login", json={"password": "local-pw"})
+                ).status_code == 200
+                inband_reload = await browser.post(
+                    base + "w/shared/api/reload", json={"upgrade": True}
+                )
+                assert inband_reload.status_code == 200
+                assert inband_reload.json() == {"ok": True, "status": "reloaded"}
+                assert upgraded == ["pycodex-ws"]
+                await eventually(
+                    lambda: getattr(apps[2].state, "router_client", None) is not None
+                    and apps[2].state.router_client is not rc2
+                    and apps[2].state.router_client.connected
+                )
+                rc3 = apps[2].state.router_client
+                assert rc3.node_id == node_id
+                assert (
+                    await browser.post(base + "login", json={"password": "local-pw"})
+                ).status_code == 200
+                assert (await browser.get(base + "w/shared/api/session")).status_code == 200
+
+                # (3) Concurrent local + in-band reload does NOT deadlock!
+                assert (
+                    await local_admin.post("/login", json={"password": "local-pw"})
+                ).status_code == 200
+                r_local, r_inband = await asyncio.wait_for(
+                    asyncio.gather(
+                        local_admin.post("/w/shared/api/reload", json={}),
+                        browser.post(base + "w/shared/api/reload", json={}),
+                        return_exceptions=True,
+                    ),
+                    8.0,
+                )
+                assert not isinstance(r_local, BaseException)
+                assert r_local.status_code == 200
+                await eventually(
+                    lambda: getattr(built[-1].state, "router_client", None) is not None
+                    and built[-1].state.router_client.connected
+                )
+        finally:
+            os.close(write_fd)
+            try:
+                await asyncio.wait_for(asyncio.shield(task), 10)
+            finally:
+                os.close(read_fd)
+
+
+@pytest.mark.asyncio
+async def test_agent_api_creates_and_deletes_profile_sessions_and_reads_peer_nodes(
+    tmp_path,
+):
+    from workspace_server import (
+        WorkspaceDefinition,
+        WorkspaceEntry,
+        WorkspaceRegistry,
+        WorkspaceSessionManager,
+        create_multi_workspace_app,
+    )
+    from test_workspace_server import make_session
+
+    gate = create_app("router-password")
+    source, _source_reg = workspace_app(tmp_path / "source", "source-pw")
+
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    target_mgr = WorkspaceSessionManager(
+        lambda: make_session(cwd=target_dir),
+        target_dir / "state",
+        profile_factories={"backup": lambda: make_session(cwd=target_dir)},
+        default_profile=None,
+    )
+    target_reg = WorkspaceRegistry(
+        [
+            WorkspaceEntry(
+                WorkspaceDefinition("shared", target_dir / "state", target_dir, False),
+                target_mgr,
+            )
+        ]
+    )
+    target_app = create_multi_workspace_app(target_reg, "target-pw")
+
+    async with serve_router(gate) as (address, target):
+        gate.state.router.api_url = address
+        attach_router(target_app, target, 6008)
+        async with serve(target_app):
+            async with owned_workspace(source, target) as (
+                _local_addr,
+                _header_path,
+                local,
+            ):
+                agent = source.state.router_client
+                peer = target_app.state.router_client
+                await eventually(lambda: agent.connected and peer.connected)
+                async with ip_browser(address) as admin:
+                    await login(admin)
+                    await verify_device(admin, agent.node_id)
+                    await verify_device(admin, peer.node_id)
+
+                inv = (await local.get("/router/api/workspaces")).json()
+                peer_node = next(n for n in inv["nodes"] if n["id"] == peer.node_id)
+                assert peer_node["meta"]["version"]
+                assert isinstance(peer_node["meta"]["started_at"], int)
+
+                help_text = (await local.get("/w/shared/api/help")).text
+                assert "POST B/api/sessions" in help_text
+                assert "GET B/api/peer-nodes" in help_text
+
+                # Agent can inspect peer-nodes locally and through /router.
+                local_peers = await local.get("/w/shared/api/peer-nodes")
+                assert local_peers.status_code == 200
+                assert [p["id"] for p in local_peers.json()["peer_nodes"]] == [
+                    peer.node_id
+                ]
+
+                prefix = "/router/n/{0}/w/shared".format(peer.node_id)
+                catalog = (await local.get(prefix + "/api/sessions")).json()
+                assert catalog["profiles"] == ["backup"]
+                default_sid = catalog["sessions"][0]["id"]
+
+                created = await local.post(
+                    prefix + "/api/sessions",
+                    json={
+                        "profile": "backup",
+                        "title": "ops-session",
+                        "name": "coordinator",
+                        "prompt": "recover node",
+                    },
+                )
+                assert created.status_code == 200, created.text
+                ops_sid = created.json()["session_id"]
+                assert created.json()["sessions"][-1]["profile"] == "backup"
+                await eventually(
+                    lambda: bool(target_mgr.get(ops_sid).snapshot()["turns"])
+                    and target_mgr.get(ops_sid).snapshot()["turns"][-1]["response"]
+                    == "done"
+                )
+
+                # Delete temporary ops session; deleting the last session returns 400.
+                deleted = await local.delete(prefix + "/api/sessions/" + ops_sid)
+                assert deleted.status_code == 200
+                assert [s["id"] for s in deleted.json()["sessions"]] == [default_sid]
+                last_del = await local.delete(prefix + "/api/sessions/" + default_sid)
+                assert last_del.status_code == 400
+
+                # Non-allowed mutations (reload, mark-read) remain blocked to agent token.
+                assert (
+                    await local.post(prefix + "/api/reload", json={})
+                ).status_code in (401, 403)
+                assert (
+                    await local.post(
+                        prefix + "/api/sessions/{0}/read".format(default_sid),
+                        json={"final_id": "abc"},
+                    )
+                ).status_code in (401, 403)

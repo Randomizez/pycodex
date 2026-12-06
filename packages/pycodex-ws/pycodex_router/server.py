@@ -45,6 +45,7 @@ from .protocol import (
     send_event,
     trusted_agent_request,
     validate_direct_info,
+    validate_node_meta,
 )
 from .tls import (
     dual_tls_http_protocol,
@@ -115,13 +116,16 @@ def save_router_json(path, value):
 
 
 class Node:
-    def __init__(self, websocket, node_id, name, workspaces, identity_key, direct=None):
+    def __init__(
+        self, websocket, node_id, name, workspaces, identity_key, direct=None, meta=None
+    ):
         self.websocket = websocket
         self.id = node_id
         self.identity_key = identity_key
         self.name = name
         self.workspaces = workspaces
         self.direct = direct
+        self.meta = meta
         self.streams = {}
         self.standby = deque()
         self.send_lock = asyncio.Lock()
@@ -394,6 +398,11 @@ class Router:
                 if message.get("direct") is not None
                 else None
             )
+            meta_info = (
+                validate_node_meta(message["meta"])
+                if message.get("meta") is not None
+                else None
+            )
             node = Node(
                 websocket,
                 node_id,
@@ -401,6 +410,7 @@ class Router:
                 validate_inventory(message["workspaces"]),
                 message["identity_key"],
                 direct=direct_info,
+                meta=meta_info,
             )
             if node_id not in self.aliases:
                 aliases = dict(self.aliases)
@@ -670,13 +680,21 @@ class Router:
                 continue
             node = self.nodes[node_id]
             base = self.node_url(request, node)
-            nodes.append({
+            node_record = {
                 "id": node.id,
                 "name": node.name,
                 "alias": self.aliases.get(node.id, ""),
                 "url": base,
                 "verified": verified,
-            })
+            }
+            if node.meta is not None:
+                meta = dict(node.meta)
+                meta["direct_tls"] = bool(
+                    (node.direct and node.direct.get("cert_sha256"))
+                    or meta.get("direct_tls")
+                )
+                node_record["meta"] = meta
+            nodes.append(node_record)
             if not verified:
                 continue
             for workspace in node.workspaces:
@@ -718,6 +736,10 @@ class Router:
                         await close_websocket(websocket, 1008)
                         return
                     node.direct = validate_direct_info(message["direct"])
+                    if node.meta is not None:
+                        node.meta["direct_tls"] = bool(
+                            node.direct.get("cert_sha256")
+                        )
                     await websocket.send_text(encode({"type": "direct_advertised"}))
                     continue
                 caller = self.verified_device(message["identity_key"])
@@ -748,9 +770,10 @@ class Router:
                         or target_id not in self.verified_ids
                         or not target.direct
                     ):
-                        await websocket.send_text(
-                            encode({"type": "direct_grant", "supported": False})
-                        )
+                        denied = {"type": "direct_grant", "supported": False}
+                        if target is None:
+                            denied["offline"] = True
+                        await websocket.send_text(encode(denied))
                         continue
                     exp = int(time.time()) + 600
                     ticket = issue_direct_ticket(
@@ -846,18 +869,23 @@ class Router:
                         body = json.dumps({"error": {"message": str(exc)}}).encode(
                             "utf-8"
                         )
+                        headers = [
+                            [b"content-type", b"application/json"],
+                            [
+                                b"content-length",
+                                str(len(body)).encode("ascii"),
+                            ],
+                        ]
+                        if exc.status_code == 503:
+                            headers.append(
+                                [b"x-pycodex-peer-tunnel-error", b"unavailable"]
+                            )
                         await send_event(
                             websocket.send_text,
                             {
                                 "type": "http.response.start",
                                 "status": exc.status_code,
-                                "headers": [
-                                    [b"content-type", b"application/json"],
-                                    [
-                                        b"content-length",
-                                        str(len(body)).encode("ascii"),
-                                    ],
-                                ],
+                                "headers": headers,
                             },
                         )
                         await send_event(

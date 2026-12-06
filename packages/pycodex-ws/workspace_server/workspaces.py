@@ -40,8 +40,23 @@ class WorkspaceStateStore:
         tabs = json.loads(self.path.read_text(encoding="utf-8", errors="replace"))["tabs"]
         if not isinstance(tabs, list):
             raise ValueError("workspace state `tabs` must be a list")
-        if any(tab.get("fork") is True for tab in tabs):
-            raise ValueError("workspace state contains unsupported pending fork tabs")
+        seen_ids = set()
+        for tab in tabs:
+            if not isinstance(tab, dict):
+                raise ValueError("workspace state tab must be an object")
+            if tab.get("fork") is True:
+                raise ValueError("workspace state contains unsupported pending fork tabs")
+            if "id" in tab:
+                tab_id = tab["id"]
+                if (
+                    not isinstance(tab_id, str)
+                    or not 0 < len(tab_id) <= 128
+                    or "/" in tab_id
+                    or any(char.isspace() or ord(char) < 32 for char in tab_id)
+                    or tab_id in seen_ids
+                ):
+                    raise ValueError("invalid or duplicate workspace tab id")
+                seen_ids.add(tab_id)
         return tabs
 
     def save_tabs(self, tabs: "typing.Iterable[typing.Dict[str, object]]") -> None:
@@ -200,6 +215,7 @@ class WorkspaceSessionManager:
             tab_profile = (
                 tab["profile"] if has_profile_key else self.default_profile
             )
+            saved_id = tab.get("id")
             try:
                 if local_refresh_error is not None and (
                     not has_profile_key or not is_peer_profile(tab_profile)
@@ -211,6 +227,7 @@ class WorkspaceSessionManager:
                     cwd=tab.get("cwd"),
                     profile=tab_profile,
                     allow_cached_peer=True,
+                    session_id=saved_id,
                 )
             except FileNotFoundError:
                 raise
@@ -224,6 +241,7 @@ class WorkspaceSessionManager:
                     profile=tab_profile,
                     error=str(exc),
                     unresolved_default=not has_profile_key,
+                    session_id=saved_id,
                 )
         for session_id in self._session_order:
             self._subscribe_session_state(session_id)
@@ -296,13 +314,17 @@ class WorkspaceSessionManager:
         profile: "typing.Optional[str]" = None,
         error: str = "",
         unresolved_default: bool = False,
+        session_id: "typing.Optional[str]" = None,
     ) -> str:
         server_loop = asyncio.get_running_loop()
         effective_cwd = cwd if cwd is not None else self._default_cwd()
         async with self._get_lock():
             if self._closing:
                 raise ValueError("workspace is shutting down")
-            session_id = uuid7_string()
+            if session_id is None:
+                session_id = uuid7_string()
+            elif session_id in self._sessions:
+                raise ValueError("duplicate workspace session id")
             degraded = DegradedWorkspaceSession(
                 error=error,
                 server_loop=server_loop,
@@ -324,6 +346,7 @@ class WorkspaceSessionManager:
             self._session_order.append(session_id)
             summary = session_summary(degraded)
             tab_state: "typing.Dict[str, object]" = {
+                "id": session_id,
                 "title": str(title or summary.get("title") or ""),
                 "cwd": str(cwd if cwd is not None else summary["cwd"]),
                 "rollout_path": rollout_path,
@@ -413,6 +436,7 @@ class WorkspaceSessionManager:
             snap = session_snapshot(live_session)
             summary = session_summary(live_session)
             new_state: "typing.Dict[str, object]" = {
+                "id": session_id,
                 "title": str(summary.get("title") or title or ""),
                 "cwd": str(summary.get("cwd") or cwd or ""),
                 "rollout_path": str(
@@ -434,6 +458,7 @@ class WorkspaceSessionManager:
         profile: "typing.Optional[str]" = None,
         session=None,
         allow_cached_peer: bool = False,
+        session_id: "typing.Optional[str]" = None,
     ) -> str:
         if (
             profile is not None
@@ -465,7 +490,12 @@ class WorkspaceSessionManager:
                 if session is not None:
                     await session.close()
                 raise ValueError("workspace is shutting down")
-            session_id = uuid7_string()
+            if session_id is None:
+                session_id = uuid7_string()
+            elif session_id in self._sessions:
+                if session is not None:
+                    await session.close()
+                raise ValueError("duplicate workspace session id")
             if session is None:
                 session = factory()
             await self._start_session(session)
@@ -483,6 +513,7 @@ class WorkspaceSessionManager:
             self._session_order.append(session_id)
             summary = session_summary(session)
             self._tab_states[session_id] = {
+                "id": session_id,
                 "title": str(summary.get("title") or ""),
                 "cwd": summary["cwd"],
                 "rollout_path": rollout_path,

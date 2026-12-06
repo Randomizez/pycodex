@@ -54,16 +54,25 @@ def route_path(scope):
 
 
 def agent_api_request(scope):
-    """The existing HTTP discovery, message and polling endpoints."""
+    """The HTTP discovery, session lifecycle, message and polling endpoints."""
     if scope["type"] != "http":
         return False
     match = re.fullmatch(
-        r"(?:/n/[a-z2-7]{5}(?:[a-z2-7]{47})?)?(?:/w/[^/]+)?/api/(workspaces|sessions|session|session/message|help)",
+        r"(?:/n/[a-z2-7]{5}(?:[a-z2-7]{47})?)?(?:/w/[^/]+)?/api/"
+        r"(workspaces|sessions|sessions/[^/]+|session|session/message|help|peer-nodes|peer-nodes/[a-z2-7]{52}/profiles)",
         route_path(scope),
     )
-    return match is not None and scope["method"] == (
-        "POST" if match.group(1) == "session/message" else "GET"
-    )
+    if match is None:
+        return False
+    endpoint = match.group(1)
+    method = scope["method"]
+    if endpoint == "session/message":
+        return method == "POST"
+    if endpoint == "sessions":
+        return method in {"GET", "POST"}
+    if endpoint.startswith("sessions/"):
+        return method == "DELETE"
+    return method == "GET"
 
 
 def external_call_request(scope):
@@ -226,6 +235,36 @@ def validate_direct_info(value):
         if not isinstance(raw_cert, str) or not re.fullmatch("[0-9a-f]{64}", raw_cert):
             raise ValueError("invalid router direct TLS fingerprint")
         result["cert_sha256"] = raw_cert
+    return result
+
+
+def validate_node_meta(value):
+    if not isinstance(value, dict) or not set(value) <= {
+        "version",
+        "started_at",
+        "direct_tls",
+    }:
+        raise ValueError("invalid router node metadata")
+    result = {}
+    if "version" in value:
+        version = value["version"]
+        if (
+            not isinstance(version, str)
+            or not 0 < len(version) <= 64
+            or any(ord(ch) < 32 for ch in version)
+        ):
+            raise ValueError("invalid router node version")
+        version.encode("utf-8")
+        result["version"] = version
+    if "started_at" in value:
+        started_at = value["started_at"]
+        if type(started_at) is not int or started_at < 0:
+            raise ValueError("invalid router node started_at")
+        result["started_at"] = started_at
+    if "direct_tls" in value:
+        if type(value["direct_tls"]) is not bool:
+            raise ValueError("invalid router node direct_tls")
+        result["direct_tls"] = value["direct_tls"]
     return result
 
 

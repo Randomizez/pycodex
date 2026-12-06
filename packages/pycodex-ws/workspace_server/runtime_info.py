@@ -5,7 +5,15 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import pycodex
+from pycodex.utils.compat import importlib_metadata
 from pycodex_router.protocol import normalize_api_url
+
+
+def _ws_version():
+    try:
+        return importlib_metadata.version("pycodex-ws")
+    except Exception:
+        return ""
 
 
 def _curl_header_command(header_path):
@@ -42,8 +50,14 @@ def agent_help_text(
     multi, local_url, router, agent_header_path=None,
     workspace_id=None, session_id=None, summary=None,
 ):
+    ws_ver = _ws_version()
+    runtime_label = (
+        "Runtime: pycodex / pycodex-ws {0} (reference only).".format(ws_ver)
+        if ws_ver
+        else "Runtime: pycodex / pycodex-ws (reference only)."
+    )
     lines = [
-        "Runtime: pycodex / pycodex-ws (reference only).",
+        runtime_label,
         "Source: {0}".format(source_directories()),
     ]
     if session_id is not None and summary is not None:
@@ -83,10 +97,20 @@ def agent_help_text(
                 )
             else:
                 lines.append("GET R/api/workspaces -> workspaces[].url; resolve against R to get B.")
+        lines.append(
+            "GET B/api/peer-nodes -> peer_nodes[].id/route; "
+            "GET B/api/peer-nodes/<id>/profiles -> peer profiles."
+        )
     sender_name = (summary["title"] if summary else "") or "<your agent name>"
     lines += [
         "B=target workspace URL (no trailing /); use its session_id.",
-        "GET B/api/sessions -> sessions[].id/title",
+        "GET B/api/sessions -> sessions[].id/title/profile, profiles, default_profile",
+        "POST B/api/sessions "
+        + json.dumps(
+            {"profile": "<profile>", "title": "<title>", "name": sender_name},
+            ensure_ascii=False,
+        )
+        + " -> session_id (DELETE B/api/sessions/<id> closes a non-last tab)",
         "Set name to your username on each message. Use your session title by default, "
         "or choose a short name if untitled. Start prompt with the message itself.",
         "POST B/api/session/message "

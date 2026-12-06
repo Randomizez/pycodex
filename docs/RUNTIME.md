@@ -715,11 +715,15 @@ owns completion UI; the host exposes a generic undoable `replaceDraftText` edit.
 `POST api/reload` (administrators only) restarts the workspace app inside the
 running server process, equivalent to restarting `pycodex-ws`. A fixed ASGI shell
 (`owned_process.ReloadableApp`) owns uvicorn, the listening socket, stdin
-ownership, the agent token and the `--listen-to` `RouterClient`. The router
-client is only a tunnel to the shell's current app; inventory comes from
+ownership, the agent token and the `--listen-to` `RouterClient` factory. Inventory comes from
 `app.state.router_inventory` and request handling (agent API bridge, help
-text, External Call) stays in the reloadable app, so the node keeps its ID and
-connection across reloads, and the reload request itself returns through it.
+text, External Call) stays in the reloadable app. On every `POST api/reload`,
+`ReloadableApp` also rebuilds `RouterClient` from freshly imported
+`pycodex_router.client` while preserving the device's `identity_key` / `node_id`
+(synchronously for local reloads, or immediately after flushing the in-band
+`/tunnel/data` response when triggered through the router; already-running
+processes launched before `router_factory` existed require one process restart
+to update the outer `owned_process` shell).
 Reload optionally runs
 `sys.executable -m pip install --upgrade pycodex-ws[==VERSION]` (`{"upgrade":
 true}` or `{"upgrade": "VERSION"}`); on Windows the running console-script
@@ -730,7 +734,8 @@ every session concurrently: idle sessions close at once, running turns finish,
 new turns and sessions are rejected), shuts it down (background exec process
 trees are killed; clock periods are saved and resume on restore), removes
 pycodex modules from `sys.modules`, rebuilds the app with
-the original CLI arguments and starts it. Sessions, views and Canvas recover from
+the original CLI arguments and starts it. Sessions (including their persisted
+tab `id` in `.pycodex-ws.json`), views and Canvas recover from
 disk as on a normal start; memory-only state such as login cookies, share
 passwords, unread marks and External Call codes is cleared. Pages are not
 refreshed automatically. If the new app fails to build or start, the previous
@@ -882,7 +887,9 @@ version saved 16-character alias keys, registration restores the matching full
 key while preserving the alias and its position.
 
 `RouterClient` accepts an optional `identity_key` (`load_node_identity_key`
-persists a `0600` 64-hex key file), maintains pre-warmed standby `/tunnel/data`
+persists a `0600` 64-hex key file), attaches read-only `meta` (`version`,
+`started_at`, `direct_tls`) on registration (exposed on `nodes[].meta` in
+`GET /api/workspaces`), maintains pre-warmed standby `/tunnel/data`
 channels (falling back cleanly if the router closes standby with `1008`),
 pools `WebSocket /tunnel/peer` connections, and binds an automatic local
 `/tunnel/peer-direct` TLS WebSocket shortcut listener (`wss://`, using an
@@ -902,13 +909,29 @@ restricted by `peer_profile_request` to `GET /api/peer-profiles*` and
 `/api/peer-proxy`). `peer_forward` sends cold requests immediately over
 `/tunnel/peer` while probing direct candidates over pinned TLS (1.2+,
 negotiating TLS 1.3 when supported) in the
-background (verifying `cert_sha256` before sending HTTP Upgrade / `ticket`, and
-falling back to `/tunnel/peer` if a target does not advertise `cert_sha256`),
+background (verifying `cert_sha256` before sending HTTP Upgrade / `ticket`,
+logging a state-transition warning and recording `route_status[target_id]` for
+`GET /api/peer-nodes` when falling back to `/tunnel/peer` — e.g. `peer missing
+cert_sha256`),
 reuses pooled direct WebSockets once verified, and transparently falls back to
-`/tunnel/peer` if a direct channel is unavailable before `open.ack`. In-process
+`/tunnel/peer` if a direct channel is unavailable before `open.ack`. When a
+pooled `/tunnel/peer` WebSocket closes mid-request before any response event is
+received, `peer_forward` replays buffered request chunks (up to 4 MiB) on a
+fresh `/tunnel/peer` connection without dropping in-flight `PeerLoopbackBridge`
+frames, and refuses to retry once a response has started or an unbuffered large
+upload cannot be replayed intact. `PeerLoopbackBridge` additionally absorbs
+transient router-tunnel disconnects and target-device offline `503` responses
+(`x-pycodex-peer-tunnel-error: unavailable` / offline tunnel errors before
+response start, replaying request bodies up to 4 MiB across bounded backoff
+while passing genuine upstream provider `503` responses straight through). In-process
 `POST api/reload` starts or replaces the direct listener (rotating its
-ephemeral certificate) on existing outer shells without restarting the server
-process.
+ephemeral certificate) on existing outer shells and rebuilds `RouterClient` from
+freshly imported code on owned servers without restarting the server
+process. Trusted `pycodex.agent_access` requests cover read-only discovery
+(`GET /api/workspaces`, `GET /api/sessions`, `GET /api/session`, `GET /api/help`,
+`GET /api/peer-nodes`, `GET /api/peer-nodes/{id}/profiles`), message submission
+(`POST /api/session/message`), and profile-aware session creation/cleanup
+(`POST /api/sessions`, `DELETE /api/sessions/{id}`).
 
 CLI workspace servers launched with `--listen-to` persist a per-workspace-config
 node identity key in `<codex-home>/router-nodes/<sha256>.key` (`0600`) so the

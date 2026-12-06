@@ -103,6 +103,7 @@ def test_reload_restarts_app_and_restores_sessions_from_disk(reload_setup, no_mo
         assert browser.post("/login", json={"password": "admin-password"}).status_code == 200
         assert browser.get(prefix + "/api/share").json()["enabled"] is False
         sessions = browser.get(prefix + "/api/sessions").json()["sessions"]
+        assert sessions[0]["id"] == first_id
         assert [session["title"] for session in sessions][1] == "Second"
         restored = browser.get(
             prefix + "/api/session?session_id=" + sessions[0]["id"]

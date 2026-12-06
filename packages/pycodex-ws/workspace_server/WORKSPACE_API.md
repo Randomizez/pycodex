@@ -103,10 +103,13 @@ Each session list entry includes its effective `profile` name or `null`.
 When connected to `pycodex-router` (browser requests without `pycodex.agent_access`),
 `GET api/sessions` returns the local catalog immediately with `router_connected: true`
 (no router RPC) and surfaces `local_profile_error` instead of failing HTTP 400 when
-local configuration cannot be loaded; `GET api/peer-nodes` returns
-`{peer_nodes: [{id, name, alias}]}` in router alias order, and
-`GET api/peer-nodes/{node_id}/profiles` returns `{profiles, default_profile}` for that
-online peer node.
+local configuration cannot be loaded; `GET api/peer-nodes` returns `{peer_nodes: [{id, name, alias, route?}]}` in router
+alias order (`route` reports `{mode: "direct"}` or `{mode: "relay", reason}` once
+probed), and `GET api/peer-nodes/{node_id}/profiles` returns
+`{profiles, default_profile}` for that online peer node. Trusted
+`pycodex.agent_access` callers can also query `GET api/peer-nodes*`, create
+profile-selected sessions with `POST api/sessions`, and close non-last tabs with
+`DELETE api/sessions/{session_id}`.
 
 `POST api/sessions` accepts `{title?, prompt?, profile?, name?, trigger?}`. Title and
 prompt are strings and default to empty. Profile is a string name (local profile name, or
@@ -122,9 +125,9 @@ a turn or creating a rollout file, leaving the new session idle until a real tur
 The response contains `ok`, `session_id`, `sessions`, and `snapshot`, plus the
 submission receipt when a prompt was supplied.
 
-The saved tab stores the selected name, including an explicit `null` for the
-base configuration. Restart resolves that name against the current config,
-even when the launch default changed. Older tabs without a profile use the
+The saved tab stores its `id` and selected `profile` name, including an explicit `null` for the
+base configuration. Restart preserves the tab's `session_id` and resolves that profile name against the current config,
+even when the launch default changed. Older tabs without an `id` or `profile` allocate a new tab ID and use the
 launch default. A missing saved profile fails restoration. Existing sessions
 keep their configuration; this API does not switch profiles in a running tab.
 
