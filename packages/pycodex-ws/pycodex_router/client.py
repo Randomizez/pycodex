@@ -160,27 +160,103 @@ async def peer_list_nodes(client):
     raise OSError("peer tunnel error (ConnectionClosed)")
 
 
-async def _relay_client_http(ch, receive, send, buffered_first=None, send_disconnect=False):
-    request_done = False
-    response_started = False
-    response_done = False
-    disconnected = False
+_MAX_RETRY_BUFFER_BYTES = 4 * 1024 * 1024
+
+
+class _RelayState:
+    def __init__(self, record_buffer=False):
+        self.record_buffer = record_buffer
+        self.buffered_chunks = []
+        self.buffered_bytes = 0
+        self.unreplayable = False
+        self.request_done = False
+        self.response_started = False
+        self.response_done = False
+        self.disconnected = False
+
+    def record_chunk(self, message):
+        if not self.record_buffer or self.unreplayable or self.response_started:
+            return
+        body = message.get("body", b"")
+        size = len(body) if isinstance(body, (bytes, bytearray)) else 0
+        if self.buffered_bytes + size > _MAX_RETRY_BUFFER_BYTES:
+            self.unreplayable = True
+            self.buffered_chunks = []
+            self.buffered_bytes = 0
+            return
+        self.buffered_chunks.append(message)
+        self.buffered_bytes += size
+
+    def mark_response_started(self):
+        self.response_started = True
+        self.buffered_chunks = []
+        self.buffered_bytes = 0
+
+    @property
+    def can_retry(self):
+        return (
+            not self.response_started
+            and not self.unreplayable
+            and not self.disconnected
+        )
+
+    @property
+    def reusable(self):
+        return self.request_done and self.response_done and not self.disconnected
+
+
+class _BufferedReceive:
+    def __init__(self, receive):
+        self._receive = receive
+        self._pending = None
+        self._task = None
+
+    async def __call__(self):
+        if self._pending is not None:
+            msg = self._pending
+            self._pending = None
+            return msg
+        if self._task is None:
+            self._task = asyncio.create_task(self._receive())
+        task = self._task
+        try:
+            msg = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                self._task = None
+                if not task.cancelled() and task.exception() is None:
+                    self._pending = task.result()
+            raise
+        self._task = None
+        return msg
+
+    async def close(self):
+        task = self._task
+        self._task = None
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def _relay_client_http(ch, receive, send, state=None, send_disconnect=False):
+    if state is None:
+        state = _RelayState()
+    state.request_done = False
+    replay = list(state.buffered_chunks)
+    if not state.record_buffer:
+        state.buffered_chunks = []
+        state.buffered_bytes = 0
 
     async def requests():
-        nonlocal buffered_first, request_done, disconnected
-        if buffered_first is None:
-            buffered_first = await receive()
-        first_msg = buffered_first
-        if first_msg["type"] == "http.disconnect":
-            disconnected = True
-            return
-        await send_event(ch.send, first_msg)
-        if not first_msg.get("more_body", False):
-            request_done = True
+        for msg in replay:
+            await send_event(ch.send, msg)
+            if not msg.get("more_body", False):
+                state.request_done = True
         while True:
             message = await receive()
             if message["type"] == "http.disconnect":
-                disconnected = True
+                state.disconnected = True
                 if send_disconnect:
                     try:
                         await ch.send(encode({"type": "http.disconnect"}))
@@ -189,21 +265,21 @@ async def _relay_client_http(ch, receive, send, buffered_first=None, send_discon
                     except Exception:
                         pass
                 return
-            if not request_done:
+            if not state.request_done:
+                state.record_chunk(message)
                 await send_event(ch.send, message)
                 if not message.get("more_body", False):
-                    request_done = True
+                    state.request_done = True
 
     async def responses():
-        nonlocal response_started, response_done
         while True:
             event = decode(await ch.recv())
             if event.get("type") not in {"http.response.start", "http.response.body"}:
                 raise ValueError("invalid peer response event")
-            response_started = True
+            state.mark_response_started()
             await send(event)
             if event["type"] == "http.response.body" and not event.get("more_body", False):
-                response_done = True
+                state.response_done = True
                 return
 
     tasks = [asyncio.create_task(requests()), asyncio.create_task(responses())]
@@ -215,51 +291,59 @@ async def _relay_client_http(ch, receive, send, buffered_first=None, send_discon
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-    return buffered_first, response_started, (request_done and response_done and not disconnected)
+    return state.reusable
 
 
 async def peer_forward(client, target_node_id, scope, receive, send):
     if client is None or not client.connected:
         raise OSError("router tunnel is not connected")
-    if await direct_peer_forward(client, target_node_id, scope, receive, send):
-        return
-    buffered_first = None
-    for allow_pooled in (True, False):
-        ch = None
-        reused = False
-        reusable = False
-        response_started = False
-        try:
-            ch, reused = await _acquire_peer_channel(client, allow_pooled=allow_pooled)
-            await ch.send(
-                encode(
-                    {
-                        "type": "open",
-                        "identity_key": client._identity_key,
-                        "target": target_node_id,
-                        "scope": scope,
-                    }
-                )
-            )
-            buffered_first, response_started, reusable = await _relay_client_http(
-                ch, receive, send, buffered_first=buffered_first
-            )
+    recv = _BufferedReceive(receive)
+    try:
+        if await direct_peer_forward(client, target_node_id, scope, recv, send):
             return
-        except ConnectionClosed as exc:
-            if reused and not response_started and (
-                buffered_first is None or not buffered_first.get("more_body", False)
-            ):
-                continue
-            raise OSError(
-                "peer tunnel error ({0})".format(type(exc).__name__)
-            ) from exc
-        except (InvalidHandshake, asyncio.TimeoutError) as exc:
-            raise OSError(
-                "peer tunnel error ({0})".format(type(exc).__name__)
-            ) from exc
-        finally:
-            if ch is not None:
-                await _release_peer_channel(client, ch, reusable)
+        state = _RelayState(record_buffer=True)
+        for allow_pooled in (True, False):
+            state.record_buffer = allow_pooled
+            ch = None
+            reused = False
+            reusable = False
+            open_sent = False
+            try:
+                ch, reused = await _acquire_peer_channel(client, allow_pooled=allow_pooled)
+                open_sent = True
+                await ch.send(
+                    encode(
+                        {
+                            "type": "open",
+                            "identity_key": client._identity_key,
+                            "target": target_node_id,
+                            "scope": scope,
+                        }
+                    )
+                )
+                reusable = await _relay_client_http(ch, recv, send, state=state)
+                return
+            except ConnectionClosed as exc:
+                if reused and state.can_retry:
+                    continue
+                err = OSError(
+                    "peer tunnel error ({0})".format(type(exc).__name__)
+                )
+                if open_sent:
+                    err.committed = True
+                raise err from exc
+            except (InvalidHandshake, asyncio.TimeoutError) as exc:
+                err = OSError(
+                    "peer tunnel error ({0})".format(type(exc).__name__)
+                )
+                if open_sent:
+                    err.committed = True
+                raise err from exc
+            finally:
+                if ch is not None:
+                    await _release_peer_channel(client, ch, reusable)
+    finally:
+        await recv.close()
 
 
 async def peer_http_request(

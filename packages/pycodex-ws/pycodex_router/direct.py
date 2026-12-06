@@ -696,7 +696,7 @@ async def direct_peer_forward(client, target_node_id, scope, receive, send):
             if decode(await asyncio.wait_for(ch.recv(), 2.0)).get("type") != "open.ack":
                 raise ValueError("direct peer rejected opening")
             committed = True
-            _buf, _started, reusable = await _relay_client_http(ch, receive, send, send_disconnect=True)
+            reusable = await _relay_client_http(ch, receive, send, send_disconnect=True)
             return True
         except asyncio.CancelledError:
             raise
@@ -706,7 +706,9 @@ async def direct_peer_forward(client, target_node_id, scope, receive, send):
                     continue
                 await rt.invalidate(target_node_id)
                 return False
-            raise OSError("peer tunnel error ({0})".format(type(exc).__name__)) from exc
+            err = OSError("peer tunnel error ({0})".format(type(exc).__name__))
+            err.committed = True
+            raise err from exc
         finally:
             if ch is not None:
                 await rt.release(target_node_id, ch, exp, committed and reusable)

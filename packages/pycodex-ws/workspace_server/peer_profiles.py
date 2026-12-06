@@ -9,6 +9,7 @@ Nodes verified by the same `pycodex-router` mutually trust each other.
 """
 
 import asyncio
+from collections import deque
 import copy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -414,6 +415,109 @@ def _parse_bridge_path(raw_path: str) -> "typing.Tuple[str, str, str]":
             return node_id, "named/" + prof_name, (slash + tail) if slash else ""
     raise ValueError("invalid peer profile selector")
 
+def _make_bridge_receive(receive, bridge_loop, router_loop, on_disconnect=None):
+    pending_msgs = deque()
+    active_waiter = [None]
+    active_task = [None]
+    in_flight = [0]
+
+    def _safe_router_call(fn, *args):
+        try:
+            router_loop.call_soon_threadsafe(fn, *args)
+        except RuntimeError:
+            pass
+
+    def _schedule_bridge_recv():
+        in_flight[0] += 1
+
+        async def _run():
+            msg = await receive()
+            if msg.get("type") == "http.disconnect" and on_disconnect is not None:
+                on_disconnect()
+            return msg
+
+        def _on_task_done(task):
+            if task.cancelled():
+                _safe_router_call(_on_recv_cancelled)
+                return
+            exc = task.exception()
+            if exc is not None:
+                _safe_router_call(_on_recv_done, exc, None)
+            else:
+                _safe_router_call(_on_recv_done, None, task.result())
+
+        def _start():
+            t = bridge_loop.create_task(_run())
+            active_task[0] = t
+            t.add_done_callback(_on_task_done)
+
+        try:
+            bridge_loop.call_soon_threadsafe(_start)
+        except RuntimeError as exc:
+            in_flight[0] -= 1
+            waiter = active_waiter[0]
+            if waiter is not None and not waiter.done():
+                active_waiter[0] = None
+                waiter.set_exception(exc)
+
+    def _on_recv_cancelled():
+        in_flight[0] -= 1
+        waiter = active_waiter[0]
+        if waiter is not None and not waiter.done() and in_flight[0] == 0:
+            _schedule_bridge_recv()
+
+    def _on_recv_done(exc, msg):
+        in_flight[0] -= 1
+        waiter = active_waiter[0]
+        if exc is not None:
+            if waiter is not None and not waiter.done():
+                active_waiter[0] = None
+                waiter.set_exception(exc)
+            return
+        if waiter is not None and not waiter.done():
+            active_waiter[0] = None
+            waiter.set_result(msg)
+        else:
+            pending_msgs.append(msg)
+
+    async def bridge_receive():
+        if pending_msgs:
+            return pending_msgs.popleft()
+        waiter = router_loop.create_future()
+        active_waiter[0] = waiter
+        if in_flight[0] == 0:
+            _schedule_bridge_recv()
+        try:
+            return await waiter
+        except asyncio.CancelledError:
+            if active_waiter[0] is waiter:
+                active_waiter[0] = None
+            if (
+                waiter.done()
+                and not waiter.cancelled()
+                and waiter.exception() is None
+            ):
+                pending_msgs.appendleft(waiter.result())
+            try:
+                bridge_loop.call_soon_threadsafe(
+                    lambda: active_task[0].cancel()
+                    if active_task[0] is not None and not active_task[0].done()
+                    else None
+                )
+            except RuntimeError:
+                pass
+            raise
+
+    async def cleanup_on_bridge():
+        task = active_task[0]
+        active_task[0] = None
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    return bridge_receive, cleanup_on_bridge
+
 
 class PeerLoopbackBridge:
     """Lazy 127.0.0.1 raw-ASGI server forwarding local client HTTP calls to `/api/peer-proxy`."""
@@ -583,17 +687,13 @@ class PeerLoopbackBridge:
         started = False
         disconnected = False
 
-        async def bridge_receive():
+        def _mark_disconnected():
             nonlocal disconnected
-            conc = asyncio.run_coroutine_threadsafe(receive(), bridge_loop)
-            try:
-                msg = await asyncio.wrap_future(conc)
-            except asyncio.CancelledError:
-                conc.cancel()
-                raise
-            if msg.get("type") == "http.disconnect":
-                disconnected = True
-            return msg
+            disconnected = True
+
+        bridge_receive, cleanup_bridge_receive = _make_bridge_receive(
+            receive, bridge_loop, router_loop, _mark_disconnected
+        )
 
         async def bridge_send(event):
             nonlocal started
@@ -633,6 +733,8 @@ class PeerLoopbackBridge:
         except Exception as exc:
             if not started and not disconnected:
                 await _send_json_asgi(send, 503, {"error": {"message": str(exc)}})
+        finally:
+            await cleanup_bridge_receive()
 
 
 def _apply_local_permissions(

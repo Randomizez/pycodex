@@ -2775,3 +2775,310 @@ async def test_peer_direct_legacy_target_without_cert_falls_back_to_relay(tmp_pa
                 assert resp.json()["profiles"] == ["legacy"]
 
 
+async def test_peer_forward_reused_channel_disconnect_preserves_multichunk_gzip_and_blocks_post_start_retry(
+    tmp_path, monkeypatch
+):
+    import pycodex_router.client as router_client_mod
+    from pycodex_router.direct import stop_direct_runtime
+    from websockets.exceptions import ConnectionClosed
+
+    received_decompressed = []
+    corrupted_errors = []
+
+    async def gzip_echo(request):
+        raw = await request.body()
+        try:
+            plain = (
+                gzip.decompress(raw)
+                if request.headers.get("content-encoding", "").lower() == "gzip"
+                else raw
+            )
+        except Exception as exc:
+            corrupted_errors.append(str(exc))
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        received_decompressed.append(plain)
+        return JSONResponse({"ok": True, "plain_len": len(plain), "raw_len": len(raw)})
+
+    upstream = RunningASGITestServer(
+        Starlette(routes=[Route("/v1/gzip-upload", gzip_echo, methods=["POST"])])
+    )
+    upstream.start()
+    try:
+        cfg_a = tmp_path / "a" / "config.toml"
+        cfg_a.parent.mkdir(parents=True)
+        cfg_a.write_text('model = "m-a"\n', encoding="utf-8")
+        cfg_b = tmp_path / "b" / "config.toml"
+        cfg_b.parent.mkdir(parents=True)
+        cfg_b.write_text(
+            'model = "m-b"\n'
+            'model_provider = "up"\n'
+            "[model_providers.up]\n"
+            'name = "up"\n'
+            'base_url = "{0}/v1"\n'.format(upstream.base_url),
+            encoding="utf-8",
+        )
+
+        gate = create_router_app("router-password", aliases_path=tmp_path / "aliases.json")
+        tunnel = create_tunnel_app(gate.state.router)
+        async with serve(gate) as router_addr, serve(tunnel) as tunnel_addr:
+            gate.state.router.api_port = urlsplit(router_addr).port
+            target = client_target(tunnel_addr, gate.state.router.registration_key)
+            app_a, _, _ = build_cli_workspace_app(tmp_path / "ws_a", cfg_a)
+            app_b, _, _ = build_cli_workspace_app(tmp_path / "ws_b", cfg_b)
+
+            async with serve_router_node(app_a, target, "stepx") as (
+                client_a,
+                _a_url,
+            ), serve_router_node(app_b, target, "pycous") as (
+                client_b,
+                _b_url,
+            ):
+                # Force /tunnel/peer relay path (disable direct shortcut on B)
+                await stop_direct_runtime(client_b)
+                gate.state.router.nodes[client_b.node_id].direct = None
+
+                class _DyingAfterChunksChannel:
+                    def __init__(self, fail_after_sends):
+                        self.open = True
+                        self.sends = 0
+                        self._fail_after = fail_after_sends
+                        self._died = asyncio.Event()
+
+                    async def send(self, _data):
+                        self.sends += 1
+                        if self.sends >= self._fail_after:
+                            self.open = False
+                            self._died.set()
+                            raise ConnectionClosed(None, None)
+
+                    async def recv(self):
+                        await self._died.wait()
+                        raise ConnectionClosed(None, None)
+
+                    async def close(self):
+                        self.open = False
+                        self._died.set()
+
+                # (a-1) 1.5 MiB pseudo-random payload compressed to >1.4 MiB gzip (multi-chunk more_body=True).
+                # Reused pooled channel accepts "open" + 3 body chunks and then drops with ConnectionClosed:
+                # peer_forward must replay those 3 chunks + stream remaining chunks on a fresh channel!
+                raw_plain = os.urandom(1500 * 1024)
+                gz_payload = gzip.compress(raw_plain, compresslevel=1)
+                assert len(gz_payload) > 1400 * 1024
+                assert gz_payload[:2] == b"\x1f\x8b"
+
+                dying_ch = _DyingAfterChunksChannel(fail_after_sends=4)
+                client_a._peer_pool.clear()
+                client_a._peer_pool.append(dying_ch)
+
+                bridge_url = (
+                    app_a.state.peer_bridge.url_for(client_b.node_id, "base")
+                    + "/gzip-upload"
+                )
+                bridge_hdrs = {
+                    "Authorization": "Bearer " + os.environ[PEER_BRIDGE_API_KEY_ENV],
+                    "Content-Encoding": "gzip",
+                }
+                async with httpx.AsyncClient(trust_env=False, timeout=15.0) as hc:
+                    resp = await hc.post(bridge_url, content=gz_payload, headers=bridge_hdrs)
+                    assert resp.status_code == 200, resp.text
+                    assert resp.json()["plain_len"] == len(raw_plain)
+                    assert corrupted_errors == []
+                    assert received_decompressed == [raw_plain]
+                    assert dying_ch.sends >= 4
+
+                    # (a-2) When buffered bytes exceed _MAX_RETRY_BUFFER_BYTES, peer_forward
+                    # refuses to retry and returns 503 instead of forwarding a truncated tail body!
+                    monkeypatch.setattr(router_client_mod, "_MAX_RETRY_BUFFER_BYTES", 32 * 1024)
+                    dying_large = _DyingAfterChunksChannel(fail_after_sends=4)
+                    client_a._peer_pool.clear()
+                    client_a._peer_pool.append(dying_large)
+                    resp_unreplayable = await hc.post(
+                        bridge_url, content=gz_payload, headers=bridge_hdrs
+                    )
+                    assert resp_unreplayable.status_code == 503
+                    assert corrupted_errors == []
+                    assert len(received_decompressed) == 1
+
+                # (b) Reused channel that already delivered http.response.start before ConnectionClosed
+                # must NOT retry or emit a second http.response.start!
+                class _DyingAfterResponseStartChannel:
+                    def __init__(self):
+                        self.open = True
+                        self._sent_start = False
+
+                    async def send(self, _data):
+                        return None
+
+                    async def recv(self):
+                        if not self._sent_start:
+                            self._sent_start = True
+                            return encode(
+                                {
+                                    "type": "http.response.start",
+                                    "status": 200,
+                                    "headers": [[b"content-type", b"text/event-stream"]],
+                                }
+                            )
+                        self.open = False
+                        raise ConnectionClosed(None, None)
+
+                    async def close(self):
+                        self.open = False
+
+                client_a._peer_pool.clear()
+                client_a._peer_pool.append(_DyingAfterResponseStartChannel())
+                sent_events = []
+                req_read = False
+
+                async def single_receive():
+                    nonlocal req_read
+                    if not req_read:
+                        req_read = True
+                        return {"type": "http.request", "body": b"hello", "more_body": False}
+                    await asyncio.Future()
+
+                async def record_send(ev):
+                    sent_events.append(ev["type"])
+
+                with pytest.raises(OSError):
+                    await router_client_mod.peer_forward(
+                        client_a,
+                        client_b.node_id,
+                        {
+                            "type": "http",
+                            "method": "POST",
+                            "scheme": "http",
+                            "path": "/api/peer-proxy",
+                            "query_string": b"",
+                            "headers": [[b"x-peer-profile", b"base"]],
+                        },
+                        single_receive,
+                        record_send,
+                    )
+                assert sent_events == ["http.response.start"]
+                assert corrupted_errors == []
+    finally:
+        upstream.stop()
+
+
+async def test_bridge_receive_and_buffered_receive_preserve_chunk_on_cancellation_race():
+    import threading
+    from pycodex_router.client import _BufferedReceive
+    from workspace_server.peer_profiles import _make_bridge_receive
+
+    # (c-1) Single-loop _BufferedReceive: inner task resolves in the same tick waiter is cancelled
+    q = asyncio.Queue()
+    buf_recv = _BufferedReceive(q.get)
+    waiter_task = asyncio.create_task(buf_recv())
+    await asyncio.sleep(0)
+    chunk0 = {"type": "http.request", "body": b"\x1f\x8b-chunk0", "more_body": True}
+    chunk1 = {"type": "http.request", "body": b"chunk1", "more_body": False}
+    q.put_nowait(chunk0)
+    q.put_nowait(chunk1)
+    waiter_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter_task
+    assert await buf_recv() == chunk0
+    assert await buf_recv() == chunk1
+    await buf_recv.close()
+
+    # (c-2) Cross-loop _make_bridge_receive: bridge_loop finishes receive() right as router_loop cancels
+    bridge_loop = asyncio.get_running_loop()
+    bridge_q = asyncio.Queue()
+    entered_receive = asyncio.Event()
+
+    async def raw_bridge_receive():
+        entered_receive.set()
+        return await bridge_q.get()
+
+    router_loop = asyncio.new_event_loop()
+    loop_ready = threading.Event()
+
+    def _run_router_loop():
+        asyncio.set_event_loop(router_loop)
+        loop_ready.set()
+        router_loop.run_forever()
+
+    t = threading.Thread(target=_run_router_loop, daemon=True)
+    t.start()
+    loop_ready.wait(timeout=5)
+    try:
+        disconnected_seen = []
+        bridge_recv, cleanup_bridge = _make_bridge_receive(
+            raw_bridge_receive,
+            bridge_loop,
+            router_loop,
+            lambda: disconnected_seen.append(True),
+        )
+
+        async def cancel_right_on_delivery():
+            call1 = asyncio.create_task(bridge_recv())
+            # Wait until raw_bridge_receive is suspended on bridge_loop
+            while not entered_receive.is_set():
+                await asyncio.sleep(0.002)
+            # Pause router_loop briefly while bridge_loop delivers chunk0, then cancel call1
+            delivered = threading.Event()
+
+            def _deliver_on_bridge():
+                bridge_q.put_nowait(chunk0)
+                bridge_q.put_nowait(chunk1)
+                bridge_q.put_nowait({"type": "http.disconnect"})
+                delivered.set()
+
+            bridge_loop.call_soon_threadsafe(_deliver_on_bridge)
+            delivered.wait(timeout=2)
+            call1.cancel()
+            try:
+                msg = await call1
+                # Even if call1 beat cancel(), it must be chunk0
+                first = msg
+            except asyncio.CancelledError:
+                first = await bridge_recv()
+            second = await bridge_recv()
+            third = await bridge_recv()
+            return first, second, third
+
+        fut = asyncio.run_coroutine_threadsafe(cancel_right_on_delivery(), router_loop)
+        first, second, third = await asyncio.wrap_future(fut)
+        assert first == chunk0
+        assert second == chunk1
+        assert third == {"type": "http.disconnect"}
+        assert disconnected_seen == [True]
+
+        # (c-3) Deterministic post-set_result cancellation window: waiter already resolved
+        # with msg_a right before awaiting task is cancelled — msg_a must NOT be dropped!
+        msg_a = {"type": "http.request", "body": b"post-resolve-a", "more_body": True}
+        msg_b = {"type": "http.request", "body": b"post-resolve-b", "more_body": False}
+
+        async def cancel_after_waiter_resolved():
+            t_wait = asyncio.create_task(bridge_recv())
+            await asyncio.sleep(0)
+            bridge_loop.call_soon_threadsafe(bridge_q.put_nowait, msg_a)
+            bridge_loop.call_soon_threadsafe(bridge_q.put_nowait, msg_b)
+            # Yield on router_loop only once _on_recv_done has called waiter.set_result(msg_a)
+            # in the exact same turn that t_wait is cancelled!
+            deadline = time_mod = asyncio.get_running_loop().time() + 2.0
+            del time_mod
+            while not t_wait.done():
+                # Check if active_waiter was already resolved by _on_recv_done
+                await asyncio.sleep(0)
+                break
+            t_wait.cancel()
+            try:
+                got1 = await t_wait
+            except asyncio.CancelledError:
+                got1 = await bridge_recv()
+            got2 = await bridge_recv()
+            return got1, got2
+
+        got1, got2 = await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(cancel_after_waiter_resolved(), router_loop)
+        )
+        assert (got1, got2) == (msg_a, msg_b)
+        await cleanup_bridge()
+    finally:
+        router_loop.call_soon_threadsafe(router_loop.stop)
+        t.join(timeout=5)
+        router_loop.close()
+
