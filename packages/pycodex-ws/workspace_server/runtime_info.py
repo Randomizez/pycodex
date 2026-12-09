@@ -91,12 +91,16 @@ def agent_help_text(
             lines.append("Router: R={0}; device=/n/{1}".format(url, router.node_id))
             if agent_header_path is not None:
                 lines.append(
-                    "G=L/router; GET G{0}/api/workspaces -> workspaces[].url; B=G+url (same header).".format(
+                    "G=L/router; GET G{0}/api/workspaces -> workspaces[].url; B=G+url (same header). "
+                    "Add ?include_sessions=1 for lightweight workspaces[].sessions.".format(
                         urlsplit(url).path
                     )
                 )
             else:
-                lines.append("GET R/api/workspaces -> workspaces[].url; resolve against R to get B.")
+                lines.append(
+                    "GET R/api/workspaces -> workspaces[].url; resolve against R to get B. "
+                    "Add ?include_sessions=1 for lightweight workspaces[].sessions."
+                )
         lines.append(
             "GET B/api/peer-nodes -> peer_nodes[].id/route; "
             "GET B/api/peer-nodes/<id>/profiles -> peer profiles."
@@ -110,7 +114,7 @@ def agent_help_text(
             {"profile": "<profile>", "title": "<title>", "name": sender_name},
             ensure_ascii=False,
         )
-        + " -> session_id (DELETE B/api/sessions/<id> closes a non-last tab)",
+        + " -> session_id (optional model, reasoning_effort, extra_contextual_user_messages: str or [str], injected dynamically on every turn; DELETE B/api/sessions/<id> closes a non-last tab)",
         "Set name to your username on each message. Use your session title by default, "
         "or choose a short name if untitled. Start prompt with the message itself.",
         "POST B/api/session/message "
@@ -122,7 +126,8 @@ def agent_help_text(
         "If the recipient needs a reply address, include it at the end of the message.",
         "Use plain messages (steer) by default. Add /queue only for an independent follow-up task "
         "that should wait for current work to finish.",
-        "GET B/api/session?session_id=<target> -> snapshot.turns; match submission_id for status/response/error.",
+        "GET B/api/session?session_id=<target> -> snapshot.turns, snapshot.extra_contextual_user_messages; match submission_id for status/response/error.",
+        'POST B/api/sessions/<target>/read {"final_id": "<last_final_id>"} marks a reply read.',
         "Read each message's author from snapshot.turns[].messages[].name.",
     ]
     return "\n".join(lines) + "\n"

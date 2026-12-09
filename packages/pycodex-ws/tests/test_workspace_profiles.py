@@ -853,3 +853,101 @@ def test_pyagy_harness_profile_web_end_to_end_and_optional_context(tmp_path, mon
             assert browser2.get(bg_url).json()["background_work"] == []
     finally:
         downstream.stop()
+
+
+def test_create_session_model_and_reasoning_effort_on_pyagy_profile(tmp_path, monkeypatch):
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_dir))
+    monkeypatch.setenv("PYAGY_WS_TEST_KEY", "fake-gemini-key")
+
+    captured = []
+
+    async def generate(request):
+        captured.append({
+            "path": request.url.path,
+            "body": json.loads(await request.body()),
+        })
+        sse_payload = {
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "agy-override-ok"}]},
+                "finishReason": "STOP",
+            }],
+            "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 10, "totalTokenCount": 60},
+        }
+
+        async def events():
+            yield "data: " + json.dumps(sse_payload) + "\n\n"
+
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    downstream = RunningASGITestServer(Starlette(routes=[
+        Route("/v1beta/models/{model_path:path}", generate, methods=["POST"]),
+    ]))
+    downstream.start()
+    try:
+        config_path = codex_dir / "config.toml"
+        config_path.write_text(
+            'model = "base-codex"\n'
+            'model_provider = "gpool"\n'
+            '[model_providers.gpool]\n'
+            'base_url = "{}/v1beta"\n'
+            'env_key = "PYAGY_WS_TEST_KEY"\n'.format(downstream.base_url),
+            encoding="utf-8",
+        )
+        (codex_dir / "agy-prof.config.toml").write_text(
+            'model = "gemini-4-carbon-high"\n'
+            'model_provider = "gpool"\n'
+            'compat_api = "gemini"\n'
+            'harness = "pyagy"\n'
+            'model_reasoning_effort = "high"\n',
+            encoding="utf-8",
+        )
+        definition = WorkspaceDefinition("on", tmp_path / "state", work_dir, False)
+        args = build_parser().parse_args(["--config", str(config_path)])
+        entry = app_module._build_workspace_entry(definition, args)
+        app = create_multi_workspace_app(WorkspaceRegistry([entry]))
+
+        with TestClient(app) as client:
+            before_sessions = client.get("/w/on/api/sessions").json()["sessions"]
+            # Unsupported pyagy reasoning_effort returns 400 and leaves NO dirty session tab.
+            bad = client.post(
+                "/w/on/api/sessions",
+                json={"profile": "agy-prof", "reasoning_effort": "turbo"},
+            )
+            assert bad.status_code == 400
+            assert "unsupported reasoning effort" in bad.json()["detail"]
+            assert client.get("/w/on/api/sessions").json()["sessions"] == before_sessions
+            assert len(entry.manager._state_store.load_tabs()) == len(before_sessions)
+
+            # Valid model & reasoning_effort apply before the initial prompt turn.
+            ok = client.post(
+                "/w/on/api/sessions",
+                json={
+                    "profile": "agy-prof",
+                    "title": "AGY Override",
+                    "model": "gemini-3.8-flash-medium",
+                    "reasoning_effort": "low",
+                    "prompt": "Hello overridden AGY",
+                },
+            )
+            assert ok.status_code == 200, ok.text
+            agy_sid = ok.json()["session_id"]
+            assert ok.json()["snapshot"]["model"] == "gemini-3.8-flash-medium:low"
+            wait_snapshot(
+                client,
+                lambda s: s["turns"] and s["turns"][-1]["response"] == "agy-override-ok",
+                f"/w/on/api/session?session_id={agy_sid}",
+            )
+            assert captured
+            assert "gemini-3.8-flash" in captured[-1]["path"]
+            assert captured[-1]["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"
+            state = client.get(f"/w/on/api/sessions/{agy_sid}/state").json()["state"]
+            assert state["model"] == {
+                "name": "gemini-3.8-flash-medium",
+                "reasoning_effort": "low",
+            }
+    finally:
+        downstream.stop()

@@ -594,3 +594,35 @@ async def test_bash_one_liner_streams_large_output_and_stops_on_rejected_post(
                 process.terminate()
                 await process.wait()
             await web.delete(base + "/api/sessions/" + session_id)
+
+
+@pytest.mark.asyncio
+async def test_external_call_fallback_does_not_leak_tab_extra_context(make_workspace):
+    app, _, manager = make_workspace(
+        [ModelResponse([AssistantMessage("done")])],
+        enable_board=True,
+    )
+    manager.peer_config = None
+    async with AsyncExitStack() as stack:
+        web = await stack.enter_async_context(httpx.AsyncClient(trust_env=False))
+        base = await stack.enter_async_context(serve(app))
+        await web.post(base + "/login", json={"password": "owner-password"})
+        original_sid = (await web.get(base + "/api/sessions")).json()["sessions"][0]["id"]
+        created = await web.post(
+            base + "/api/sessions",
+            json={"title": "Private Role", "extra_contextual_user_messages": ["tab-private-secret"]},
+        )
+        assert created.status_code == 200
+        custom_sid = created.json()["session_id"]
+        # Close the original tab so tab 0 is now the session with private per-session extra context.
+        assert (await web.delete(base + "/api/sessions/" + original_sid)).status_code == 200
+        assert (await web.get(base + "/api/sessions")).json()["sessions"][0]["id"] == custom_sid
+
+        ext_resp = await web.post(base + "/api/external-call-sessions", json={})
+        assert ext_resp.status_code == 200
+        ext_sid = ext_resp.json()["binding"]["session_id"]
+        ext_extras = manager.get(ext_sid).snapshot()["extra_contextual_user_messages"]
+        assert "tab-private-secret" not in ext_extras
+        assert any("Canvas file:" in item for item in ext_extras)
+        assert any("<external_call_context>" in item for item in ext_extras)
+        assert (await web.delete(base + "/api/sessions/" + ext_sid)).status_code == 200

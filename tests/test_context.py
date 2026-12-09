@@ -572,3 +572,48 @@ def test_context_manager_keeps_workspaces_within_same_turn(
     assert list(second_same_turn) == ["turn_id", "workspaces", "sandbox"]
     assert second_same_turn["workspaces"] == first["workspaces"]
     assert list(third_new_turn) == ["turn_id", "sandbox"]
+
+
+def test_context_manager_append_extra_contextual_user_messages(tmp_path) -> "None":
+    manager = ContextManager(
+        config=ContextConfig(
+            cwd=tmp_path,
+            include_environment_context=False,
+            include_permissions_instructions=False,
+            include_skills_instructions=False,
+            project_doc_max_bytes=0,
+            extra_contextual_user_messages=("workspace canvas",),
+        )
+    )
+    assert manager.extra_contextual_user_messages == ("workspace canvas",)
+
+    updated = manager.append_extra_contextual_user_messages("  session role  ")
+    assert updated == ("workspace canvas", "session role")
+    updated = manager.append_extra_contextual_user_messages(["", "   ", "extra note"])
+    assert updated == ("workspace canvas", "session role", "extra note")
+    assert manager.extra_contextual_user_messages == (
+        "workspace canvas",
+        "session role",
+        "extra note",
+    )
+    assert manager.config.extra_contextual_user_messages == (
+        "workspace canvas",
+        "session role",
+        "extra note",
+    )
+
+    prompt = manager.build_prompt([UserMessage(text="hello")], [], False)
+    user_context = [
+        item for item in prompt.input if isinstance(item, ContextMessage) and item.role == "user"
+    ]
+    assert len(user_context) == 1
+    assert [part["text"] for part in user_context[0].content_items] == [
+        "workspace canvas",
+        "session role",
+        "extra note",
+    ]
+    assert prompt.input[-1] == UserMessage(text="hello")
+
+    for invalid in (None, 123, b"bytes", {"a": 1}, ["ok", 42], ["ok", None]):
+        with pytest.raises(TypeError):
+            manager.append_extra_contextual_user_messages(invalid)

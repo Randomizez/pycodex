@@ -72,8 +72,14 @@ class ReloadableApp:
     async def current_app(self, scope, receive, send):
         await self.app(scope, receive, send)
 
-    def router_inventory(self):
-        return self.app.state.router_inventory()
+    def router_inventory(self, include_sessions=False):
+        callback = self.app.state.router_inventory
+        if include_sessions:
+            try:
+                return callback(include_sessions=True)
+            except TypeError:
+                return callback()
+        return callback()
 
     async def _start(self, app):
         for name, value in self.state.items():

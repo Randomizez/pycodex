@@ -761,9 +761,19 @@ returns up to 20 summaries sorted by latest user message (`last_user_at`, then t
 keeping the selected session in the last slot when needed and reporting overall
 `workspace_running`; without `session_id`, it selects the most recent session.
 `POST api/sessions` creates a session with optional string fields `title` and
-`prompt`, optional `profile` and `name`, and optional boolean `trigger`
-(default `true`); invalid field types or unknown fields return HTTP 422. Title and prompt default to an empty
-string; requests with no body still create an empty session. An omitted or null
+`prompt`, optional `profile` and `name`, optional boolean `trigger`
+(default `true`), optional single-token string/null `model` and
+`reasoning_effort` (applied before any initial `prompt` using the same
+validation and state semantics as `/model` and `/effort`, closing the session
+without leaving a dirty tab on failure), and optional `extra_contextual_user_messages` (a string,
+list of strings, or `null`); invalid field types or unknown fields return HTTP 422. Title and prompt default to an empty
+string; requests with no body still create an empty session. Nonempty
+`extra_contextual_user_messages` entries are appended after workspace defaults
+(such as Canvas), injected dynamically on every turn without writing into
+history/rollouts, exposed in `snapshot.extra_contextual_user_messages` and
+`state.extra_contextual_user_messages`, persisted in `.pycodex-ws.json` across
+restarts/reloads/degraded-session promotion, and immutable after the
+conversation starts. An omitted or null
 profile uses the launch `--profile`, then the current top-level config `profile`, then
 the base config. Unknown
 names fail before creating a session. The selected profile is passed to both
@@ -880,7 +890,22 @@ devices. Ambiguous prefixes do not resolve, and directory links use the full ID.
 Agent discovery lists verified online devices and their workspaces, including
 the caller's. It retains full-ID URLs because older clients'
 private API bridges only accept that format. Original clients can therefore
-connect without upgrading.
+connect without upgrading. Passing `?include_sessions=1` (also accepted as
+`true`/`yes`) on trusted `pycodex.agent_access` requests (including via
+`/router/api/workspaces?include_sessions=1`) additionally returns each online
+workspace's lightweight `sessions` summary list (`id`, `title`, `profile`,
+`running`, `unread`, `last_final_id`, `turn_count`, `spinner`, truncated
+`last_assistant`/`last_notice` previews, `last_message_at`, `last_user_at`,
+`context_remaining_percent`) when reported by the connected device; omitting
+`include_sessions` (and router-only browser requests, preserving the separate
+device password boundary) keeps the compact workspace-only response. The
+default zero-argument `app.state.router_inventory()` keeps returning the classic
+7-field inventory for older outer shells during in-place reloads (devices
+started on an older outer shell stay connected on 7-field inventory and enable
+inline session summaries after one process restart), while newer
+`ReloadableApp` + `RouterClient` instances explicitly opt into
+`include_sessions=True` and fall back cleanly if an older router rejects inline
+session summaries.
 
 Existing full-ID alias files are not rewritten. If a previous short-identity
 version saved 16-character alias keys, registration restores the matching full
@@ -930,7 +955,8 @@ freshly imported code on owned servers without restarting the server
 process. Trusted `pycodex.agent_access` requests cover read-only discovery
 (`GET /api/workspaces`, `GET /api/sessions`, `GET /api/session`, `GET /api/help`,
 `GET /api/peer-nodes`, `GET /api/peer-nodes/{id}/profiles`), message submission
-(`POST /api/session/message`), and profile-aware session creation/cleanup
+(`POST /api/session/message`), reply read acknowledgement
+(`POST /api/sessions/{id}/read`), and profile-aware session creation/cleanup
 (`POST /api/sessions`, `DELETE /api/sessions/{id}`).
 
 CLI workspace servers launched with `--listen-to` persist a per-workspace-config
@@ -1185,9 +1211,11 @@ the handler's cleanup before closing the socket.
 Router login and forwarding are unchanged.
 
 A separate red dot marks an unread final reply or failed turn, including results
-produced while background work remains active. A focused, visible page marks the
-selected session's latest reply or error as read only when that content enters
-the chat viewport. Partial text above an error cannot mark the error as read.
+produced while background work remains active. A focused, visible page (or
+explicit user interaction in the visible chat such as wheel/touch scrolling,
+clicking or typing) marks the selected session's latest reply or
+error as read once its rendered content enters or has been scrolled past in the
+chat viewport. Partial text above an error cannot mark the error as read.
 Hidden pages, the mobile Canvas pane and scrolling above the result keep it unread.
 Unread state is kept in workspace server memory and shared by all clients, the
 workspace list and the router. Refreshing a page preserves it; restarting the

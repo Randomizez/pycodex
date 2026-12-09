@@ -5,7 +5,7 @@ import json
 import secrets
 import socket
 import typing
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
@@ -159,7 +159,8 @@ def _render_login_shell(title: str, hostname: str, address: str) -> str:
       });
       if (response.ok) {
         const result = await response.json();
-        window.location.href = result.redirect;
+        const hash = result.redirect.includes("#") ? "" : window.location.hash;
+        window.location.href = result.redirect + hash;
         return;
       }
       statusEl.textContent = response.status === 403
@@ -289,12 +290,16 @@ def install_auth(
         target = None
         if sharing is not None:
             relative = destination[len(root):] if destination.startswith(root + "/") else ""
-            target = sharing.workspace(relative)
+            parsed_relative = urlsplit(relative)
+            target = sharing.workspace(parsed_relative.path)
             if accepted_token is None and target is not None:
                 grant = await run_in_threadpool(sharing.authenticate, target[0], supplied)
                 if grant is not None:
                     accepted_token = grant.token
-                    destination = root + ("/w/{0}/".format(target[0]) if sharing.multi else "/")
+                    granted_base = root + ("/w/{0}/".format(target[0]) if sharing.multi else "/")
+                    destination = granted_base + (
+                        "?" + parsed_relative.query if parsed_relative.query else ""
+                    )
         if accepted_token is None:
             if blocked_ips is not None:
                 login_failures[client_ip] = login_failures.get(client_ip, 0) + 1

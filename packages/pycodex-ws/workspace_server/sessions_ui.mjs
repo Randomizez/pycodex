@@ -1,6 +1,13 @@
 import {messageSignature} from "./conversation.mjs";
 import {PromptHistory} from "./content_views.mjs";
-import {isNearBottom, readStorage, relativeUrl, scrollToBottom} from "./workspace_dom.mjs";
+import {
+  isNearBottom,
+  parseRequestedSessionId,
+  readStorage,
+  relativeUrl,
+  scrollToBottom,
+  stripSessionUrlParam,
+} from "./workspace_dom.mjs";
 
 const POLL_TIMEOUT_MS = 15000;
 
@@ -39,13 +46,25 @@ export function createSessionsUI({
   beginWorkspacePoll = null,
 }) {
   const workspaceTitle = document.title;
-  let activeSessionId = readStorage("sessionStorage", activeSessionKey);
+  const storedSessionId = readStorage("sessionStorage", activeSessionKey);
+  let pendingUrlSessionId = parseRequestedSessionId(window.location?.href);
+  let activeSessionId = pendingUrlSessionId || storedSessionId;
   let sessions = [];
   const sessionState = new Map();
   let sessionPoll = null;
   let sessionNeedsRefresh = true;
   let restoreScrollTop = null;
   let suppressScrollSave = false;
+
+  function clearRequestedSessionUrl() {
+    const nextUrl = stripSessionUrlParam(window.location?.href);
+    if (!nextUrl || typeof window.history?.replaceState !== "function") return;
+    try {
+      window.history.replaceState(window.history.state, "", nextUrl);
+    } catch (_error) {
+      // Ignore history restrictions in sandboxed environments.
+    }
+  }
 
   function sessionById(sessionId) {
     return sessions.find((session) => (session.id || "") === sessionId) || null;
@@ -77,7 +96,11 @@ export function createSessionsUI({
         hintStartedAt: null,
         hintStartIndex: 0,
         readingFinalId: "",
+        readFinalId: "",
+        renderedFinalId: "",
+        renderedHasFinalDom: false,
         externalCall: null,
+        extraContextualUserMessages: null,
         customizeAgent: false,
       });
     }
@@ -94,12 +117,17 @@ export function createSessionsUI({
     state.entries = Array.from(log.children);
   }
 
-  function updateSessions(nextSessions) {
+  function updateSessions(nextSessions, {polledSessionId = ""} = {}) {
     const incomingSessions = Array.isArray(nextSessions) ? nextSessions : sessions;
     incomingSessions.forEach((session) => {
       const sessionId = session.id || "";
       if (!sessionId) return;
       const state = stateForSession(sessionId);
+      if (session.last_final_id && session.last_final_id === state.readFinalId) {
+        session.unread = false;
+      } else if (state.readFinalId && session.last_final_id !== state.readFinalId) {
+        state.readFinalId = "";
+      }
       const wasRunning = Boolean(state.wasRunning);
       const isRunning = Boolean(session.running);
       if (!wasRunning && isRunning) {
@@ -120,15 +148,28 @@ export function createSessionsUI({
         }
       }
     }
-    if (!activeSessionId && sessions.length) {
+    if (pendingUrlSessionId && Array.isArray(nextSessions) && sessions.length) {
+      const targetId = pendingUrlSessionId;
+      pendingUrlSessionId = "";
+      if (sessions.some(session => (session.id || "") === targetId)) {
+        activeSessionId = targetId;
+        clearRequestedSessionUrl();
+      } else if (!sessions.some(session => (session.id || "") === activeSessionId)) {
+        activeSessionId = storedSessionId && sessions.some(session => (session.id || "") === storedSessionId)
+          ? storedSessionId
+          : (sessions[0].id || "");
+      }
+    } else if (!activeSessionId && sessions.length) {
       activeSessionId = sessions[0].id || "";
     }
+    const switchedAwayFromPoll = Boolean(polledSessionId && activeSessionId && activeSessionId !== polledSessionId);
     renderTabs();
     syncSessionBanners({fullSessionIds});
     updatePromptPlaceholder();
     updateSessionDirectory();
     updateContextMeter();
     updateSpinnerNotifyUi();
+    return {switchedAwayFromPoll};
   }
 
   function updateSessionDirectory(snapshot = null) {
@@ -178,9 +219,22 @@ export function createSessionsUI({
       };
       let response = await fetch(sessionUrl(requestedSessionId), {signal: request.controller.signal});
       if (sessionPoll !== request || requestedSessionId !== activeSessionId) return;
-      // A saved session may have been closed since this page was last open.
+      // A requested URL or saved session may have been closed since this page was last open.
       if (response.status === 404 && requestedSessionId && !sessions.length) {
-        response = await fetch(sessionUrl(""), {signal: request.controller.signal});
+        if (pendingUrlSessionId && requestedSessionId === pendingUrlSessionId) {
+          const fallbackId = storedSessionId && storedSessionId !== requestedSessionId
+            ? storedSessionId
+            : "";
+          if (fallbackId) {
+            response = await fetch(sessionUrl(fallbackId), {signal: request.controller.signal});
+            if (sessionPoll !== request || requestedSessionId !== activeSessionId) return;
+          }
+          if (!fallbackId || response.status === 404) {
+            response = await fetch(sessionUrl(""), {signal: request.controller.signal});
+          }
+        } else {
+          response = await fetch(sessionUrl(""), {signal: request.controller.signal});
+        }
       }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const payload = await response.json();
@@ -188,11 +242,18 @@ export function createSessionsUI({
       if (sessionPoll !== request || requestedSessionId !== activeSessionId) {
         return;
       }
+      const polledSessionId = payload.session_id || activeSessionId;
       if (payload.session_id && payload.session_id !== activeSessionId) {
         activeSessionId = payload.session_id;
       }
-      stateForSession(activeSessionId).externalCall = payload.external_call || null;
-      updateSessions(payload.sessions || []);
+      stateForSession(polledSessionId).externalCall = payload.external_call || null;
+      const {switchedAwayFromPoll} = updateSessions(payload.sessions || [], {polledSessionId});
+      if (switchedAwayFromPoll) {
+        // Target session became available while a fallback poll was in flight; fetch its own snapshot.
+        sessionPoll = null;
+        await pollSession();
+        return;
+      }
       renderSnapshot(payload.snapshot);
     } catch (error) {
       if (sessionPoll === request && requestedSessionId === activeSessionId) {
@@ -213,13 +274,22 @@ export function createSessionsUI({
     const state = stateForSession(activeSessionId);
     state.inputRequest = snapshot.input_request || null;
     state.queuedInputs = snapshot.queued_inputs;
+    if (Array.isArray(snapshot.extra_contextual_user_messages)) {
+      state.extraContextualUserMessages = snapshot.extra_contextual_user_messages;
+    }
+    state.renderedFinalId = snapshot.last_final_id || "";
+    state.renderedHasFinalDom = Boolean(
+      state.renderedFinalId &&
+      Array.isArray(snapshot.turns) &&
+      snapshot.turns.some(turn => turn && turn.final_id === state.renderedFinalId)
+    );
     state.promptHistory.update(snapshot.turns);
     if (!state.customizeAgent && hasFrontendCustomizationTurn(snapshot.turns)) {
       state.customizeAgent = true;
       syncSessionBanners();
     }
     renderQueueHint(snapshot.queued_inputs);
-    requestAnimationFrame(markVisibleFinalRead);
+    markVisibleFinalRead();
     const signature = messageSignature(snapshot);
     if (signature === state.lastRenderedSignature) {
       setSpinner(snapshot.spinner || "");
@@ -268,6 +338,10 @@ export function createSessionsUI({
   async function switchSession(sessionId) {
     dismissSessionsDrawer();
     if (!sessionId || sessionId === activeSessionId) return;
+    if (pendingUrlSessionId) {
+      pendingUrlSessionId = "";
+      clearRequestedSessionUrl();
+    }
     saveActiveSessionUiState();
     activeSessionId = sessionId;
     setSessionRefresh("loading");
@@ -314,13 +388,20 @@ export function createSessionsUI({
         payload.error || payload.detail || fallbackText.trim() || `HTTP ${response.status}`
       );
     }
+    if (pendingUrlSessionId) {
+      pendingUrlSessionId = "";
+      clearRequestedSessionUrl();
+    }
     saveActiveSessionUiState();
     activeSessionId = payload.session_id || "";
     const state = stateForSession(activeSessionId);
     state.draft = {parts: []};
     state.scrollTop = null;
     state.lastRenderedSignature = "";
+    state.renderedFinalId = "";
+    state.renderedHasFinalDom = false;
     state.externalCall = null;
+    state.extraContextualUserMessages = null;
     syncSessionBanners({collapse: true});
     closeContextBlock();
     composer.set(state.draft);
@@ -356,7 +437,7 @@ export function createSessionsUI({
     const state = stateForSession(activeSessionId);
     if (!state.lastRenderedSignature) return;
     state.scrollTop = log.scrollTop;
-    requestAnimationFrame(markVisibleFinalRead);
+    markVisibleFinalRead();
   }
 
   return {

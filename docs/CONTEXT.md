@@ -156,7 +156,7 @@ provider 一致性。此处不代表实现了上游所有系统、项目或托�
 - Workspace 优先以自动压缩阈值为分母，未配置阈值时才使用最大窗口。
   compact/resume 后 usage 未知，当前界面先显示 `100%`，随后由新的
   provider usage 更新；该值不表示压缩后的提示为空。
-  浮层首行为 `To compact: N/compact_limit`，`N` 是当前 usage；
+  浮层首行为 `To compact: N/compact_limit` 及 `Extra context` 只读查看入口（显示当前会话生效的 `extra_contextual_user_messages` 条数，点击弹出只读弹窗查看与复制），`N` 是当前 usage；
   尚未知时显示 `—`，无压缩阈值时显示 `Off`。下方 Agent 树的文字取最新
   assistant 消息，工具调用期间保留该消息，运行状态由圆点和呼吸动画表示。
 - 正常统计来自最近一次 `response.completed.response.usage.total_tokens`，

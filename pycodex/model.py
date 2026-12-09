@@ -504,6 +504,19 @@ class _StreamDiagnostics:
     first_data_seconds: "typing.Union[float, None]" = None
 
 
+def normalize_single_token(value: object, label: "str") -> "str":
+    if not isinstance(value, str) or any(ord(char) < 32 for char in value):
+        raise ValueError("{0} must be a single non-empty value".format(label))
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("{0} must be valid UTF-8".format(label))
+    normalized = value.strip()
+    if not normalized or len(normalized.split()) != 1:
+        raise ValueError("{0} must be a single non-empty value".format(label))
+    return normalized
+
+
 class ResponsesModelClient:
     """Minimal OpenAI-compatible Responses API client.
 
@@ -553,7 +566,8 @@ class ResponsesModelClient:
 
     @model.setter
     def model(self, model: "str") -> "None":
-        self._config = replace(self._config, model=model)
+        normalized = normalize_single_token(model, "model")
+        self._config = replace(self._config, model=normalized)
         self._model_cooldowns.clear()
 
     @property
@@ -563,10 +577,8 @@ class ResponsesModelClient:
 
     @reasoning_effort.setter
     def reasoning_effort(self, effort: "typing.Union[str, None]") -> "None":
-        if effort is not None and (
-            not effort or any(char.isspace() for char in effort)
-        ):
-            raise ValueError("reasoning effort must be a single non-empty value")
+        if effort is not None:
+            effort = normalize_single_token(effort, "reasoning effort")
         self._config = replace(self._config, reasoning_effort=effort)
 
     @property

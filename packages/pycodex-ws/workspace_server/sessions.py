@@ -410,6 +410,19 @@ class WorkspaceInteractiveSession:
     def rollout_path(self) -> str:
         return self.view.snapshot()["rollout_path"]
 
+    async def append_extra_contextual_user_messages(
+        self, messages: "typing.Sequence[str]"
+    ) -> "typing.Tuple[str, ...]":
+        return self.runtime.append_extra_contextual_user_messages(messages)
+
+    async def set_model(self, model: str) -> str:
+        return self.runtime.set_model(model)
+
+    async def set_reasoning_effort(
+        self, effort: "typing.Optional[str]"
+    ) -> "typing.Optional[str]":
+        return self.runtime.set_reasoning_effort(effort)
+
     async def restore_from_rollout(
         self,
         rollout_path: str,
@@ -433,6 +446,7 @@ class DegradedWorkspaceSession:
         server_loop: "asyncio.AbstractEventLoop",
         cwd: "typing.Optional[typing.Union[str, Path]]" = None,
         promote_callback: "typing.Optional[typing.Callable[[], typing.Awaitable[typing.Optional[object]]]]" = None,
+        extra_contextual_user_messages: "typing.Sequence[str]" = (),
     ) -> None:
         self.error = str(error or "session profile is currently unavailable")
         self._server_loop = server_loop
@@ -441,8 +455,40 @@ class DegradedWorkspaceSession:
         self.view.attach_server_loop(server_loop)
         if cwd is not None:
             self.view._cwd = str(Path(cwd).resolve())
+        if extra_contextual_user_messages:
+            self.view.set_extra_contextual_user_messages(extra_contextual_user_messages)
         self._promote_callback = promote_callback
         self._promoted = None
+        self.view.synchronize_state(self._degraded_state_snapshot())
+
+    def _degraded_state_snapshot(self) -> "typing.Dict[str, object]":
+        snap = self.view.snapshot()
+        return {
+            "title": snap["title"],
+            "cwd": snap["cwd"],
+            "busy": False,
+            "running": False,
+            "closed": False,
+            "accepts_input": False,
+            "context_window": None,
+            "max_context_window": snap["max_context_window"],
+            "auto_compact_token_limit": snap["auto_compact_token_limit"],
+            "usage_tokens": snap["usage_tokens"],
+            "background_work_count": 0,
+            "input_request": None,
+            "plan": {"explanation": None, "plan": []},
+            "extra_contextual_user_messages": list(
+                snap["extra_contextual_user_messages"]
+            ),
+            "agent_id": self._history_id,
+            "agent_path": "/root",
+            "agent_session_id": self._history_id,
+            "model": {"name": snap["model"], "reasoning_effort": None},
+            "last_reasoning": "",
+            "active_turn": None,
+            "queued_inputs": [],
+            "commands": [],
+        }
 
     async def start(self) -> "DegradedWorkspaceSession":
         return self
@@ -488,6 +534,7 @@ class DegradedWorkspaceSession:
         if options.get("agent_id") is not None:
             raise KeyError(options["agent_id"])
         if resource == "state":
+            self.view.synchronize_state(self._degraded_state_snapshot())
             return self.view.api_snapshot()
         if resource == "history":
             rollout = Path(self.rollout_path()) if self.rollout_path() else None
@@ -555,6 +602,25 @@ class DegradedWorkspaceSession:
             return self._promoted.rollout_path()
         return self.view.snapshot()["rollout_path"]
 
+    async def append_extra_contextual_user_messages(
+        self, messages: "typing.Sequence[str]"
+    ) -> "typing.Tuple[str, ...]":
+        if self._promoted is not None:
+            return await self._promoted.append_extra_contextual_user_messages(messages)
+        raise RuntimeError(self.error)
+
+    async def set_model(self, model: str) -> str:
+        if self._promoted is not None:
+            return await self._promoted.set_model(model)
+        raise RuntimeError(self.error)
+
+    async def set_reasoning_effort(
+        self, effort: "typing.Optional[str]"
+    ) -> "typing.Optional[str]":
+        if self._promoted is not None:
+            return await self._promoted.set_reasoning_effort(effort)
+        raise RuntimeError(self.error)
+
     async def restore_from_rollout(
         self,
         rollout_path: str,
@@ -577,6 +643,7 @@ class DegradedWorkspaceSession:
                 self.view._recorded_rollout_path = str(path)
         else:
             self.view.set_session_title(title)
+        self.view.synchronize_state(self._degraded_state_snapshot())
 
 
 class ThreadedWorkspaceInteractiveSession:
@@ -733,6 +800,31 @@ class ThreadedWorkspaceInteractiveSession:
         if self._session is None:
             return ""
         return self._session.rollout_path()
+
+    async def append_extra_contextual_user_messages(
+        self, messages: "typing.Sequence[str]"
+    ) -> "typing.Tuple[str, ...]":
+        session = self._session
+        loop = self._worker_loop
+        if session is None or loop is None or not loop.is_running():
+            raise RuntimeError("agent is shutting down")
+        return await self._call(session.append_extra_contextual_user_messages(messages))
+
+    async def set_model(self, model: str) -> str:
+        session = self._session
+        loop = self._worker_loop
+        if session is None or loop is None or not loop.is_running():
+            raise RuntimeError("agent is shutting down")
+        return await self._call(session.set_model(model))
+
+    async def set_reasoning_effort(
+        self, effort: "typing.Optional[str]"
+    ) -> "typing.Optional[str]":
+        session = self._session
+        loop = self._worker_loop
+        if session is None or loop is None or not loop.is_running():
+            raise RuntimeError("agent is shutting down")
+        return await self._call(session.set_reasoning_effort(effort))
 
     async def restore_from_rollout(
         self,

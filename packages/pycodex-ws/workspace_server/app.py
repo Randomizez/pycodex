@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import math
 import os
 import secrets
 import sys
@@ -26,6 +27,8 @@ from pycodex.bootstrap import configure_loguru
 from pycodex.config import DEFAULT_CODEX_CONFIG_PATH
 from pycodex.utils import uuid7_string
 from pycodex.utils.codex_config import list_codex_profiles, read_codex_config
+from pycodex.utils.event_helpers import shorten_title
+from pycodex_router.protocol import encode as _encode_router_message
 from pycodex_ws.server_support import (
     AUTH_COOKIE_NAME,
     auth_cookie_matches as _auth_cookie_matches,
@@ -345,8 +348,9 @@ def create_multi_workspace_app(
     async def workspace_index_redirect(request: Request) -> RedirectResponse:
         workspace_id = request.path_params["workspace_id"]
         _workspace_entry_or_404(registry, workspace_id)
+        query = ("?" + request.url.query) if request.url.query else ""
         return RedirectResponse(
-            url=request.scope.get("root_path", "") + "/w/{0}/".format(workspace_id),
+            url=request.scope.get("root_path", "") + "/w/{0}/{1}".format(workspace_id, query),
             status_code=307,
         )
 
@@ -378,9 +382,75 @@ def create_multi_workspace_app(
     return app
 
 
-def _router_inventory(registry):
-    return [
-        {
+_ROUTER_INVENTORY_MAX_BYTES = 900 * 1024
+_ROUTER_MAX_SESSIONS_PER_WORKSPACE = 256
+_ROUTER_PREVIEW_LIMIT = 240
+_ROUTER_SHORT_TEXT_LIMIT = 200
+
+
+def _sanitize_utf8(value: object, limit: int) -> str:
+    return str(value or "").encode("utf-8", errors="replace").decode("utf-8")[:limit]
+
+
+def _sanitize_inventory_text(value: object, limit: int) -> str:
+    text = str(value or "").encode("utf-8", errors="replace").decode("utf-8")
+    return shorten_title(text, limit=limit)
+
+
+_ROUTER_MAX_TIMESTAMP = 10 ** 12
+
+
+def _is_valid_nonneg_number(value: object, max_value: float) -> bool:
+    if type(value) is int:
+        return 0 <= value <= max_value
+    if type(value) is float:
+        return math.isfinite(value) and 0 <= value <= max_value
+    return False
+
+
+def _safe_nonneg_number(value: object):
+    if _is_valid_nonneg_number(value, _ROUTER_MAX_TIMESTAMP):
+        return value
+    return 0
+
+
+def _router_session_summary(session: "typing.Mapping[str, object]") -> "typing.Dict[str, object]":
+    raw_profile = session.get("profile")
+    profile = None if raw_profile is None else _sanitize_utf8(raw_profile, _ROUTER_SHORT_TEXT_LIMIT)
+    remaining = session.get("context_remaining_percent")
+    if not _is_valid_nonneg_number(remaining, 100):
+        remaining = None
+    return {
+        "id": _sanitize_utf8(session["id"], 128),
+        "title": _sanitize_inventory_text(session.get("title") or "pycodex", _ROUTER_SHORT_TEXT_LIMIT),
+        "profile": profile,
+        "running": bool(session.get("running")),
+        "unread": bool(session.get("unread")),
+        "last_final_id": _sanitize_utf8(session.get("last_final_id") or "", 128),
+        "turn_count": max(0, min(int(session.get("turn_count") or 0), 1000000)),
+        "spinner": _sanitize_inventory_text(session.get("spinner") or "", _ROUTER_SHORT_TEXT_LIMIT),
+        "last_assistant": _sanitize_inventory_text(
+            session.get("last_assistant") or "", _ROUTER_PREVIEW_LIMIT
+        ),
+        "last_notice": _sanitize_inventory_text(
+            session.get("last_notice") or "", _ROUTER_PREVIEW_LIMIT
+        ),
+        "last_message_at": _safe_nonneg_number(session.get("last_message_at", 0)),
+        "last_user_at": _safe_nonneg_number(session.get("last_user_at", 0)),
+        "context_remaining_percent": remaining,
+    }
+
+
+def _router_inventory_wire_bytes(records: "typing.List[typing.Dict[str, object]]") -> int:
+    return len(
+        _encode_router_message({"type": "workspaces", "workspaces": records}).encode("utf-8")
+    )
+
+
+def _router_inventory(registry, include_sessions: bool = False):
+    records = []
+    for workspace in registry.list_workspaces():
+        record: "typing.Dict[str, object]" = {
             "id": workspace["id"],
             "work_dir": workspace["work_dir"],
             "state_path": workspace["state_path"],
@@ -389,8 +459,21 @@ def _router_inventory(registry):
             "running": any(session["running"] for session in workspace["sessions"]),
             "unread": any(session["unread"] for session in workspace["sessions"]),
         }
-        for workspace in registry.list_workspaces()
-    ]
+        if include_sessions:
+            record["sessions"] = [
+                _router_session_summary(session)
+                for session in workspace["sessions"][:_ROUTER_MAX_SESSIONS_PER_WORKSPACE]
+            ]
+        records.append(record)
+    if include_sessions and _router_inventory_wire_bytes(records) > _ROUTER_INVENTORY_MAX_BYTES:
+        for record in records:
+            for session in record.get("sessions", ()):
+                session["last_assistant"] = ""
+                session["last_notice"] = ""
+    if include_sessions and _router_inventory_wire_bytes(records) > _ROUTER_INVENTORY_MAX_BYTES:
+        for record in records:
+            record.pop("sessions", None)
+    return records
 
 
 def _install_sharing_routes(app, sharing, registry=None):

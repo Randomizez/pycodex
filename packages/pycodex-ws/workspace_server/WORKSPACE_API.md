@@ -108,15 +108,18 @@ alias order (`route` reports `{mode: "direct"}` or `{mode: "relay", reason}` onc
 probed), and `GET api/peer-nodes/{node_id}/profiles` returns
 `{profiles, default_profile}` for that online peer node. Trusted
 `pycodex.agent_access` callers can also query `GET api/peer-nodes*`, create
-profile-selected sessions with `POST api/sessions`, and close non-last tabs with
+profile-selected sessions with `POST api/sessions`, mark replies read with
+`POST api/sessions/{session_id}/read`, and close non-last tabs with
 `DELETE api/sessions/{session_id}`.
 
-`POST api/sessions` accepts `{title?, prompt?, profile?, name?, trigger?}`. Title and
+`POST api/sessions` accepts `{title?, prompt?, profile?, name?, trigger?, model?, reasoning_effort?, extra_contextual_user_messages?}`. Title and
 prompt are strings and default to empty. Profile is a string name (local profile name, or
 `peer:<node_id>`, `peer:<node_id>@base` or `peer:<node_id>:<profile>` for an online router peer);
 omission or `null` uses the current server default, and `peer:<node_id>` resolves and pins the
 peer's current default (`peer:<node_id>:<profile>` or `peer:<node_id>@base`) at creation time. An
 unknown or removed name returns HTTP 400; invalid field types or unknown fields (such as `message`) return HTTP 422. An empty body still creates a default session.
+`model` and `reasoning_effort` are optional single-token strings or `null` (invalid types, empty strings, whitespace or control characters return HTTP 422). When supplied, they are applied after the session starts and before any optional initial `prompt` is submitted, using the same validation and runtime-only (non-persisted in `.pycodex-ws.json`) state semantics as `/model` and `/effort` across `pycodex`, `pyagy` and `peer:<node>...` profiles (`reasoning_effort: "default"` resets to the provider/profile default; known built-in models with explicit `supported_reasoning_levels` validate against their catalog). If the session or profile rejects an unsupported `model` or `reasoning_effort`, creation fails with HTTP 400 and closes the temporary session without leaving a tab behind.
+`extra_contextual_user_messages` is an optional string, array of strings, or `null` (blank/whitespace-only entries are dropped; invalid types return HTTP 422). Nonempty entries are appended after the workspace's default contextual messages (such as Canvas), dynamically injected as contextual user messages on every turn without being written to conversation history or rollouts, and persisted in the saved tab state (`.pycodex-ws.json`) across restarts and degraded-session promotion. They are fixed at creation time and cannot be mutated once a conversation starts.
 The selected profile configures both the model and Agent instructions; CLI
 overrides still apply. A nonempty prompt is submitted through Runtime.
 `name` and `trigger` (boolean, default `true`) follow the message contract below:
@@ -125,11 +128,18 @@ a turn or creating a rollout file, leaving the new session idle until a real tur
 The response contains `ok`, `session_id`, `sessions`, and `snapshot`, plus the
 submission receipt when a prompt was supplied.
 
-The saved tab stores its `id` and selected `profile` name, including an explicit `null` for the
-base configuration. Restart preserves the tab's `session_id` and resolves that profile name against the current config,
+The saved tab stores its `id`, selected `profile` name (including an explicit `null` for the
+base configuration), and any nonempty session-specific `extra_contextual_user_messages`. Restart preserves the tab's `session_id` and resolves that profile name against the current config,
 even when the launch default changed. Older tabs without an `id` or `profile` allocate a new tab ID and use the
 launch default. A missing saved profile fails restoration. Existing sessions
 keep their configuration; this API does not switch profiles in a running tab.
+
+The built-in page also supports opening a specific session directly via
+`?session=<session_id>` (or `#session=<session_id>`), taking precedence over the
+tab remembered in `sessionStorage`. Once matched and applied, the `session`
+parameter is removed via `history.replaceState` while preserving unrelated query
+parameters and hash fragments; an unknown ID falls back smoothly to the normal
+saved/default session.
 
 ## Markdown images
 
@@ -185,6 +195,8 @@ State includes:
   submission ID while each message retains its own ID, author and creation time;
 - `commands`: currently queued/running commands with their submission IDs;
 - `input_request`, `plan`, and `background_work_count`;
+- `extra_contextual_user_messages`: full ordered list of dynamic contextual user
+  messages active for this session (also included in `GET api/session` `snapshot`);
 - `context_window`, `max_context_window`, `auto_compact_token_limit`,
   and the latest `usage_tokens`.
 
@@ -219,7 +231,9 @@ Registered IDs remain fixed across resume. Add `?agent_id=...` to state,
 models, history, agents, background-work or commands to target an owned child.
 
 The built-in context popover uses these rows to render the tree beneath
-`To compact: N/limit`. Its `n running · m failed` summary counts running and
+`To compact: N/limit` and an `Extra context` trigger showing the active count
+of `extra_contextual_user_messages` (opening a read-only modal to inspect and
+copy each entry). Its `n running · m failed` summary counts running and
 errored Agents across all displayed Agents, including the root. Each name is
 followed by `for x min`, showing `elapsed_seconds` in minutes to one decimal place.
 Errored rows display the error text from `status.errored` in place
@@ -277,7 +291,7 @@ with the `GET api/help?session_id=<id>` command and the installed `pycodex` /
 `workspace_server` package directories. `GET api/help` (with optional
 `session_id`, and also mounted at root `GET /api/help` on multi-workspace
 servers) returns the plain-text session identity and cross-Agent communication
-guide (`api/workspaces`, `api/sessions`, `api/session/message`, `api/session`
+guide (`api/workspaces`, `api/sessions`, `api/sessions/{id}/read`, `api/session/message`, `api/session`
 and `/router` bridge). For Agent messages, set `name` to the sending Agent's
 username. The example uses the sending session's title when available. An untitled
 Agent can choose a short name. `session_id` addresses the recipient and `prompt`

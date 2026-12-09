@@ -28,6 +28,7 @@ from starlette.responses import (
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from pycodex.model import normalize_single_token
 from pycodex.utils.compat import importlib_metadata
 from pycodex.utils.skill_catalog import list_skills
 from pycodex_router.client import peer_http_request, peer_list_nodes
@@ -56,7 +57,11 @@ from .vscode_server import (
     websocket_origin_allowed,
 )
 from .workspace_views import WorkspaceViewOpener, raster_image_type
-from .workspaces import WorkspaceSessionManager, session_snapshot
+from .workspaces import (
+    WorkspaceSessionManager,
+    normalize_extra_contextual_user_messages,
+    session_snapshot,
+)
 
 
 @dataclass(frozen=True)
@@ -813,7 +818,18 @@ def _read_session_response(
     return _sessions_response(manager, request)
 
 
-_NEW_SESSION_FIELDS = frozenset({"title", "prompt", "profile", "name", "trigger"})
+_NEW_SESSION_FIELDS = frozenset(
+    {
+        "title",
+        "prompt",
+        "profile",
+        "name",
+        "trigger",
+        "extra_contextual_user_messages",
+        "model",
+        "reasoning_effort",
+    }
+)
 _MESSAGE_FIELDS = frozenset({"session_id", "prompt", "sender", "name", "trigger"})
 _ANSWER_FIELDS = frozenset({"session_id", "request_id", "answer", "name"})
 _WS_SEND_FIELDS = _MESSAGE_FIELDS | frozenset({"type", "action"})
@@ -886,6 +902,20 @@ def _parse_answer_payload(payload, allowed=_ANSWER_FIELDS):
     return session_id, payload["request_id"], payload.get("answer")
 
 
+def _optional_single_token(payload, key):
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(
+            status_code=422, detail="{0} must be a string or null".format(key)
+        )
+    try:
+        return normalize_single_token(value, key)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
 async def _new_session_response(
     manager: "WorkspaceSessionManager", request: Request,
 ) -> JSONResponse:
@@ -903,10 +933,29 @@ async def _new_session_response(
     trigger = _trigger_flag(payload)
     if not isinstance(title, str) or not isinstance(prompt, str):
         raise HTTPException(status_code=422, detail="title and prompt must be strings")
+    try:
+        title.encode("utf-8")
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=422, detail="title must be valid UTF-8")
     if profile is not None and not isinstance(profile, str):
         raise HTTPException(status_code=422, detail="profile must be a string or null")
+    model = _optional_single_token(payload, "model")
+    reasoning_effort = _optional_single_token(payload, "reasoning_effort")
+    raw_extra = payload.get("extra_contextual_user_messages")
     try:
-        session_id = await manager.create_session(title=title, profile=profile)
+        extra_contextual_user_messages = normalize_extra_contextual_user_messages(
+            raw_extra
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    try:
+        session_id = await manager.create_session(
+            title=title,
+            profile=profile,
+            extra_contextual_user_messages=extra_contextual_user_messages,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     result = (

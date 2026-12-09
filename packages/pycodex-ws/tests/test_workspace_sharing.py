@@ -174,6 +174,33 @@ def test_share_login_cannot_choose_a_different_workspace(sharing_setup):
         assert browser.get(prefix + "/api/session").status_code == 401
 
 
+def test_share_login_preserves_session_deep_link_query_and_fragment(sharing_setup):
+    create, prefix = sharing_setup
+    with TestClient(create()) as browser:
+        enable_share(browser, prefix)
+        browser.cookies.clear()
+        page_html = browser.get("/login").text
+        assert "window.location.hash" in page_html
+        # With trailing slash
+        resp = browser.post(
+            "/login",
+            params={"next": prefix + "/?session=sid-2&keep=ok"},
+            json={"password": "visitor-password"},
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True, "redirect": prefix + "/?session=sid-2&keep=ok"}
+        # Without trailing slash on multi-workspace
+        if prefix:
+            browser.cookies.clear()
+            resp2 = browser.post(
+                "/login",
+                params={"next": prefix + "?session=sid-2&keep=ok"},
+                json={"password": "visitor-password"},
+            )
+            assert resp2.status_code == 200
+            assert resp2.json() == {"ok": True, "redirect": prefix + "/?session=sid-2&keep=ok"}
+
+
 def test_sharing_preserves_a_mounted_path_prefix(sharing_setup):
     create, prefix = sharing_setup
     workspace = create()

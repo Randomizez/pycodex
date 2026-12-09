@@ -804,3 +804,207 @@ async def test_submit_input_without_trigger_buffers_until_turn(tmp_path):
         for event in release:
             event.set()
         await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_extra_contextual_user_messages_snapshot_and_immutability(tmp_path):
+    model = ScriptedModelClient([ModelResponse([AssistantMessage("ack")])])
+    runtime = make_runtime(
+        make_agent(
+            model,
+            ToolRegistry(),
+            ContextConfig(
+                cwd=tmp_path,
+                include_environment_context=False,
+                include_permissions_instructions=False,
+                include_skills_instructions=False,
+                project_doc_max_bytes=0,
+                extra_contextual_user_messages=("workspace base",),
+            ),
+        )
+    )
+    observed = []
+    runtime.attach(observed.append)
+    await runtime.start()
+    try:
+        assert runtime.state_snapshot()["extra_contextual_user_messages"] == [
+            "workspace base"
+        ]
+        assert runtime.snapshot()["extra_contextual_user_messages"] == [
+            "workspace base"
+        ]
+
+        # Blank or empty inputs before start do not publish spurious context events.
+        before_events = len(observed)
+        assert runtime.append_extra_contextual_user_messages(None) == ("workspace base",)
+        assert runtime.append_extra_contextual_user_messages(["   ", ""]) == ("workspace base",)
+        assert runtime.append_extra_contextual_user_messages(x for x in ()) == ("workspace base",)
+        assert len(observed) == before_events
+
+        updated = runtime.append_extra_contextual_user_messages(
+            ["  role context  ", "   ", "second note"]
+        )
+        assert updated == ("workspace base", "role context", "second note")
+        assert runtime.state_snapshot()["extra_contextual_user_messages"] == [
+            "workspace base",
+            "role context",
+            "second note",
+        ]
+        assert any(
+            getattr(event, "reason", None) == "context"
+            and event.state["extra_contextual_user_messages"]
+            == ["workspace base", "role context", "second note"]
+            for event in observed
+        )
+
+        # Once a passive message enters the mailbox, extra context is frozen (even for empty inputs).
+        await runtime.submit_input("buffered", trigger=False)
+        for attempt in (["too late"], [], ["   "], ""):
+            with pytest.raises(RuntimeError, match="after conversation has started"):
+                runtime.append_extra_contextual_user_messages(attempt)
+
+        turn = await runtime.submit_input("hello")
+        result = await asyncio.wait_for(turn.future, 2)
+        assert result.output_text == "ack"
+        with pytest.raises(RuntimeError, match="after conversation has started"):
+            runtime.append_extra_contextual_user_messages(["also too late"])
+
+        context_texts = [
+            part["text"]
+            for item in model.prompts[0].input
+            if getattr(item, "role", None) == "user" and getattr(item, "content_items", None)
+            for part in item.content_items
+        ]
+        assert context_texts == ["workspace base", "role context", "second note"]
+        assert all(
+            not isinstance(item, UserMessage) or item.text != "role context"
+            for item in runtime.agent.history
+        )
+    finally:
+        await runtime.close()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        runtime.append_extra_contextual_user_messages(["after close"])
+
+
+@pytest.mark.asyncio
+async def test_extra_contextual_user_messages_survive_compaction_and_subagent_spawn(tmp_path):
+    from pycodex.multi_agents import AgentsManager
+
+    model = ScriptedModelClient(
+        response_factory=lambda prompt, count: ModelResponse([AssistantMessage("reply " + str(count))])
+    )
+    manager = AgentsManager(
+        model,
+        ContextConfig(
+            cwd=tmp_path,
+            codex_home=tmp_path,
+            include_environment_context=False,
+            include_permissions_instructions=False,
+            include_skills_instructions=False,
+            project_doc_max_bytes=0,
+            extra_contextual_user_messages=("workspace base",),
+        ),
+        toolset=[],
+    )
+    root = manager.create_root_runtime()
+    await root.start()
+    try:
+        root.append_extra_contextual_user_messages(["session extra"])
+        first = await root.submit_input("first prompt")
+        await asyncio.wait_for(first.future, 2)
+
+        compact = await root.submit_input("/compact")
+        await asyncio.wait_for(compact.future, 2)
+        second = await root.submit_input("after compact")
+        await asyncio.wait_for(second.future, 2)
+
+        # Latest turn after compaction still receives both workspace and session extra context.
+        after_compact_texts = [
+            part["text"]
+            for item in model.prompts[-1].input
+            if getattr(item, "role", None) == "user" and getattr(item, "content_items", None)
+            for part in item.content_items
+        ]
+        assert after_compact_texts == ["workspace base", "session extra"]
+
+        # Native subagents inherit appended extra_contextual_user_messages for both fork_turns modes.
+        root_id = root.agent.agent_id
+        for task_name, fork_mode in (("worker_fresh", "none"), ("worker_fork", "all")):
+            path = await manager.spawn_agent(root_id, task_name, "child task", fork_turns=fork_mode)
+            child_id = manager._resolve_agent_id(root_id, path)
+            child = manager.get_runtime(child_id)
+            deadline = asyncio.get_event_loop().time() + 2
+            while child.is_busy and asyncio.get_event_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert child.state_snapshot()["extra_contextual_user_messages"] == [
+                "workspace base",
+                "session extra",
+            ]
+    finally:
+        await root.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_set_model_and_reasoning_effort_validation(tmp_path):
+    model = ScriptedModelClient([ModelResponse([AssistantMessage("ok")])], model="base-model")
+    runtime = make_runtime(make_agent(model, ToolRegistry(), ContextConfig(cwd=tmp_path)))
+    observed = []
+    runtime.attach(observed.append)
+    await runtime.start()
+    try:
+        for bad in ("", "   ", "two words", "bad\nline", "gpt-5\r\n", "\thigh", 123):
+            with pytest.raises(ValueError, match="model"):
+                runtime.set_model(bad)
+            with pytest.raises(ValueError, match="reasoning effort"):
+                runtime.set_reasoning_effort(bad)
+
+        # Known built-in model validates reasoning_effort against supported_reasoning_levels.
+        assert runtime.set_model("gpt-6.2-sol") == "gpt-6.2-sol"
+        with pytest.raises(ValueError, match="unsupported reasoning effort"):
+            runtime.set_reasoning_effort("turbo")
+        assert runtime.set_reasoning_effort("ultra") == "ultra"
+        assert runtime.set_reasoning_effort("default") is None
+
+        # Explicit model_slug alias (e.g. deployment-A -> gpt-6.2-sol) validates against model_slug too.
+        alias_model = ScriptedModelClient([ModelResponse([AssistantMessage("ok")])], model="deployment-A")
+        alias_runtime = make_runtime(
+            make_agent(
+                alias_model,
+                ToolRegistry(),
+                ContextConfig(cwd=tmp_path, model="deployment-A", model_slug="gpt-6.2-sol"),
+            )
+        )
+        await alias_runtime.start()
+        try:
+            with pytest.raises(ValueError, match="unsupported reasoning effort"):
+                alias_runtime.set_reasoning_effort("turbo")
+            effort_cmd = await alias_runtime.submit_input("/effort turbo")
+            with pytest.raises(ValueError, match="unsupported reasoning effort"):
+                await effort_cmd.future
+            assert alias_runtime.set_reasoning_effort("ultra") == "ultra"
+        finally:
+            await alias_runtime.close()
+
+        # Custom model outside models.json preserves permissive single-token semantics.
+        assert runtime.set_model("  next-model  ") == "next-model"
+        assert runtime.set_reasoning_effort("  high  ") == "high"
+        assert runtime.state_snapshot()["model"] == {
+            "name": "next-model",
+            "reasoning_effort": "high",
+        }
+        assert runtime.snapshot()["model"] == "next-model:high"
+        assert any(getattr(e, "reason", None) == "model" for e in observed)
+        assert any(getattr(e, "reason", None) == "effort" for e in observed)
+
+        assert runtime.set_reasoning_effort("default") is None
+        assert runtime.state_snapshot()["model"] == {
+            "name": "next-model",
+            "reasoning_effort": None,
+        }
+        assert runtime.snapshot()["model"] == "next-model:default"
+    finally:
+        await runtime.close()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        runtime.set_model("after-close")
+    with pytest.raises(RuntimeError, match="shutting down"):
+        runtime.set_reasoning_effort("low")

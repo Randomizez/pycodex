@@ -143,7 +143,15 @@
               </button>
               <div id="contextDetails" class="context-details" role="region" aria-label="Context and agents" hidden>
                 <div class="context-details-card">
-                  <div class="context-usage">To compact: <span id="contextCurrent">—</span>/<span id="contextCompact">—</span></div>
+                  <div class="context-usage">
+                    <div class="context-usage-metric">To compact: <span id="contextCurrent">—</span>/<span id="contextCompact">—</span></div>
+                    <button id="viewExtraContext" class="context-extra-trigger" type="button"
+                            aria-haspopup="dialog" aria-controls="extraContextDialog"
+                            title="View extra contextual messages" aria-label="View extra contextual messages">
+                      <span>Extra context</span>
+                      <span id="extraContextCount" class="context-extra-count">—</span>
+                    </button>
+                  </div>
                   <div id="contextAgentsSummary" class="context-tree-status" hidden></div>
                   <ul id="contextAgents" class="context-agent-tree" aria-label="Agent tree" tabindex="0"></ul>
                   <p id="contextAgentsStatus" class="context-tree-status" role="status" hidden></p>
@@ -342,6 +350,17 @@
       </div>
     </form>
     <p id="externalCallError" role="alert"></p>
+  </dialog>
+  <dialog id="extraContextDialog" class="workspace-settings extra-context-dialog" aria-labelledby="extraContextTitle">
+    <header>
+      <h2 id="extraContextTitle">Extra context</h2>
+      <button type="button" class="settings-close" data-close-dialog aria-label="Close">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <p class="extra-context-note">Read-only contextual user messages dynamically injected on every turn for this session.</p>
+    <p id="extraContextStatus" class="extra-context-status" role="status" aria-live="polite" hidden></p>
+    <div id="extraContextList" class="extra-context-list"></div>
   </dialog>
   <template id="emptyChat">
     <div class="empty-chat">

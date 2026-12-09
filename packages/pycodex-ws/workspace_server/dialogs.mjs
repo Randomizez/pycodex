@@ -28,13 +28,190 @@ export async function fillRuntimeInfo({
   }
 }
 
-export function setupContextDetails({getActiveSessionId, frontendEvents, openTranscript, fillRuntimeInfo}) {
+function setupExtraContextDialog({
+  getExtraContextualUserMessages = () => null,
+  showToast = () => {},
+  onCloseRestoreFocus = () => {},
+}) {
+  const dialog = document.getElementById("extraContextDialog");
+  const statusEl = document.getElementById("extraContextStatus");
+  const listEl = document.getElementById("extraContextList");
+  if (!dialog || !listEl) {
+    return {open() {}, sync() {}};
+  }
+  let lastMessages;
+  let openedByKeyboard = false;
+  let backdropPointerDown = false;
+  const copyResetTimers = new Set();
+
+  const clearCopyTimers = () => {
+    for (const timerId of copyResetTimers) clearTimeout(timerId);
+    copyResetTimers.clear();
+  };
+  const setStatus = message => {
+    if (!statusEl) return;
+    statusEl.textContent = message || "";
+    statusEl.hidden = !message;
+  };
+  const sameMessages = (left, right) => {
+    if (left === right) return true;
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (left[i] !== right[i]) return false;
+    }
+    return true;
+  };
+  const copyText = async text => {
+    if (navigator?.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch (_error) {
+        // Fall through to execCommand inside the active top layer.
+      }
+    }
+    const active = document.activeElement;
+    const host = dialog.open ? dialog : document.body;
+    const helper = document.createElement("textarea");
+    helper.value = text;
+    helper.setAttribute("readonly", "");
+    helper.style.position = "fixed";
+    helper.style.opacity = "0";
+    host.append(helper);
+    helper.focus({preventScroll: true});
+    helper.select();
+    try {
+      if (!document.execCommand || !document.execCommand("copy")) {
+        throw new Error("clipboard unavailable");
+      }
+    } finally {
+      helper.remove();
+      if (active && typeof active.focus === "function" && (!host.contains || host.contains(active))) {
+        active.focus({preventScroll: true});
+      }
+    }
+  };
+  const render = (force = false) => {
+    const rawMessages = getExtraContextualUserMessages();
+    const nextMessages = Array.isArray(rawMessages)
+      ? rawMessages.map(value => String(value ?? ""))
+      : null;
+    if (!force && lastMessages !== undefined && sameMessages(nextMessages, lastMessages)) {
+      return;
+    }
+    lastMessages = nextMessages ? nextMessages.slice() : null;
+    clearCopyTimers();
+    setStatus("");
+    listEl.replaceChildren();
+    if (nextMessages === null || !nextMessages.length) {
+      const notice = document.createElement("p");
+      notice.className = "extra-context-empty";
+      notice.textContent = nextMessages === null
+        ? "Loading extra context…"
+        : "No extra contextual user messages for this session.";
+      listEl.append(notice);
+      return;
+    }
+    nextMessages.forEach((text, index) => {
+      const item = document.createElement("section");
+      item.className = "extra-context-item";
+      const head = document.createElement("div");
+      head.className = "extra-context-item-head";
+      const label = document.createElement("span");
+      label.className = "extra-context-item-label";
+      label.textContent = `Message #${index + 1}`;
+      const copyButton = document.createElement("button");
+      copyButton.type = "button";
+      copyButton.className = "extra-context-copy";
+      copyButton.textContent = "Copy";
+      copyButton.setAttribute("aria-label", `Copy message ${index + 1}`);
+      let resetTimer = null;
+      const scheduleLabelReset = (tempLabel, delayMs) => {
+        copyButton.textContent = tempLabel;
+        if (resetTimer) {
+          clearTimeout(resetTimer);
+          copyResetTimers.delete(resetTimer);
+        }
+        resetTimer = setTimeout(() => {
+          copyResetTimers.delete(resetTimer);
+          resetTimer = null;
+          copyButton.textContent = "Copy";
+        }, delayMs);
+        copyResetTimers.add(resetTimer);
+      };
+      copyButton.addEventListener("click", async () => {
+        setStatus("");
+        try {
+          await copyText(text);
+          if (!dialog.open) return;
+          scheduleLabelReset("Copied", 1200);
+          showToast("Copied extra context");
+        } catch (_error) {
+          if (!dialog.open) return;
+          scheduleLabelReset("Copy failed", 1800);
+          setStatus("Unable to copy to clipboard. Select the text below to copy manually.");
+          showToast("Unable to copy extra context");
+        }
+      });
+      head.append(label, copyButton);
+      const body = document.createElement("pre");
+      body.className = "extra-context-body";
+      body.textContent = text;
+      item.append(head, body);
+      listEl.append(item);
+    });
+  };
+
+  dialog.querySelector("[data-close-dialog]")?.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("pointerdown", event => {
+    backdropPointerDown = event.target === dialog;
+  });
+  dialog.addEventListener("click", event => {
+    const shouldClose = backdropPointerDown && event.target === dialog;
+    backdropPointerDown = false;
+    if (shouldClose) dialog.close();
+  });
+  dialog.addEventListener("close", () => {
+    const restoreFocus = openedByKeyboard;
+    openedByKeyboard = false;
+    backdropPointerDown = false;
+    clearCopyTimers();
+    setStatus("");
+    lastMessages = undefined;
+    if (restoreFocus) onCloseRestoreFocus();
+  });
+  return {
+    open(viaKeyboard = false) {
+      openedByKeyboard = Boolean(viaKeyboard);
+      render(true);
+      dialog.showModal();
+    },
+    sync() {
+      if (dialog.open) render();
+    },
+  };
+}
+
+export function setupContextDetails({
+  getActiveSessionId,
+  getExtraContextualUserMessages = () => null,
+  frontendEvents,
+  openTranscript,
+  fillRuntimeInfo,
+  showToast = () => {},
+}) {
   const contextMeter = document.getElementById("contextMeter");
   const control = document.getElementById("contextControl");
   const details = document.getElementById("contextDetails");
   const tree = document.getElementById("contextAgents");
   const summary = document.getElementById("contextAgentsSummary");
   const status = document.getElementById("contextAgentsStatus");
+  const viewExtraContext = document.getElementById("viewExtraContext");
+  const extraDialog = setupExtraContextDialog({
+    getExtraContextualUserMessages,
+    showToast,
+    onCloseRestoreFocus: () => contextMeter.focus({preventScroll: true}),
+  });
   const rows = new Map();
   let pinned = false;
   let treeSessionId = "";
@@ -185,10 +362,17 @@ export function setupContextDetails({getActiveSessionId, frontendEvents, openTra
       close();
     }
   });
+  if (viewExtraContext) {
+    viewExtraContext.addEventListener("click", event => {
+      close();
+      extraDialog.open(event.detail === 0);
+    });
+  }
   frontendEvents.addEventListener("sessionchange", () => {
     stop();
     reset();
     if (!details.hidden) refresh();
+    extraDialog.sync();
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stop();
@@ -200,6 +384,9 @@ export function setupContextDetails({getActiveSessionId, frontendEvents, openTra
   });
   document.getElementById("tabs").addEventListener("click", close);
   document.getElementById("newTab").addEventListener("click", close);
+  return {
+    syncExtraContext: extraDialog.sync,
+  };
 }
 
 function frontendCustomizationPrompt(catalogPath) {

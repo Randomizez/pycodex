@@ -87,8 +87,15 @@ class WebSessionView:
         self._max_context_window: "typing.Union[int, None]" = None
         self._auto_compact_token_limit: "typing.Union[int, None]" = None
         self._usage_tokens: "typing.Union[int, None]" = None
+        self._extra_contextual_user_messages: "typing.Tuple[str, ...]" = ()
         self.server_loop: "typing.Union[asyncio.AbstractEventLoop, None]" = None
         self._lock = threading.RLock()
+
+    def set_extra_contextual_user_messages(
+        self, messages: "typing.Sequence[str]"
+    ) -> None:
+        with self._lock:
+            self._extra_contextual_user_messages = tuple(str(msg) for msg in messages)
 
     def attach_server_loop(self, loop: "asyncio.AbstractEventLoop") -> None:
         self.server_loop = loop
@@ -117,6 +124,11 @@ class WebSessionView:
     def synchronize_state(self, state):
         with self._lock:
             state = _json_safe(state)
+            if isinstance(state, dict) and "extra_contextual_user_messages" in state:
+                self._extra_contextual_user_messages = tuple(
+                    str(message)
+                    for message in (state["extra_contextual_user_messages"] or ())
+                )
             if state != self._runtime_state:
                 self._runtime_state = state
                 self.publish({"type": "state"})
@@ -237,6 +249,9 @@ class WebSessionView:
                 ],
                 "accepts_input": self._accepts_input,
                 "title": self._title,
+                "extra_contextual_user_messages": list(
+                    self._extra_contextual_user_messages
+                ),
                 **self._context_usage(),
                 "turns": _public_turns(self._turns[-80:], active),
             }
@@ -280,6 +295,11 @@ class WebSessionView:
             self._max_context_window = state["max_context_window"]
             self._auto_compact_token_limit = state["auto_compact_token_limit"]
             self._usage_tokens = state["usage_tokens"]
+            if "extra_contextual_user_messages" in state:
+                self._extra_contextual_user_messages = tuple(
+                    str(message)
+                    for message in (state["extra_contextual_user_messages"] or ())
+                )
             if event.reason in {"attach", "history"}:
                 active = state["active_turn"]
                 history = state["history"]
@@ -418,6 +438,8 @@ class WebSessionView:
         if isinstance(event, TurnCompletedEvent):
             response = event.visualize()
             if response:
+                if not turn["response"]:
+                    turn["response"] = response
                 turn["final_id"] = event.turn_id
                 self._last_final_id = event.turn_id
             turn["thinking"] = ""

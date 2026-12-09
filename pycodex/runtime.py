@@ -32,12 +32,13 @@ from .events import (
     TurnEvent,
     TurnInterrupted,
 )
-from .model import ModelControl, RetryCodes, matches_retry_codes
+from .model import ModelControl, RetryCodes, matches_retry_codes, normalize_single_token
 from .protocol import AgentMessage, ToolResult, TurnResult, UserMessage
 from .tools.runtime_services import close_resources
 from .utils import uuid7_string
 from .utils.event_helpers import last_reasoning_text, shorten_title, visible_input_text
 from .utils.history import conversation_history_to_turns
+from .utils.model_metadata import model_metadata
 from .utils.truncation import truncate_tool_result_for_history
 from .utils.session_persist import (
     list_resumable_sessions,
@@ -253,6 +254,9 @@ class AgentRuntime:
             "background_work_count": agent.tool_registry.runtime_environment.background_work_count(False),
             "input_request": self._input_request_event(),
             "plan": agent.tool_registry.runtime_environment.plan_store.snapshot(),
+            "extra_contextual_user_messages": list(
+                agent.context_manager.extra_contextual_user_messages
+            ),
         }
 
     def snapshot(self):
@@ -351,14 +355,68 @@ class AgentRuntime:
         self.publish_state("title")
 
     def set_model(self, model):
+        if not self.accepts_input or self.agent.is_shutdown:
+            raise RuntimeError("agent is shutting down")
+        normalized = normalize_single_token(model, "model")
         self.require_idle("change model")
-        self.agent.set_model(model)
+        self.agent.set_model(normalized)
         self.publish_state("model")
+        return self.agent.model_name
+
+    def set_reasoning_effort(self, effort):
+        if not self.accepts_input or self.agent.is_shutdown:
+            raise RuntimeError("agent is shutting down")
+        if effort is not None:
+            normalized = normalize_single_token(effort, "reasoning effort")
+            effort = None if normalized == "default" else normalized
+        if effort is not None:
+            model_slug = (
+                self.agent.context_manager.config.model_slug or self.agent.model_name
+            )
+            metadata = model_metadata(
+                model_slug,
+                self.agent.context_manager.config.model_catalog,
+            )
+            if metadata is not None:
+                supported = tuple(
+                    entry["effort"]
+                    for entry in (metadata.get("supported_reasoning_levels") or ())
+                    if isinstance(entry, dict) and isinstance(entry.get("effort"), str)
+                )
+                if supported and effort not in supported:
+                    raise ValueError(
+                        "unsupported reasoning effort {0!r} for model {1!r} (supported: {2})".format(
+                            effort, self.agent.model_name, ", ".join(supported)
+                        )
+                    )
+        self.require_idle("change reasoning effort")
+        client = typing.cast(ModelControl, self.agent.model_client)
+        client.reasoning_effort = effort
+        self.publish_state("effort")
+        return client.reasoning_effort
 
     def set_cwd(self, cwd):
         self.require_idle("change directory")
         self.agent.set_cwd(cwd)
         self.publish_state("cwd")
+
+    def append_extra_contextual_user_messages(self, messages):
+        """Append extra contextual user messages before the conversation starts."""
+        if not self.accepts_input or self.agent.is_shutdown:
+            raise RuntimeError("agent is shutting down")
+        if self.agent.history or self.is_busy or self._steer_queue:
+            raise RuntimeError(
+                "cannot modify extra_contextual_user_messages after conversation has started"
+            )
+        if messages is None:
+            return self.agent.context_manager.extra_contextual_user_messages
+        before = self.agent.context_manager.extra_contextual_user_messages
+        updated = self.agent.context_manager.append_extra_contextual_user_messages(
+            messages
+        )
+        if updated != before:
+            self.publish_state("context")
+        return updated
 
     def resume(self, path=None, title=""):
         """Reopen an idle registered agent, optionally restoring its rollout."""
@@ -540,10 +598,7 @@ class AgentRuntime:
             if argument:
                 if len(argument.split()) != 1:
                     raise ValueError("Usage: /effort [<value>|default]")
-                self.require_idle("change reasoning effort")
-                client.reasoning_effort = None if argument == "default" else argument
-                effort = client.reasoning_effort
-                self.publish_state("effort")
+                effort = self.set_reasoning_effort(argument)
             return {"kind": "effort", "reasoning_effort": effort}
         if command == "retry":
             client = typing.cast(ModelControl, self.agent.model_client)

@@ -3,10 +3,55 @@ export function relativeUrl(path) {
 }
 
 export function frontendUrl(builtin) {
-  const url = new URL(window.location.href);
+  const raw = stripSessionUrlParam(window.location.href);
+  const url = new URL(raw || window.location.href, window.location.href);
   if (builtin) url.searchParams.set("builtin", "1");
   else url.searchParams.delete("builtin");
   return url.toString();
+}
+
+export function parseRequestedSessionId(href) {
+  if (!href) return "";
+  try {
+    const url = new URL(href);
+    const queryValue = (url.searchParams.get("session") || "").trim();
+    if (queryValue) return queryValue;
+    if (url.hash) {
+      const rawHash = url.hash.slice(1);
+      if (rawHash.startsWith("session=") || rawHash.includes("&session=")) {
+        const hashValue = (new URLSearchParams(rawHash).get("session") || "").trim();
+        if (hashValue) return hashValue;
+      }
+    }
+  } catch (_error) {
+    // Ignore malformed or synthetic test URLs.
+  }
+  return "";
+}
+
+export function stripSessionUrlParam(href) {
+  if (!href) return null;
+  try {
+    const url = new URL(href);
+    let changed = false;
+    if (url.searchParams.has("session")) {
+      url.searchParams.delete("session");
+      changed = true;
+    }
+    if (url.hash) {
+      const rawHash = url.hash.slice(1);
+      const parts = rawHash.split("&");
+      const filtered = parts.filter(part => part !== "session" && !part.startsWith("session="));
+      if (filtered.length !== parts.length) {
+        const nextHash = filtered.join("&");
+        url.hash = nextHash ? `#${nextHash}` : "";
+        changed = true;
+      }
+    }
+    return changed ? `${url.pathname}${url.search}${url.hash}` : null;
+  } catch (_error) {
+    return null;
+  }
 }
 
 export function encodeViewPath(path) {

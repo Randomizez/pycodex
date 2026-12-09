@@ -281,7 +281,13 @@ async def test_child_queries_and_subscriptions_do_not_enable_interactive_request
     children = AgentsManager(
         ScriptedModelClient(response_factory=lambda prompt, count: ModelResponse([
             AssistantMessage("child done"),
-        ])), ContextConfig(cwd=tmp_path, codex_home=tmp_path), toolset=[],
+        ])),
+        ContextConfig(
+            cwd=tmp_path,
+            codex_home=tmp_path,
+            extra_contextual_user_messages=("root extra",),
+        ),
+        toolset=[],
     )
     session = WorkspaceInteractiveSession(children.create_root_runtime())
     await session.start()
@@ -296,6 +302,7 @@ async def test_child_queries_and_subscriptions_do_not_enable_interactive_request
         assert listed["agents"][0]["parent_agent_id"] == root_id
         state = await session.api_query("state", {"agent_id": child_id})
         assert state["state"]["agent_session_id"] == child_id
+        assert state["state"]["extra_contextual_user_messages"] == ["root extra"]
         assert await child._request_permissions({"reason": "read-only observer"}) is None
         view = await session.event_view(child_id)
         queue = view.subscribe(state["cursor"])
@@ -346,3 +353,216 @@ def test_resource_api_uses_existing_authentication(api_setup):
         for suffix in ("state", "models", "history", "agents", "background-work", "submissions/id"):
             assert client.get(prefix + "/api/sessions/id/" + suffix, follow_redirects=False).status_code == 401
         assert client.post(prefix + "/api/sessions/id/commands", json={"command": "title"}).status_code == 401
+
+
+def test_extra_contextual_user_messages_create_read_and_validation(api_setup):
+    captured_models = []
+
+    def configure(session):
+        session.runtime.agent.context_manager.append_extra_contextual_user_messages(
+            ("workspace default context",)
+        )
+        captured_models.append(session.runtime.agent.model_client)
+
+    app, prefix = api_setup(configure)
+    with TestClient(app) as client:
+        existing = client.get(prefix + "/api/sessions").json()["sessions"]
+        for bad in (123, True, {"text": "no"}, ["ok", 42], ["ok", None]):
+            resp = client.post(
+                prefix + "/api/sessions",
+                json={"extra_contextual_user_messages": bad},
+            )
+            assert resp.status_code == 422
+        assert client.get(prefix + "/api/sessions").json()["sessions"] == existing
+
+        # String form
+        created_str = client.post(
+            prefix + "/api/sessions",
+            json={
+                "title": "Single extra",
+                "extra_contextual_user_messages": "  single extra rule  ",
+            },
+        )
+        assert created_str.status_code == 200
+        str_body = created_str.json()
+        assert str_body["snapshot"]["extra_contextual_user_messages"] == [
+            "workspace default context",
+            "single extra rule",
+        ]
+
+        # List form with blanks filtered + prompt sent to verify dynamic injection without history pollution
+        created_list = client.post(
+            prefix + "/api/sessions",
+            json={
+                "title": "List extra",
+                "prompt": "check context",
+                "extra_contextual_user_messages": ["  first extra ", "   ", "second extra"],
+            },
+        )
+        assert created_list.status_code == 200
+        list_body = created_list.json()
+        list_sid = list_body["session_id"]
+        expected = ["workspace default context", "first extra", "second extra"]
+        assert list_body["snapshot"]["extra_contextual_user_messages"] == expected
+        wait_submission(client, prefix + "/api/sessions/" + list_sid, list_body["submission_id"])
+
+        session_payload = client.get(
+            prefix + "/api/session", params={"session_id": list_sid}
+        ).json()
+        assert session_payload["snapshot"]["extra_contextual_user_messages"] == expected
+        state_payload = client.get(
+            prefix + "/api/sessions/" + list_sid + "/state"
+        ).json()
+        assert state_payload["state"]["extra_contextual_user_messages"] == expected
+
+        with client.websocket_connect(prefix + "/ws/session?session_id=" + list_sid) as ws:
+            hello = ws.receive_json()
+            assert hello["snapshot"]["extra_contextual_user_messages"] == expected
+            assert hello["state"]["extra_contextual_user_messages"] == expected
+
+        # Verify model received all extra contextual messages while history excluded them.
+        last_model = captured_models[-1]
+        assert last_model.prompts
+        context_texts = [
+            part["text"]
+            for item in last_model.prompts[0].input
+            if getattr(item, "role", None) == "user" and getattr(item, "content_items", None)
+            for part in item.content_items
+        ]
+        for expected_item in expected:
+            assert expected_item in context_texts
+        assert context_texts.index("workspace default context") < context_texts.index("first extra")
+        assert context_texts.index("first extra") < context_texts.index("second extra")
+
+        history_items = client.get(prefix + "/api/sessions/" + list_sid + "/history").json()["items"]
+        history_user_texts = [
+            item["payload"]["content"][0]["text"]
+            for item in history_items
+            if item["payload"].get("role") == "user"
+        ]
+        assert history_user_texts == ["check context"]
+
+        # Null and empty list are accepted and keep only workspace default.
+        for empty_val in (None, [], "   "):
+            res = client.post(
+                prefix + "/api/sessions",
+                json={"extra_contextual_user_messages": empty_val},
+            )
+            assert res.status_code == 200
+            assert res.json()["snapshot"]["extra_contextual_user_messages"] == [
+                "workspace default context"
+            ]
+
+
+def test_create_session_model_and_reasoning_effort_overrides(api_setup):
+    seen_calls = []
+
+    class StrictModelClient(ModelWithCatalog):
+        @property
+        def model(self):
+            return self._model_name
+
+        @model.setter
+        def model(self, value):
+            if value == "unsupported-model":
+                raise ValueError("unsupported model: unsupported-model")
+            self._model_name = value
+
+        async def complete(self, prompt):
+            seen_calls.append((self.model, self.reasoning_effort))
+            return await super().complete(prompt)
+
+    def configure(session):
+        strict = StrictModelClient(
+            response_factory=lambda prompt, count: ModelResponse([AssistantMessage("done")]),
+            model="scripted-model",
+        )
+        session.runtime.agent.model_client = strict
+
+    app, prefix = api_setup(configure)
+    with TestClient(app) as client:
+        existing = client.get(prefix + "/api/sessions").json()["sessions"]
+        for bad_payload in (
+            {"model": 123},
+            {"model": True},
+            {"model": ""},
+            {"model": "   "},
+            {"model": "two words"},
+            {"model": "bad\nmodel"},
+            {"model": "gpt-5\r\n"},
+            {"model": "\tgpt-5"},
+            {"reasoning_effort": 123},
+            {"reasoning_effort": False},
+            {"reasoning_effort": ""},
+            {"reasoning_effort": "   "},
+            {"reasoning_effort": "low high"},
+            {"reasoning_effort": "bad\teffort"},
+            {"reasoning_effort": "\thigh\n"},
+        ):
+            resp = client.post(prefix + "/api/sessions", json=bad_payload)
+            assert resp.status_code == 422
+        for raw_surrogate in (
+            b'{"title": "\\ud800"}',
+            b'{"extra_contextual_user_messages": ["\\ud800"]}',
+            b'{"model": "\\ud800"}',
+            b'{"reasoning_effort": "\\ud800"}',
+        ):
+            resp = client.post(
+                prefix + "/api/sessions",
+                content=raw_surrogate,
+                headers={"Content-Type": "application/json"},
+            )
+            assert resp.status_code == 422
+        assert client.get(prefix + "/api/sessions").json()["sessions"] == existing
+
+        # Unsupported model or unsupported reasoning_effort for known built-in model fails with 400 and leaves ZERO dirty tab.
+        rejected = client.post(
+            prefix + "/api/sessions",
+            json={"title": "Should Not Exist", "model": "unsupported-model"},
+        )
+        assert rejected.status_code == 400
+        assert "unsupported model" in rejected.json()["detail"]
+        rejected_effort = client.post(
+            prefix + "/api/sessions",
+            json={"title": "Bad Effort", "model": "gpt-6.2-sol", "reasoning_effort": "turbo"},
+        )
+        assert rejected_effort.status_code == 400
+        assert "unsupported reasoning effort" in rejected_effort.json()["detail"]
+        assert client.get(prefix + "/api/sessions").json()["sessions"] == existing
+
+        # Valid model & reasoning_effort apply BEFORE the optional initial prompt runs.
+        created = client.post(
+            prefix + "/api/sessions",
+            json={
+                "title": "Override Test",
+                "model": "another-model",
+                "reasoning_effort": "high",
+                "prompt": "hello override",
+            },
+        )
+        assert created.status_code == 200, created.text
+        body = created.json()
+        sid = body["session_id"]
+        assert body["snapshot"]["model"] == "another-model:high"
+        wait_submission(client, prefix + "/api/sessions/" + sid, body["submission_id"])
+        assert seen_calls == [("another-model", "high")]
+
+        state = client.get(prefix + "/api/sessions/" + sid + "/state").json()["state"]
+        assert state["model"] == {"name": "another-model", "reasoning_effort": "high"}
+        snap = client.get(prefix + "/api/session", params={"session_id": sid}).json()["snapshot"]
+        assert snap["model"] == "another-model:high"
+        assert [t["kind"] for t in snap["turns"]] == ["assistant"]
+
+        # reasoning_effort="default" clears explicit effort; null keeps profile default.
+        reset_resp = client.post(
+            prefix + "/api/sessions",
+            json={"model": "another-model", "reasoning_effort": "default"},
+        )
+        assert reset_resp.status_code == 200
+        assert reset_resp.json()["snapshot"]["model"] == "another-model:default"
+        null_resp = client.post(
+            prefix + "/api/sessions",
+            json={"model": None, "reasoning_effort": None},
+        )
+        assert null_resp.status_code == 200
+        assert null_resp.json()["snapshot"]["model"] == "scripted-model:default"

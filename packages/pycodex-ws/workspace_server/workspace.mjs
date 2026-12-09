@@ -1,6 +1,6 @@
 import {Composer, mountContentViews} from "./content_views.mjs";
 import {
-  encodeViewPath, frontendUrl, readStorage, reconcileChildren, relativeUrl, writeStorage,
+  encodeViewPath, frontendUrl, isNearBottom, readStorage, reconcileChildren, relativeUrl, writeStorage,
 } from "./workspace_dom.mjs";
 import {createMarkdownRenderer, createViewLinkHandlers, installMarkdownCopyHandler} from "./markdown.mjs";
 import {createConversationRenderer} from "./conversation.mjs";
@@ -48,6 +48,7 @@ let sessionCloseRequest = null;
 let closingSession = false;
 const contextMeter = document.getElementById("contextMeter");
 const contextMeterValue = document.getElementById("contextMeterValue");
+let contextDetailsControl = null;
 const activeSessionKey = "pycodex.workspace.activeSession:" + window.location.pathname;
 const customizeSessionsKey = "pycodex.workspace.customizeSessions:" + window.location.pathname;
 const builtinFrontend = new URLSearchParams(window.location.search).get("builtin") === "1";
@@ -688,8 +689,32 @@ function updatePromptPlaceholder(snapshot = null) {
   prompt.setAttribute("aria-label", label);
 }
 
+function activeExtraContextualUserMessages(snapshot = null) {
+  if (snapshot && Array.isArray(snapshot.extra_contextual_user_messages)) {
+    return snapshot.extra_contextual_user_messages;
+  }
+  const state = sessionUI.activeId ? stateForSession(sessionUI.activeId) : null;
+  return state && Array.isArray(state.extraContextualUserMessages)
+    ? state.extraContextualUserMessages
+    : null;
+}
+
 function updateContextMeter(snapshot = null) {
   const session = snapshot || sessionById(sessionUI.activeId);
+  const extraMessages = activeExtraContextualUserMessages(snapshot);
+  const extraCountEl = document.getElementById("extraContextCount");
+  const viewExtraButton = document.getElementById("viewExtraContext");
+  if (extraCountEl) {
+    extraCountEl.textContent = extraMessages === null ? "—" : String(extraMessages.length);
+  }
+  if (viewExtraButton) {
+    const label = extraMessages === null
+      ? "View extra contextual messages"
+      : `View extra contextual messages (${extraMessages.length})`;
+    viewExtraButton.title = label;
+    viewExtraButton.setAttribute("aria-label", label);
+  }
+  if (contextDetailsControl) contextDetailsControl.syncExtraContext();
   if (!session) return;
   const percent = session.context_remaining_percent;
   const compact = session.auto_compact_token_limit;
@@ -836,42 +861,124 @@ function renderQueueHint(inputs) {
   }
 }
 
-async function markVisibleFinalRead() {
-  if (sessionsOpen && mobileSessionsMedia.matches) return;
-  if (document.visibilityState !== "visible" || !document.hasFocus()) return;
-  const sessionId = sessionUI.activeId;
-  const session = sessionById(sessionId);
-  if (!session || !session.unread || !session.last_final_id) return;
-  const state = stateForSession(sessionId);
-  if (state.readingFinalId || !log.getClientRects().length) return;
-  const finalId = session.last_final_id;
-  const final = Array.from(log.querySelectorAll("[data-final-id]"))
-    .find(element => element.dataset.finalId === finalId && element.dataset.sessionId === sessionId);
-  if (!final) return;
-  const viewport = log.getBoundingClientRect();
-  const rect = final.getBoundingClientRect();
-  if (Math.min(rect.bottom, viewport.bottom, window.innerHeight) <= Math.max(rect.top, viewport.top, 0) ||
-      Math.min(rect.right, viewport.right, window.innerWidth) <= Math.max(rect.left, viewport.left, 0)) return;
-  state.readingFinalId = finalId;
-  try {
-    const response = await fetch(relativeUrl(`api/sessions/${encodeURIComponent(sessionId)}/read`), {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({final_id: finalId}),
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const payload = await response.json();
-    const current = sessionById(sessionId);
-    const saved = payload.sessions.find(item => item.id === sessionId);
-    if (current && saved && current.last_final_id === saved.last_final_id) {
-      current.unread = saved.unread;
-      renderTabs();
+function createReadTracker({
+  log,
+  isBlocked,
+  getActiveSessionId,
+  sessionById,
+  stateForSession,
+  renderTabs,
+  showToast,
+}) {
+  let pendingFrame = 0;
+  let pendingAllowUnfocused = false;
+  let gesturedSessionId = "";
+  let gesturedFinalId = "";
+
+  async function checkNow(allowUnfocused) {
+    if (isBlocked() || document.visibilityState !== "visible") return;
+    const sessionId = getActiveSessionId();
+    const session = sessionById(sessionId);
+    if (!session || !session.unread || !session.last_final_id) return;
+    const state = stateForSession(sessionId);
+    if (state.readingFinalId || !log.getClientRects().length) return;
+    const finalId = session.last_final_id;
+    // Never confirm a reply whose snapshot has not yet finished rendering into the active view.
+    if (state.renderedFinalId !== finalId) return;
+    const hasMatchingGesture = gesturedSessionId === sessionId && gesturedFinalId === finalId;
+    if (!allowUnfocused && !hasMatchingGesture && !document.hasFocus()) return;
+    const viewport = log.getBoundingClientRect();
+    const visibleRight = Math.min(viewport.right, window.innerWidth);
+    const visibleLeft = Math.max(viewport.left, 0);
+    const visibleBottom = Math.min(viewport.bottom, window.innerHeight);
+    if (visibleRight <= visibleLeft || visibleBottom <= Math.max(viewport.top, 0)) return;
+    const final = Array.from(log.querySelectorAll("[data-final-id]"))
+      .find(element => element.dataset.finalId === finalId && element.dataset.sessionId === sessionId);
+    if (final) {
+      const rect = final.getBoundingClientRect();
+      // Mark read once the reply/error enters the viewport or has been scrolled past (above viewport).
+      // Keep unread while the user is still scrolled above it (rect.top >= visibleBottom).
+      if (rect.top >= visibleBottom ||
+          Math.min(rect.right, visibleRight) <= Math.max(rect.left, visibleLeft)) return;
+    } else if (state.renderedHasFinalDom || !isNearBottom(log)) {
+      return;
     }
-  } catch (error) {
-    showToast("Unable to mark reply as read: " + error.message);
-  } finally {
-    state.readingFinalId = "";
+    if (hasMatchingGesture) {
+      gesturedSessionId = "";
+      gesturedFinalId = "";
+    }
+    state.readingFinalId = finalId;
+    try {
+      const response = await fetch(relativeUrl(`api/sessions/${encodeURIComponent(sessionId)}/read`), {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({final_id: finalId}),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload = await response.json();
+      const current = sessionById(sessionId);
+      const saved = payload.sessions.find(item => item.id === sessionId);
+      if (saved && !saved.unread && saved.last_final_id === finalId) {
+        state.readFinalId = finalId;
+      }
+      if (current && saved && current.last_final_id === saved.last_final_id) {
+        current.unread = saved.unread;
+        renderTabs();
+      }
+    } catch (error) {
+      showToast("Unable to mark reply as read: " + error.message);
+    } finally {
+      state.readingFinalId = "";
+      const latest = sessionById(sessionId);
+      if (latest && latest.unread && latest.last_final_id && latest.last_final_id !== finalId) {
+        schedule();
+      }
+    }
   }
+
+  function schedule({allowUnfocused = false} = {}) {
+    if (allowUnfocused) pendingAllowUnfocused = true;
+    if (pendingFrame) return;
+    pendingFrame = requestAnimationFrame(() => {
+      pendingFrame = 0;
+      const allow = pendingAllowUnfocused;
+      pendingAllowUnfocused = false;
+      checkNow(allow);
+    });
+  }
+
+  function installListeners({chat, prompt}) {
+    const onUserGesture = () => {
+      const sid = getActiveSessionId();
+      const renderedId = sid ? stateForSession(sid).renderedFinalId : "";
+      if (sid && renderedId) {
+        gesturedSessionId = sid;
+        gesturedFinalId = renderedId;
+      }
+      schedule({allowUnfocused: true});
+    };
+    log.addEventListener("wheel", onUserGesture, {passive: true});
+    log.addEventListener("touchmove", onUserGesture, {passive: true});
+    chat?.addEventListener("pointerdown", onUserGesture);
+    prompt.addEventListener("focus", onUserGesture);
+    prompt.addEventListener("keydown", onUserGesture);
+  }
+
+  return {schedule, installListeners};
+}
+
+const readTracker = createReadTracker({
+  log,
+  isBlocked: () => sessionsOpen && mobileSessionsMedia.matches,
+  getActiveSessionId: () => sessionUI.activeId,
+  sessionById: id => sessionById(id),
+  stateForSession: id => stateForSession(id),
+  renderTabs: () => renderTabs(),
+  showToast,
+});
+
+function markVisibleFinalRead(options) {
+  readTracker.schedule(options);
 }
 
 async function submitPrompt(text, draft = null) {
@@ -901,6 +1008,7 @@ async function submitPrompt(text, draft = null) {
     if (payload.snapshot) {
       if (payload.sessions) updateSessions(payload.sessions);
       renderSnapshot(payload.snapshot);
+      markVisibleFinalRead({allowUnfocused: true});
     } else {
       setSpinner("");
     }
@@ -971,6 +1079,7 @@ document.getElementById("contextBlockRemove").addEventListener("click", () => {
 });
 
 log.addEventListener("scroll", sessionUI.saveScroll);
+readTracker.installListeners({chat: document.querySelector(".chat"), prompt});
 installDialogs({
   getSessions: () => sessionUI.sessions, stateForSession, createSession, selectSession,
   openView: (...args) => contentTabs.open(...args), showToast, markCustomizeSession,
@@ -1096,7 +1205,7 @@ document.querySelectorAll("[data-pane]").forEach((button) => {
       resizePrompt();
       restoreSessionScroll();
     }
-    requestAnimationFrame(markVisibleFinalRead);
+    markVisibleFinalRead();
   });
 });
 window.addEventListener("resize", () => {
@@ -1104,16 +1213,16 @@ window.addEventListener("resize", () => {
   syncSidebarOverlay();
   resizePrompt();
   restoreSessionScroll();
-  requestAnimationFrame(markVisibleFinalRead);
+  markVisibleFinalRead();
 });
-window.addEventListener("focus", () => requestAnimationFrame(markVisibleFinalRead));
+window.addEventListener("focus", () => markVisibleFinalRead());
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") {
     if (!sessionsPinned) setSessionsOpen(false);
     return;
   }
   pollSession();
-  requestAnimationFrame(markVisibleFinalRead);
+  markVisibleFinalRead();
 });
 
 document.addEventListener("animationstart", event => {
@@ -1134,12 +1243,15 @@ new MutationObserver(syncMobileSessionFloat).observe(workspace, {
 setSessionsOpen(sessionsOpen);
 requestAnimationFrame(() => requestAnimationFrame(() => workspace.classList.add("sessions-ready")));
 loadChatWidth();
-setupContextDetails({
-  getActiveSessionId: () => sessionUI.activeId, frontendEvents,
+contextDetailsControl = setupContextDetails({
+  getActiveSessionId: () => sessionUI.activeId,
+  getExtraContextualUserMessages: () => activeExtraContextualUserMessages(),
+  frontendEvents,
   openTranscript: (...args) => contentTabs.openTranscript(...args),
   fillRuntimeInfo: () => fillRuntimeInfo({
     getActiveSessionId: () => sessionUI.activeId, stateForSession, closeContextBlock, composer, showToast,
   }),
+  showToast,
 });
 resizePrompt();
 document.querySelectorAll(".content-tabs").forEach(tabs => {

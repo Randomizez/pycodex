@@ -1,8 +1,12 @@
 import asyncio
 import json
+import os
+import tempfile
 import typing
 from dataclasses import dataclass
 from pathlib import Path
+
+import anyio
 
 from pycodex.utils import uuid7_string
 from pycodex.utils.session_persist import resolve_codex_home
@@ -27,6 +31,36 @@ from .session_view import session_timing
 from .workspace_views import WorkspaceViewStore
 
 SessionFactory = typing.Callable[[], object]
+
+
+def _require_utf8_text(text: str, field_name: str) -> str:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("{0} must be valid UTF-8".format(field_name)) from exc
+    return text
+
+
+def normalize_extra_contextual_user_messages(value) -> "typing.Tuple[str, ...]":
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        text = _require_utf8_text(value, "extra_contextual_user_messages").strip()
+        return (text,) if text else ()
+    if isinstance(value, (list, tuple)):
+        result = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError(
+                    "extra_contextual_user_messages must be a string or list of strings"
+                )
+            text = _require_utf8_text(item, "extra_contextual_user_messages").strip()
+            if text:
+                result.append(text)
+        return tuple(result)
+    raise ValueError(
+        "extra_contextual_user_messages must be a string or list of strings"
+    )
 
 
 class WorkspaceStateStore:
@@ -57,6 +91,14 @@ class WorkspaceStateStore:
                 ):
                     raise ValueError("invalid or duplicate workspace tab id")
                 seen_ids.add(tab_id)
+            if "extra_contextual_user_messages" in tab:
+                raw_extra = tab["extra_contextual_user_messages"]
+                if not isinstance(raw_extra, list) or any(
+                    not isinstance(item, str) for item in raw_extra
+                ):
+                    raise ValueError(
+                        "workspace state tab `extra_contextual_user_messages` must be a list of strings"
+                    )
         return tabs
 
     def save_tabs(self, tabs: "typing.Iterable[typing.Dict[str, object]]") -> None:
@@ -71,8 +113,22 @@ class WorkspaceStateStore:
             )
             + "\n"
         )
+        encoded = payload.encode("utf-8")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(payload, encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            dir=str(self.path.parent),
+            prefix=self.path.name + ".",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            try:
+                handle.write(encoded)
+                handle.flush()
+                handle.close()
+                os.replace(str(tmp_path), str(self.path))
+            finally:
+                if tmp_path.exists():
+                    tmp_path.unlink()
 
 
 class WorkspaceSessionManager:
@@ -155,6 +211,13 @@ class WorkspaceSessionManager:
             return str(Path(self.peer_config.work_dir).resolve())
         return str(Path.cwd().resolve())
 
+    def _default_workspace_context_messages(self) -> "typing.Tuple[str, ...]":
+        if self.peer_config is None:
+            return ()
+        return normalize_extra_contextual_user_messages(
+            self.peer_config.workspace_context
+        )
+
     def set_persist_callback(
         self,
         callback: "typing.Union[typing.Callable[[], None], None]",
@@ -216,6 +279,9 @@ class WorkspaceSessionManager:
                 tab["profile"] if has_profile_key else self.default_profile
             )
             saved_id = tab.get("id")
+            saved_extra = normalize_extra_contextual_user_messages(
+                tab.get("extra_contextual_user_messages")
+            )
             try:
                 if local_refresh_error is not None and (
                     not has_profile_key or not is_peer_profile(tab_profile)
@@ -228,6 +294,7 @@ class WorkspaceSessionManager:
                     profile=tab_profile,
                     allow_cached_peer=True,
                     session_id=saved_id,
+                    extra_contextual_user_messages=saved_extra,
                 )
             except FileNotFoundError:
                 raise
@@ -242,6 +309,7 @@ class WorkspaceSessionManager:
                     error=str(exc),
                     unresolved_default=not has_profile_key,
                     session_id=saved_id,
+                    extra_contextual_user_messages=saved_extra,
                 )
         for session_id in self._session_order:
             self._subscribe_session_state(session_id)
@@ -281,30 +349,56 @@ class WorkspaceSessionManager:
             self._tab_states.clear()
             self._read_final_ids.clear()
 
+    async def _finalize_session(self, session_id: str) -> str:
+        self._subscribe_session_state(session_id)
+        try:
+            self.persist_workspace_state()
+        except BaseException:
+            watcher = self._state_watchers.pop(session_id, None)
+            session = self._sessions.pop(session_id, None)
+            self._tab_states.pop(session_id, None)
+            self._read_final_ids.pop(session_id, None)
+            self._session_order = [
+                item for item in self._session_order if item != session_id
+            ]
+            with anyio.CancelScope(shield=True):
+                if watcher is not None:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+                if session is not None:
+                    await session.close()
+            raise
+        return session_id
+
     async def create_session(
         self,
         title: str = "",
         rollout_path: str = "",
         profile: "typing.Optional[str]" = None,
+        extra_contextual_user_messages: "typing.Union[str, typing.Sequence[str], None]" = None,
+        model: "typing.Optional[str]" = None,
+        reasoning_effort: "typing.Optional[str]" = None,
     ) -> str:
+        session_extras = normalize_extra_contextual_user_messages(
+            extra_contextual_user_messages
+        )
         if not is_peer_profile(profile):
             self.refresh_profiles()
         session_id = await self._create_session(
             title, rollout_path,
             profile=self.default_profile if profile is None else profile,
             allow_cached_peer=False,
+            extra_contextual_user_messages=session_extras,
+            model=model,
+            reasoning_effort=reasoning_effort,
         )
-        self._subscribe_session_state(session_id)
-        self.persist_workspace_state()
-        return session_id
+        return await self._finalize_session(session_id)
 
     async def attach_session(self, session, title="", profile=None) -> str:
         """Register a frontend-owned session for this workspace's current lifetime."""
         session_id = await self._create_session(title, profile=profile, session=session)
         self._tab_states[session_id]["temporary"] = True
-        self._subscribe_session_state(session_id)
-        self.persist_workspace_state()
-        return session_id
+        return await self._finalize_session(session_id)
 
     async def _create_degraded_session(
         self,
@@ -315,9 +409,14 @@ class WorkspaceSessionManager:
         error: str = "",
         unresolved_default: bool = False,
         session_id: "typing.Optional[str]" = None,
+        extra_contextual_user_messages: "typing.Sequence[str]" = (),
     ) -> str:
         server_loop = asyncio.get_running_loop()
         effective_cwd = cwd if cwd is not None else self._default_cwd()
+        session_extras = normalize_extra_contextual_user_messages(
+            extra_contextual_user_messages
+        )
+        combined_extras = self._default_workspace_context_messages() + session_extras
         async with self._get_lock():
             if self._closing:
                 raise ValueError("workspace is shutting down")
@@ -332,6 +431,7 @@ class WorkspaceSessionManager:
                 promote_callback=lambda sid=session_id: self._promote_degraded_session(
                     sid
                 ),
+                extra_contextual_user_messages=combined_extras,
             )
             await degraded.start()
             try:
@@ -353,6 +453,8 @@ class WorkspaceSessionManager:
             }
             if not unresolved_default:
                 tab_state["profile"] = profile
+            if session_extras:
+                tab_state["extra_contextual_user_messages"] = list(session_extras)
             self._tab_states[session_id] = tab_state
             return session_id
 
@@ -413,7 +515,14 @@ class WorkspaceSessionManager:
             rollout_path = str(tab_state.get("rollout_path") or "")
             title = str(tab_state.get("title") or "")
             cwd = tab_state.get("cwd")
+            session_extras = normalize_extra_contextual_user_messages(
+                tab_state.get("extra_contextual_user_messages")
+            )
             try:
+                if session_extras:
+                    await live_session.append_extra_contextual_user_messages(
+                        session_extras
+                    )
                 if rollout_path or title or cwd is not None:
                     await live_session.restore_from_rollout(
                         rollout_path,
@@ -421,7 +530,8 @@ class WorkspaceSessionManager:
                         cwd=str(cwd) if cwd is not None else None,
                     )
             except BaseException:
-                await live_session.close()
+                with anyio.CancelScope(shield=True):
+                    await live_session.close()
                 raise
             if getattr(live_session, "view", None) is not current.view:
                 old_watcher = self._state_watchers.pop(session_id, None)
@@ -444,6 +554,8 @@ class WorkspaceSessionManager:
                 ),
                 "profile": effective_profile,
             }
+            if session_extras:
+                new_state["extra_contextual_user_messages"] = list(session_extras)
             if tab_state.get("temporary"):
                 new_state["temporary"] = True
             self._tab_states[session_id] = new_state
@@ -459,7 +571,13 @@ class WorkspaceSessionManager:
         session=None,
         allow_cached_peer: bool = False,
         session_id: "typing.Optional[str]" = None,
+        extra_contextual_user_messages: "typing.Sequence[str]" = (),
+        model: "typing.Optional[str]" = None,
+        reasoning_effort: "typing.Optional[str]" = None,
     ) -> str:
+        session_extras = normalize_extra_contextual_user_messages(
+            extra_contextual_user_messages
+        )
         if (
             profile is not None
             and not is_peer_profile(profile)
@@ -501,24 +619,34 @@ class WorkspaceSessionManager:
             await self._start_session(session)
 
             try:
+                if session_extras:
+                    await session.append_extra_contextual_user_messages(session_extras)
+                if model is not None:
+                    await session.set_model(model)
+                if reasoning_effort is not None:
+                    await session.set_reasoning_effort(reasoning_effort)
                 if rollout_path or title or cwd is not None:
                     await session.restore_from_rollout(
                         rollout_path, title=title, cwd=cwd
                     )
             except BaseException:
-                await session.close()
+                with anyio.CancelScope(shield=True):
+                    await session.close()
                 raise
 
             self._sessions[session_id] = session
             self._session_order.append(session_id)
             summary = session_summary(session)
-            self._tab_states[session_id] = {
+            tab_state: "typing.Dict[str, object]" = {
                 "id": session_id,
                 "title": str(summary.get("title") or ""),
                 "cwd": summary["cwd"],
                 "rollout_path": rollout_path,
                 "profile": effective_profile,
             }
+            if session_extras:
+                tab_state["extra_contextual_user_messages"] = list(session_extras)
+            self._tab_states[session_id] = tab_state
             return session_id
 
     def _subscribe_session_state(self, session_id: str) -> None:
@@ -568,15 +696,26 @@ class WorkspaceSessionManager:
             session.unsubscribe(subscriber)
 
     def persist_workspace_state(self) -> None:
+        if self._persist_callback is not None:
+            self._persist_callback()
         self._state_store.save_tabs(
             self._tab_states[session_id] for session_id in self._session_order
             if not self._tab_states[session_id].get("temporary")
         )
-        if self._persist_callback is not None:
-            self._persist_callback()
 
     def get(self, session_id: "typing.Union[str, None]" = None) -> object:
         return self._sessions[self.resolve_session_id(session_id)]
+
+    def session_extra_contextual_user_messages(
+        self, session_id: "typing.Union[str, None]" = None
+    ) -> "typing.Tuple[str, ...]":
+        resolved_id = self.resolve_session_id(session_id)
+        tab_state = self._tab_states.get(resolved_id)
+        if not tab_state:
+            return ()
+        return normalize_extra_contextual_user_messages(
+            tab_state.get("extra_contextual_user_messages")
+        )
 
     def resolve_session_id(self, session_id: "typing.Union[str, None]" = None) -> str:
         if session_id:

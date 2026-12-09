@@ -3934,9 +3934,15 @@ async def test_agent_api_creates_and_deletes_profile_sessions_and_reads_peer_nod
                 peer_node = next(n for n in inv["nodes"] if n["id"] == peer.node_id)
                 assert peer_node["meta"]["version"]
                 assert isinstance(peer_node["meta"]["started_at"], int)
+                # Default /api/workspaces omits per-workspace sessions for backward compatibility.
+                assert all("sessions" not in ws for ws in inv["workspaces"])
 
                 help_text = (await local.get("/w/shared/api/help")).text
                 assert "POST B/api/sessions" in help_text
+                assert "model" in help_text and "reasoning_effort" in help_text
+                assert "extra_contextual_user_messages" in help_text
+                assert "POST B/api/sessions/<target>/read" in help_text
+                assert "include_sessions=1" in help_text
                 assert "GET B/api/peer-nodes" in help_text
 
                 # Agent can inspect peer-nodes locally and through /router.
@@ -3957,16 +3963,81 @@ async def test_agent_api_creates_and_deletes_profile_sessions_and_reads_peer_nod
                         "profile": "backup",
                         "title": "ops-session",
                         "name": "coordinator",
+                        "model": "ops-custom-model",
+                        "reasoning_effort": "medium",
                         "prompt": "recover node",
+                        "extra_contextual_user_messages": [
+                            "  ops dynamic rule  ",
+                            "second rule",
+                        ],
                     },
                 )
                 assert created.status_code == 200, created.text
                 ops_sid = created.json()["session_id"]
                 assert created.json()["sessions"][-1]["profile"] == "backup"
+                assert created.json()["snapshot"]["model"] == "ops-custom-model:medium"
+                assert created.json()["snapshot"]["extra_contextual_user_messages"] == [
+                    "ops dynamic rule",
+                    "second rule",
+                ]
                 await eventually(
                     lambda: bool(target_mgr.get(ops_sid).snapshot()["turns"])
                     and target_mgr.get(ops_sid).snapshot()["turns"][-1]["response"]
                     == "done"
+                )
+                ops_session = (
+                    await local.get(prefix + "/api/session", params={"session_id": ops_sid})
+                ).json()
+                assert ops_session["snapshot"]["model"] == "ops-custom-model:medium"
+                assert ops_session["snapshot"]["extra_contextual_user_messages"] == [
+                    "ops dynamic rule",
+                    "second rule",
+                ]
+                ops_final_id = ops_session["snapshot"]["last_final_id"]
+                assert ops_final_id
+                assert next(
+                    s for s in ops_session["sessions"] if s["id"] == ops_sid
+                )["unread"] is True
+
+                # /router/api/workspaces?include_sessions=1 exposes lightweight session summaries.
+                await eventually(
+                    lambda: any(
+                        s["id"] == ops_sid and s["unread"] is True
+                        for ws in gate.state.router.nodes[peer.node_id].workspaces
+                        for s in ws.get("sessions", ())
+                    )
+                )
+                inv_with_sessions = (
+                    await local.get("/router/api/workspaces?include_sessions=1")
+                ).json()
+                peer_ws = next(
+                    ws for ws in inv_with_sessions["workspaces"]
+                    if ws["node_id"] == peer.node_id and ws["id"] == "shared"
+                )
+                ops_summary = next(s for s in peer_ws["sessions"] if s["id"] == ops_sid)
+                assert ops_summary["title"] == "ops-session"
+                assert ops_summary["profile"] == "backup"
+                assert ops_summary["unread"] is True
+                assert ops_summary["last_final_id"] == ops_final_id
+                assert ops_summary["last_assistant"] == "done"
+                assert ops_summary["turn_count"] >= 1
+                assert ops_summary["last_message_at"] > 0
+
+                # Agent token can mark a session reply read via POST .../api/sessions/{id}/read.
+                marked = await local.post(
+                    prefix + "/api/sessions/{0}/read".format(ops_sid),
+                    json={"final_id": ops_final_id},
+                )
+                assert marked.status_code == 200, marked.text
+                assert next(
+                    s for s in marked.json()["sessions"] if s["id"] == ops_sid
+                )["unread"] is False
+                await eventually(
+                    lambda: any(
+                        s["id"] == ops_sid and s["unread"] is False
+                        for ws in gate.state.router.nodes[peer.node_id].workspaces
+                        for s in ws.get("sessions", ())
+                    )
                 )
 
                 # Delete temporary ops session; deleting the last session returns 400.
@@ -3976,13 +4047,352 @@ async def test_agent_api_creates_and_deletes_profile_sessions_and_reads_peer_nod
                 last_del = await local.delete(prefix + "/api/sessions/" + default_sid)
                 assert last_del.status_code == 400
 
-                # Non-allowed mutations (reload, mark-read) remain blocked to agent token.
+                # Non-allowed mutations and non-POST methods on .../read remain blocked to agent token.
                 assert (
                     await local.post(prefix + "/api/reload", json={})
                 ).status_code in (401, 403)
                 assert (
-                    await local.post(
+                    await local.get(
                         prefix + "/api/sessions/{0}/read".format(default_sid),
-                        json={"final_id": "abc"},
                     )
                 ).status_code in (401, 403)
+                assert (
+                    await local.delete(
+                        prefix + "/api/sessions/{0}/read".format(default_sid),
+                    )
+                ).status_code in (401, 403)
+
+
+def test_agent_api_request_allows_session_read_post_only():
+    from pycodex_router.protocol import agent_api_request
+
+    node_id = "a" * 52
+    short_id = node_id[:5]
+    for prefix in (
+        "",
+        "/w/shared",
+        "/n/" + short_id,
+        "/n/" + short_id + "/w/shared",
+        "/n/" + node_id,
+        "/n/" + node_id + "/w/shared",
+    ):
+        assert agent_api_request(
+            {"type": "http", "method": "POST", "path": prefix + "/api/sessions/tab-1/read"}
+        ) is True
+        assert agent_api_request(
+            {"type": "http", "method": "POST", "path": prefix + "/api/sessions/read/read"}
+        ) is True
+        assert agent_api_request(
+            {"type": "http", "method": "DELETE", "path": prefix + "/api/sessions/read"}
+        ) is True
+        assert agent_api_request(
+            {"type": "http", "method": "POST", "path": prefix + "/api/sessions/read"}
+        ) is False
+        for blocked_method in ("GET", "DELETE", "PUT", "PATCH"):
+            assert agent_api_request(
+                {
+                    "type": "http",
+                    "method": blocked_method,
+                    "path": prefix + "/api/sessions/tab-1/read",
+                }
+            ) is False
+        assert agent_api_request(
+            {"type": "http", "method": "POST", "path": prefix + "/api/sessions/tab-1/other"}
+        ) is False
+        assert agent_api_request(
+            {"type": "http", "method": "POST", "path": prefix + "/api/sessions//read"}
+        ) is False
+
+
+@pytest.mark.asyncio
+async def test_router_workspaces_include_sessions_truncation_validation_and_compat(tmp_path):
+    from pycodex_router.server import validate_inventory
+    from test_workspace_server import make_session
+    from workspace_server.app import _router_inventory, _router_session_summary
+
+    long_reply = "A" * 2000
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    mgr = WorkspaceSessionManager(
+        lambda: make_session(
+            model=ScriptedModelClient(
+                response_factory=lambda prompt, count: ModelResponse([AssistantMessage(long_reply)])
+            ),
+            cwd=ws_dir,
+        ),
+        ws_dir / "state",
+    )
+    reg = WorkspaceRegistry(
+        [WorkspaceEntry(WorkspaceDefinition("main", ws_dir / "state", ws_dir, False), mgr)]
+    )
+    app = create_multi_workspace_app(reg, "ws-pw")
+    gate = create_app("router-password")
+
+    # Default 0-arg app.state.router_inventory() stays 7-field for old v0.7.10 outer shells.
+    async with serve_router(gate) as (address, target):
+        attach_router(app, target, 6008)
+        async with serve(app):
+            assert all("sessions" not in item for item in app.state.router_inventory())
+            assert all("sessions" in item for item in app.state.router_inventory(include_sessions=True))
+            # Also attach a legacy device reporting 7-field inventory without `sessions`
+            # and an unverified device whose sessions must never leak.
+            async with device(Starlette(), target, name="legacy", workspaces=lambda: [workspace_record("legacy-ws")]) as legacy:
+                async with device(Starlette(), target, name="unverified", workspaces=lambda: [workspace_record("hidden-ws")]) as unverified:
+                    new_client = app.state.router_client
+                    await eventually(
+                        lambda: new_client.connected and legacy.connected and unverified.connected
+                    )
+                    sid = mgr.list_sessions()[0]["id"]
+                    await mgr.get(sid).submit("say long")
+                    await eventually(
+                        lambda: bool(mgr.get(sid).snapshot()["turns"])
+                        and mgr.get(sid).snapshot()["turns"][-1]["response"] == long_reply
+                    )
+                    await eventually(
+                        lambda: any(
+                            s["id"] == sid and s["last_assistant"].endswith("...")
+                            for ws in gate.state.router.nodes[new_client.node_id].workspaces
+                            for s in ws.get("sessions", ())
+                        )
+                    )
+
+                    # Unauthenticated callers get 401.
+                    async with ip_browser(address) as anon:
+                        assert (await anon.get("/api/workspaces?include_sessions=1")).status_code == 401
+
+                    # Router-only browser login does NOT expose per-session previews from password-protected devices.
+                    async with ip_browser(address) as browser:
+                        await login(browser)
+                        await verify_device(browser, new_client.node_id)
+                        await verify_device(browser, legacy.node_id)
+
+                        plain = (await browser.get("/api/workspaces")).json()
+                        assert all("sessions" not in ws for ws in plain["workspaces"])
+                        browser_detailed = (await browser.get("/api/workspaces?include_sessions=1")).json()
+                        assert all("sessions" not in ws for ws in browser_detailed["workspaces"])
+
+                    # Trusted agent_access caller gets lightweight sessions on verified new nodes only.
+                    async with ip_browser(address) as agent_http:
+                        headers = {"Authorization": "Bearer " + new_client._identity_key}
+                        agent_plain = (await agent_http.get("/api/workspaces", headers=headers)).json()
+                        assert all("sessions" not in ws for ws in agent_plain["workspaces"])
+                        detailed = (
+                            await agent_http.get("/api/workspaces?include_sessions=1", headers=headers)
+                        ).json()
+                        assert all(ws["node_id"] != unverified.node_id for ws in detailed["workspaces"])
+                        new_ws = next(ws for ws in detailed["workspaces"] if ws["node_id"] == new_client.node_id)
+                        legacy_ws = next(ws for ws in detailed["workspaces"] if ws["node_id"] == legacy.node_id)
+                        assert "sessions" not in legacy_ws
+                        assert len(new_ws["sessions"]) == 1
+                        s0 = new_ws["sessions"][0]
+                        assert s0["id"] == sid
+                        assert len(s0["last_assistant"]) <= 240
+                        assert s0["last_assistant"].endswith("...")
+
+    # Direct validate_inventory rejection checks for malformed sessions payloads.
+    valid_session = {
+        "id": "s1",
+        "title": "Demo",
+        "profile": None,
+        "running": False,
+        "unread": False,
+        "last_final_id": "",
+        "turn_count": 0,
+        "spinner": "",
+        "last_assistant": "",
+        "last_notice": "",
+        "last_message_at": 0,
+        "last_user_at": 0,
+        "context_remaining_percent": 100,
+    }
+    good = workspace_record()
+    good["sessions"] = [valid_session]
+    assert validate_inventory([good])[0]["sessions"][0]["id"] == "s1"
+
+    bad_variants = [
+        "not-a-list",
+        [dict(valid_session, extra_key=1)],
+        [{k: v for k, v in valid_session.items() if k != "unread"}],
+        [valid_session, dict(valid_session)],  # duplicate id
+        [dict(valid_session, id="bad/id")],
+        [dict(valid_session, running=1)],
+        [dict(valid_session, last_message_at=True)],
+        [dict(valid_session, last_message_at=-1)],
+        [dict(valid_session, last_message_at=10 ** 400)],
+        [dict(valid_session, last_user_at=float("nan"))],
+        [dict(valid_session, last_assistant="x" * 1025)],
+        [dict(valid_session, title="\ud800")],
+        [dict(valid_session, context_remaining_percent=101)],
+        [dict(valid_session, context_remaining_percent=10 ** 400)],
+    ]
+    for bad_sessions in bad_variants:
+        bad_ws = workspace_record()
+        bad_ws["sessions"] = bad_sessions
+        with pytest.raises(ValueError):
+            validate_inventory([bad_ws])
+
+    # _router_session_summary sanitizes huge ints, inf/nan/negative timestamps & lone surrogates safely.
+    sanitized = _router_session_summary({
+        "id": "s-\ud800-1",
+        "title": "ok-\ud800",
+        "profile": "prof-\ud800",
+        "running": False,
+        "unread": False,
+        "last_final_id": "f-\ud800",
+        "turn_count": -2,
+        "spinner": "",
+        "last_assistant": "reply",
+        "last_notice": "",
+        "last_message_at": 10 ** 400,
+        "last_user_at": float("nan"),
+        "context_remaining_percent": 10 ** 400,
+    })
+    assert sanitized["last_message_at"] == 0
+    assert sanitized["last_user_at"] == 0
+    assert sanitized["context_remaining_percent"] is None
+    encoded_sanitized = encode({"type": "workspaces", "workspaces": [dict(workspace_record(), sessions=[sanitized])]})
+    assert isinstance(encoded_sanitized, str)
+    validate_inventory([dict(workspace_record(), sessions=[sanitized])])
+
+    # Simulated v0.7.10 router (accepts direct+meta, omits inventory_sessions, rejects `sessions` with 1008):
+    # 1) Non-empty initial inventory falls back by dropping ONLY `sessions` while keeping direct+meta.
+    # 2) Empty initial inventory disables `sessions` immediately from `registered` reply so later refresh never 1008s!
+    received_registers = []
+    received_refreshes = []
+
+    async def legacy_v0710_control(websocket):
+        await websocket.accept()
+        msg = decode(await websocket.receive_text())
+        received_registers.append(msg)
+        if any("sessions" in ws for ws in msg.get("workspaces", ())):
+            await websocket.close(code=1008)
+            return
+        await websocket.send_text(
+            encode({
+                "type": "registered",
+                "id": device_id(msg["identity_key"]),
+                "api_url": None,
+                "direct": True,
+            })
+        )
+        try:
+            while True:
+                update = decode(await websocket.receive_text())
+                received_refreshes.append(update)
+                assert all("sessions" not in ws for ws in update.get("workspaces", ()))
+        except WebSocketDisconnect:
+            pass
+
+    legacy_router = Starlette(routes=[WebSocketRoute("/tunnel/control", legacy_v0710_control)])
+    async with serve(legacy_router) as base:
+        ws_target = "key@" + base.split("://", 1)[1]
+        record_with_sessions = workspace_record()
+        record_with_sessions["sessions"] = [valid_session]
+        client = RouterClient(
+            Starlette(),
+            ws_target,
+            "node-fallback",
+            6007,
+            lambda include_sessions=False: [
+                dict(record_with_sessions) if include_sessions else workspace_record()
+            ],
+            refresh_seconds=0.05,
+        )
+        await client.start()
+        try:
+            await eventually(lambda: client.connected)
+            assert len(received_registers) == 2
+            assert "sessions" in received_registers[0]["workspaces"][0]
+            assert "sessions" not in received_registers[1]["workspaces"][0]
+            assert "meta" in received_registers[1]
+            assert client._router_supports_direct is True
+        finally:
+            await client.close()
+
+        # Empty initial inventory -> later workspace added -> zero 1008 disconnects on refresh!
+        received_registers.clear()
+        received_refreshes.clear()
+        dynamic = {"items": []}
+        client2 = RouterClient(
+            Starlette(),
+            ws_target,
+            "node-empty-first",
+            6008,
+            lambda include_sessions=False: [
+                dict(record_with_sessions) if include_sessions else workspace_record()
+                for _ in dynamic["items"]
+            ],
+            refresh_seconds=0.04,
+        )
+        await client2.start()
+        try:
+            await eventually(lambda: client2.connected)
+            assert len(received_registers) == 1
+            dynamic["items"] = [1]
+            await eventually(
+                lambda: any(len(u.get("workspaces", ())) == 1 for u in received_refreshes)
+            )
+            assert len(received_registers) == 1  # never reconnected!
+        finally:
+            await client2.close()
+
+    # ReloadableApp.router_inventory stays 7-field on 0-arg calls (legacy RouterClient)
+    # and exposes `sessions` when new RouterClient passes include_sessions=True;
+    # older 0-arg callbacks continue to work cleanly without crashing.
+    from workspace_server.owned_process import ReloadableApp
+
+    shell = ReloadableApp(lambda: app)
+    assert all("sessions" not in item for item in shell.router_inventory())
+    assert all("sessions" in item for item in shell.router_inventory(include_sessions=True))
+    modern_client = RouterClient(
+        shell.current_app,
+        "key@127.0.0.1:6000",
+        "modern-shell",
+        6009,
+        shell.router_inventory,
+    )
+    assert all("sessions" in item for item in modern_client._inventory_payload())
+    legacy_cb_client = RouterClient(
+        app,
+        "key@127.0.0.1:6000",
+        "legacy-cb",
+        6010,
+        lambda: app.state.router_inventory(),
+    )
+    assert all("sessions" not in item for item in legacy_cb_client._inventory_payload())
+
+    # _router_inventory size budget guard accounts for wire encode() (ensure_ascii=True CJK/emoji expansion)!
+    class HugeCjkRegistry:
+        def list_workspaces(self):
+            return [
+                {
+                    "id": "ws-{0}".format(i),
+                    "work_dir": "/tmp/ws",
+                    "state_path": "/tmp/ws/state",
+                    "enable_board": False,
+                    "sessions": [
+                        {
+                            "id": "s-{0}-{1}".format(i, j),
+                            "title": "中文标题" * 45,
+                            "profile": "prof",
+                            "running": False,
+                            "unread": False,
+                            "last_final_id": "f" * 64,
+                            "turn_count": 3,
+                            "spinner": "",
+                            "last_assistant": "中" * 240,
+                            "last_notice": "🚀" * 120,
+                            "last_message_at": 100,
+                            "last_user_at": 100,
+                            "context_remaining_percent": 90,
+                        }
+                        for j in range(30)
+                    ],
+                }
+                for i in range(25)
+            ]
+
+    bounded = _router_inventory(HugeCjkRegistry(), include_sessions=True)
+    wire_frame = encode({"type": "workspaces", "workspaces": bounded}).encode("utf-8")
+    assert len(wire_frame) <= 900 * 1024
+    validate_inventory(bounded)

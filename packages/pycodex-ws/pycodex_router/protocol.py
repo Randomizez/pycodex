@@ -59,7 +59,7 @@ def agent_api_request(scope):
         return False
     match = re.fullmatch(
         r"(?:/n/[a-z2-7]{5}(?:[a-z2-7]{47})?)?(?:/w/[^/]+)?/api/"
-        r"(workspaces|sessions|sessions/[^/]+|session|session/message|help|peer-nodes|peer-nodes/[a-z2-7]{52}/profiles)",
+        r"(workspaces|sessions|sessions/[^/]+(?:/read)?|session|session/message|help|peer-nodes|peer-nodes/[a-z2-7]{52}/profiles)",
         route_path(scope),
     )
     if match is None:
@@ -71,6 +71,8 @@ def agent_api_request(scope):
     if endpoint == "sessions":
         return method in {"GET", "POST"}
     if endpoint.startswith("sessions/"):
+        if endpoint.count("/") == 2:
+            return method == "POST"
         return method == "DELETE"
     return method == "GET"
 

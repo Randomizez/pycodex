@@ -241,7 +241,8 @@ def external_call_routes(resolve_workspace, prefix=""):
                 )
                 system_prompt_override = cfg.system_prompt
             else:
-                source = manager.get()
+                source_id = manager.resolve_session_id()
+                source = manager.get(source_id)
                 if isinstance(source, ThreadedWorkspaceInteractiveSession):
                     source = source._session
                 if not hasattr(source, "runtime"):
@@ -254,6 +255,12 @@ def external_call_routes(resolve_workspace, prefix=""):
                     else source.runtime.agent.tool_registry.names()
                 )
                 extra_contextual = source_config.extra_contextual_user_messages
+                session_extras = manager.session_extra_contextual_user_messages(source_id)
+                if (
+                    session_extras
+                    and extra_contextual[-len(session_extras):] == session_extras
+                ):
+                    extra_contextual = extra_contextual[:-len(session_extras)]
                 system_prompt_override = source_config.base_instructions_override
             connection = ExternalCallSession(lambda c: active.pop((manager, c.token), None))
             session = ThreadedWorkspaceInteractiveSession(partial(

@@ -1,3 +1,4 @@
+import collections.abc
 import json
 import typing
 from copy import deepcopy
@@ -238,6 +239,38 @@ class ContextManager:
         self._fork_context: "typing.Union[ForkContext, None]" = None
         self._last_context: "typing.Union[ForkContext, None]" = None
         self._fork_local_context: "typing.Tuple[ContextMessage, ...]" = ()
+
+    @property
+    def extra_contextual_user_messages(self) -> "typing.Tuple[str, ...]":
+        return self._extra_contextual_user_messages
+
+    def append_extra_contextual_user_messages(
+        self, messages: "typing.Union[str, typing.Iterable[str]]"
+    ) -> "typing.Tuple[str, ...]":
+        if isinstance(messages, str):
+            raw_messages: "typing.Tuple[str, ...]" = (messages,)
+        elif isinstance(messages, (bytes, bytearray, dict)) or not isinstance(
+            messages, collections.abc.Iterable
+        ):
+            raise TypeError(
+                "extra_contextual_user_messages must be a string or iterable of strings"
+            )
+        else:
+            raw_messages = tuple(messages)
+            if any(not isinstance(message, str) for message in raw_messages):
+                raise TypeError(
+                    "extra_contextual_user_messages items must be strings"
+                )
+        added = tuple(
+            text
+            for text in (_normalize_text(message) for message in raw_messages)
+            if text is not None
+        )
+        if added:
+            combined = self._extra_contextual_user_messages + added
+            self._extra_contextual_user_messages = combined
+            self.config = replace(self.config, extra_contextual_user_messages=combined)
+        return self._extra_contextual_user_messages
 
     def get_turn_metadata(self, turn_id: "str") -> "JSONDict":
         metadata: "JSONDict" = {"turn_id": turn_id}

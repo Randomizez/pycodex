@@ -2744,3 +2744,273 @@ async def test_workspace_tab_id_validation_and_degraded_persistence(tmp_path):
         assert store.load_tabs()[0]["id"] == "stable-degraded-tab-01"
     finally:
         await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_extra_contextual_user_messages_persistence_and_degraded_promotion(tmp_path):
+    from workspace_server.peer_profiles import PeerWorkspaceConfig
+
+    state_prefix = tmp_path / "extra_ctx"
+    state_file = tmp_path / "extra_ctx.pycodex-ws.json"
+
+    for bad_extra in ("not-a-list", 123, ["ok", 42], ["ok", None]):
+        raw = json.dumps(
+            {
+                "version": 1,
+                "tabs": [
+                    {
+                        "id": "tab-1",
+                        "title": "Bad",
+                        "rollout_path": "",
+                        "extra_contextual_user_messages": bad_extra,
+                    }
+                ],
+            }
+        )
+        state_file.write_text(raw, encoding="utf-8")
+        mgr = WorkspaceSessionManager(make_session, state_prefix)
+        with pytest.raises(ValueError, match="extra_contextual_user_messages"):
+            await mgr.start()
+        assert state_file.read_text(encoding="utf-8") == raw
+
+    state_file.unlink()
+    canvas_context = "Workspace default canvas context"
+
+    def make_canvas_session():
+        session = make_session(cwd=tmp_path)
+        session.runtime.agent.context_manager.append_extra_contextual_user_messages(
+            (canvas_context,)
+        )
+        return session
+
+    peer_cfg = PeerWorkspaceConfig(
+        config_path=tmp_path / "config.toml",
+        launch_profile=None,
+        work_dir=tmp_path,
+        toolset=None,
+        workspace_context=canvas_context,
+        system_prompt=None,
+        timeout_seconds=30.0,
+        vllm_endpoint=None,
+    )
+    mgr = WorkspaceSessionManager(
+        make_canvas_session,
+        state_prefix,
+        peer_config=peer_cfg,
+    )
+    await mgr.start()
+    try:
+        default_sid = mgr.list_sessions()[0]["id"]
+        custom_sid = await mgr.create_session(
+            title="Custom",
+            extra_contextual_user_messages=["  session rule 1 ", "   ", "session rule 2"],
+        )
+        assert mgr.get(default_sid).snapshot()["extra_contextual_user_messages"] == [
+            canvas_context
+        ]
+        assert mgr.get(custom_sid).snapshot()["extra_contextual_user_messages"] == [
+            canvas_context,
+            "session rule 1",
+            "session rule 2",
+        ]
+        saved_tabs = WorkspaceStateStore(state_file).load_tabs()
+        assert "extra_contextual_user_messages" not in saved_tabs[0]
+        assert saved_tabs[1]["extra_contextual_user_messages"] == [
+            "session rule 1",
+            "session rule 2",
+        ]
+        # Run a turn so custom_sid has a rollout file to restore on restart.
+        await mgr.get(custom_sid).submit("hello")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and mgr.get(custom_sid).snapshot()["running"]:
+            await asyncio.sleep(0.01)
+    finally:
+        await mgr.close()
+
+    # Restart and verify restoration preserves order without duplicating workspace default.
+    restarted = WorkspaceSessionManager(
+        make_canvas_session,
+        state_prefix,
+        peer_config=peer_cfg,
+    )
+    await restarted.start()
+    try:
+        assert restarted.get(default_sid).snapshot()["extra_contextual_user_messages"] == [
+            canvas_context
+        ]
+        assert restarted.get(custom_sid).snapshot()["extra_contextual_user_messages"] == [
+            canvas_context,
+            "session rule 1",
+            "session rule 2",
+        ]
+    finally:
+        await restarted.close()
+
+    # Degraded startup shows combined context and promotes cleanly (including threaded use_view path).
+    for threaded_promote in (False, True):
+        broken = {"fail": True}
+
+        def loader():
+            if broken["fail"]:
+                raise ValueError("broken local config")
+            return {}, None
+
+        def promote_factory():
+            if threaded_promote:
+                return ThreadedWorkspaceInteractiveSession(
+                    make_canvas_session, asyncio.get_running_loop()
+                )
+            return make_canvas_session()
+
+        degraded_mgr = WorkspaceSessionManager(
+            promote_factory,
+            state_prefix,
+            profile_loader=loader,
+            peer_config=peer_cfg,
+            allow_degraded_startup=True,
+        )
+        await degraded_mgr.start()
+        try:
+            degraded_session = degraded_mgr.get(custom_sid)
+            assert degraded_session.snapshot()["extra_contextual_user_messages"] == [
+                canvas_context,
+                "session rule 1",
+                "session rule 2",
+            ]
+            degraded_state = (await degraded_session.api_query("state", {}))["state"]
+            assert degraded_state is not None
+            assert degraded_state["extra_contextual_user_messages"] == [
+                canvas_context,
+                "session rule 1",
+                "session rule 2",
+            ]
+            with pytest.raises(RuntimeError, match="broken local config"):
+                await degraded_session.append_extra_contextual_user_messages(["nope"])
+            broken["fail"] = False
+            await degraded_mgr._promote_degraded_session(custom_sid)
+            assert degraded_mgr.get(custom_sid).snapshot()["extra_contextual_user_messages"] == [
+                canvas_context,
+                "session rule 1",
+                "session rule 2",
+            ]
+            promoted_tabs = WorkspaceStateStore(state_file).load_tabs()
+            custom_tab = next(tab for tab in promoted_tabs if tab["id"] == custom_sid)
+            assert custom_tab["extra_contextual_user_messages"] == [
+                "session rule 1",
+                "session rule 2",
+            ]
+        finally:
+            await degraded_mgr.close()
+        if threaded_promote:
+            closed_threaded = ThreadedWorkspaceInteractiveSession(
+                make_canvas_session, asyncio.get_running_loop()
+            )
+            with pytest.raises(RuntimeError, match="shutting down"):
+                await closed_threaded.append_extra_contextual_user_messages(["too early"])
+
+
+def test_pyagy_context_manager_supports_append_extra_contextual_user_messages(tmp_path):
+    from pyagy.context import AgyContextManager
+
+    manager = AgyContextManager(
+        config=ContextConfig(
+            cwd=tmp_path,
+            include_environment_context=False,
+            include_permissions_instructions=False,
+            include_skills_instructions=False,
+            project_doc_max_bytes=0,
+            extra_contextual_user_messages=("workspace canvas",),
+        ),
+        conversation_id="test-conv-extra-ctx",
+        app_data_dir=tmp_path / "agy-app",
+        global_config_dir=tmp_path / "agy-global",
+    )
+    assert manager.append_extra_contextual_user_messages(["  agy extra  "]) == (
+        "workspace canvas",
+        "agy extra",
+    )
+    prompt = manager.build_prompt([UserMessage(text="hi")], [], False)
+    user_context_texts = [
+        part["text"]
+        for item in prompt.input
+        if getattr(item, "role", None) == "user" and getattr(item, "content_items", None)
+        for part in item.content_items
+    ]
+    assert "workspace canvas" in user_context_texts
+    assert "agy extra" in user_context_texts
+    assert user_context_texts.index("workspace canvas") < user_context_texts.index("agy extra")
+
+
+def test_multi_workspace_index_redirect_preserves_session_query(tmp_path):
+    definition = WorkspaceDefinition("demo", tmp_path / "state", tmp_path, False)
+    registry = WorkspaceRegistry([make_entry(definition)])
+    app = create_multi_workspace_app(registry)
+    with TestClient(app) as client:
+        response = client.get(
+            "/w/demo?session=sid-2&keep=1",
+            follow_redirects=False,
+        )
+        assert response.status_code == 307
+        assert response.headers["location"] == "/w/demo/?session=sid-2&keep=1"
+
+
+@pytest.mark.asyncio
+async def test_workspace_state_save_atomic_and_rolls_back_on_failure(tmp_path, monkeypatch):
+    state_prefix = tmp_path / "atomic"
+    state_file = tmp_path / "atomic.pycodex-ws.json"
+    mgr = WorkspaceSessionManager(lambda: make_session(cwd=tmp_path), state_prefix)
+    await mgr.start()
+    try:
+        before_bytes = state_file.read_bytes()
+        before_ids = [s["id"] for s in mgr.list_sessions()]
+        assert len(before_bytes) > 0
+
+        # Invalid UTF-8 surrogate rejected before modifying memory or disk.
+        with pytest.raises(ValueError, match="UTF-8"):
+            await mgr.create_session(extra_contextual_user_messages=["\ud800"])
+        assert [s["id"] for s in mgr.list_sessions()] == before_ids
+        assert state_file.read_bytes() == before_bytes
+
+        # Persistence error on save_tabs rolls back registered tab and preserves existing file intact.
+        orig_save = mgr._state_store.save_tabs
+
+        def boom(_tabs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(mgr._state_store, "save_tabs", boom)
+        with pytest.raises(OSError, match="disk full"):
+            await mgr.create_session(title="Will Rollback")
+        assert [s["id"] for s in mgr.list_sessions()] == before_ids
+        assert state_file.read_bytes() == before_bytes
+
+        # Persistence error on persist_callback (second persistence step) must ALSO leave .pycodex-ws.json
+        # untouched so a restarted manager never recovers the failed tab.
+        monkeypatch.setattr(mgr._state_store, "save_tabs", orig_save)
+
+        def failing_callback():
+            raise IsADirectoryError("workspaces.json is a directory")
+
+        mgr.set_persist_callback(failing_callback)
+        with pytest.raises(IsADirectoryError, match="directory"):
+            await mgr.create_session(title="Callback Rollback")
+        assert [s["id"] for s in mgr.list_sessions()] == before_ids
+        assert state_file.read_bytes() == before_bytes
+    finally:
+        await mgr.close()
+
+    restarted = WorkspaceSessionManager(lambda: make_session(cwd=tmp_path), state_prefix)
+    await restarted.start()
+    try:
+        assert [s["id"] for s in restarted.list_sessions()] == before_ids
+    finally:
+        await restarted.close()
+
+
+def test_turn_completed_backfills_empty_response_for_unread_dom_marker():
+    view = WebSessionView()
+    view.handle_event(TurnStartedEvent("t1", (UserMessage("hi", turn_id="t1"),)))
+    view.handle_event(TurnCompletedEvent("t1", 1, "final output", 0))
+    snap = view.snapshot()
+    assert snap["last_final_id"] == "t1"
+    assert snap["turns"][-1]["final_id"] == "t1"
+    assert snap["turns"][-1]["response"] == "final output"

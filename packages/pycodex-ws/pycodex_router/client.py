@@ -28,7 +28,7 @@ class NodeIdInUse(Exception):
     pass
 
 
-class _RetryRegisterWithoutDirect(Exception):
+class _RetryRegister(Exception):
     pass
 
 
@@ -481,6 +481,7 @@ class RouterClient:
         self.started_at = int(time.time())
         self._direct_in_register = True
         self._meta_in_register = True
+        self._sessions_in_inventory = True
         self._router_supports_direct = None
         self._registered_direct_info = None
         self._direct_runtime = None
@@ -547,7 +548,7 @@ class RouterClient:
             except asyncio.CancelledError:
                 # close() performs cleanup after stopping this loop.
                 raise
-            except _RetryRegisterWithoutDirect:
+            except _RetryRegister:
                 retry_immediately = True
             except Exception as exc:
                 failure = exc
@@ -559,6 +560,7 @@ class RouterClient:
                 if was_connected:
                     self._direct_in_register = True
                     self._meta_in_register = True
+                    self._sessions_in_inventory = True
 
             try:
                 await self._close_channels()
@@ -588,14 +590,46 @@ class RouterClient:
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
 
+    def _inventory_payload(self):
+        if self._sessions_in_inventory:
+            try:
+                raw = self.workspaces(include_sessions=True)
+            except TypeError:
+                raw = self.workspaces()
+        else:
+            raw = self.workspaces()
+        if self._sessions_in_inventory or not isinstance(raw, list):
+            return raw
+        return [
+            {key: value for key, value in item.items() if key != "sessions"}
+            if isinstance(item, dict)
+            else item
+            for item in raw
+        ]
+
+    def _downgrade_register_capabilities(self, sent_sessions, sent_direct, sent_meta):
+        if sent_sessions:
+            self._sessions_in_inventory = False
+            return True
+        if sent_direct is not None or sent_meta:
+            self._direct_in_register = False
+            self._meta_in_register = False
+            return True
+        return False
+
     async def _register(self, channel):
+        workspaces_payload = self._inventory_payload()
+        sent_sessions = isinstance(workspaces_payload, list) and any(
+            isinstance(item, dict) and "sessions" in item
+            for item in workspaces_payload
+        )
         payload = {
             "type": "register",
             "version": 2,
             "identity_key": self._identity_key,
             "name": self.name,
             "port": self.port,
-            "workspaces": self.workspaces(),
+            "workspaces": workspaces_payload,
         }
         rt = getattr(self, "_direct_runtime", None)
         sent_direct = None
@@ -620,13 +654,13 @@ class RouterClient:
             reply = decode(await asyncio.wait_for(channel.recv(), 10))
         except ConnectionClosed as exc:
             if (
-                (sent_direct is not None or sent_meta)
-                and exc.rcvd is not None
+                exc.rcvd is not None
                 and exc.rcvd.code == 1008
+                and self._downgrade_register_capabilities(
+                    sent_sessions, sent_direct, sent_meta
+                )
             ):
-                self._direct_in_register = False
-                self._meta_in_register = False
-                raise _RetryRegisterWithoutDirect() from exc
+                raise _RetryRegister() from exc
             raise
         if reply.get("type") == "rejected":
             raise NodeIdInUse("router node id is still registered")
@@ -638,6 +672,8 @@ class RouterClient:
         self._registered_direct_info = (
             sent_direct if self._router_supports_direct else None
         )
+        if not reply.get("inventory_sessions"):
+            self._sessions_in_inventory = False
 
     async def _session(self, channel):
         async def receive_requests():
@@ -692,7 +728,7 @@ class RouterClient:
                 encode(
                     {
                         "type": "workspaces",
-                        "workspaces": self.workspaces(),
+                        "workspaces": self._inventory_payload(),
                     }
                 )
             )

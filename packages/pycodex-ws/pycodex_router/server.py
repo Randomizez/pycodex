@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import secrets
@@ -154,6 +155,93 @@ async def control_message(websocket):
     return decode(payload)
 
 
+_INVENTORY_SESSION_REQUIRED = frozenset(
+    {
+        "id",
+        "title",
+        "running",
+        "unread",
+        "last_final_id",
+        "turn_count",
+        "spinner",
+        "last_assistant",
+        "last_notice",
+        "last_message_at",
+        "last_user_at",
+    }
+)
+_INVENTORY_SESSION_OPTIONAL = frozenset({"profile", "context_remaining_percent"})
+_INVENTORY_SESSION_ALLOWED = _INVENTORY_SESSION_REQUIRED | _INVENTORY_SESSION_OPTIONAL
+
+
+_INVENTORY_MAX_TIMESTAMP = 10 ** 12
+
+
+def _is_valid_inventory_number(value, max_value):
+    if type(value) is int:
+        return 0 <= value <= max_value
+    if type(value) is float:
+        return math.isfinite(value) and 0 <= value <= max_value
+    return False
+
+
+def _validate_inventory_sessions(sessions):
+    if not isinstance(sessions, list) or len(sessions) > 256:
+        raise ValueError("workspace sessions must be a list of at most 256 entries")
+    seen_ids = set()
+    for session in sessions:
+        if not isinstance(session, dict):
+            raise ValueError("invalid workspace session entry")
+        keys = set(session)
+        if not (_INVENTORY_SESSION_REQUIRED <= keys <= _INVENTORY_SESSION_ALLOWED):
+            raise ValueError("invalid workspace session fields")
+        session_id = session["id"]
+        if (
+            not isinstance(session_id, str)
+            or not 0 < len(session_id) <= 128
+            or "/" in session_id
+            or any(ord(ch) < 32 for ch in session_id)
+            or session_id in seen_ids
+        ):
+            raise ValueError("invalid or duplicate workspace session id")
+        session_id.encode("utf-8")
+        seen_ids.add(session_id)
+        for field, max_len in (
+            ("title", 512),
+            ("last_final_id", 128),
+            ("spinner", 512),
+            ("last_assistant", 1024),
+            ("last_notice", 1024),
+        ):
+            value = session[field]
+            if not isinstance(value, str) or len(value) > max_len:
+                raise ValueError("invalid workspace session text field")
+            value.encode("utf-8")
+        if (
+            type(session["running"]) is not bool
+            or type(session["unread"]) is not bool
+            or type(session["turn_count"]) is not int
+            or not 0 <= session["turn_count"] <= 1000000
+        ):
+            raise ValueError("invalid workspace session values")
+        for ts_field in ("last_message_at", "last_user_at"):
+            ts = session[ts_field]
+            if not _is_valid_inventory_number(ts, _INVENTORY_MAX_TIMESTAMP):
+                raise ValueError("invalid workspace session timestamp")
+        if "profile" in session and session["profile"] is not None:
+            profile = session["profile"]
+            if not isinstance(profile, str) or len(profile) > 256:
+                raise ValueError("invalid workspace session profile")
+            profile.encode("utf-8")
+        if (
+            "context_remaining_percent" in session
+            and session["context_remaining_percent"] is not None
+        ):
+            pct = session["context_remaining_percent"]
+            if not _is_valid_inventory_number(pct, 100):
+                raise ValueError("invalid workspace session context_remaining_percent")
+
+
 def validate_inventory(workspaces):
     if not isinstance(workspaces, list) or len(workspaces) > 256:
         raise ValueError("workspace inventory must be a list of at most 256 entries")
@@ -166,9 +254,10 @@ def validate_inventory(workspaces):
         "running",
         "unread",
     }
+    allowed = fields | {"sessions"}
     seen = set()
     for workspace in workspaces:
-        if not isinstance(workspace, dict) or set(workspace) != fields:
+        if not isinstance(workspace, dict) or not (fields <= set(workspace) <= allowed):
             raise ValueError("invalid workspace inventory fields")
         workspace_id = workspace["id"]
         if (
@@ -192,6 +281,8 @@ def validate_inventory(workspaces):
             or not 0 <= workspace["session_count"] <= 1000000
         ):
             raise ValueError("invalid workspace inventory values")
+        if "sessions" in workspace:
+            _validate_inventory_sessions(workspace["sessions"])
         seen.add(workspace_id)
     return workspaces
 
@@ -438,6 +529,7 @@ class Router:
                 "id": node_id,
                 "api_url": api_url,
                 "direct": True,
+                "inventory_sessions": True,
             }))
             while True:
                 message = await control_message(websocket)
@@ -670,6 +762,14 @@ class Router:
                 raise
 
     async def workspaces(self, request):
+        # Per-session previews are only exposed to trusted Agent API callers so a
+        # router-only browser login cannot read sessions on a device protected by
+        # its own independent workspace password.
+        include_sessions = (
+            request.scope.get("pycodex.agent_access") is True
+            and request.query_params.get("include_sessions", "").strip().lower()
+            in {"1", "true", "yes"}
+        )
         nodes = []
         workspaces = []
         for node_id in self.aliases:
@@ -699,6 +799,11 @@ class Router:
                 continue
             for workspace in node.workspaces:
                 item = dict(workspace)
+                if include_sessions:
+                    if "sessions" in item:
+                        item["sessions"] = [dict(session) for session in item["sessions"]]
+                else:
+                    item.pop("sessions", None)
                 item.update(
                     {
                         "node_id": node.id,
