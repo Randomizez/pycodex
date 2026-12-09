@@ -38,7 +38,6 @@ from .tools.runtime_services import close_resources
 from .utils import uuid7_string
 from .utils.event_helpers import last_reasoning_text, shorten_title, visible_input_text
 from .utils.history import conversation_history_to_turns
-from .utils.model_metadata import model_metadata
 from .utils.truncation import truncate_tool_result_for_history
 from .utils.session_persist import (
     list_resumable_sessions,
@@ -369,26 +368,6 @@ class AgentRuntime:
         if effort is not None:
             normalized = normalize_single_token(effort, "reasoning effort")
             effort = None if normalized == "default" else normalized
-        if effort is not None:
-            model_slug = (
-                self.agent.context_manager.config.model_slug or self.agent.model_name
-            )
-            metadata = model_metadata(
-                model_slug,
-                self.agent.context_manager.config.model_catalog,
-            )
-            if metadata is not None:
-                supported = tuple(
-                    entry["effort"]
-                    for entry in (metadata.get("supported_reasoning_levels") or ())
-                    if isinstance(entry, dict) and isinstance(entry.get("effort"), str)
-                )
-                if supported and effort not in supported:
-                    raise ValueError(
-                        "unsupported reasoning effort {0!r} for model {1!r} (supported: {2})".format(
-                            effort, self.agent.model_name, ", ".join(supported)
-                        )
-                    )
         self.require_idle("change reasoning effort")
         client = typing.cast(ModelControl, self.agent.model_client)
         client.reasoning_effort = effort

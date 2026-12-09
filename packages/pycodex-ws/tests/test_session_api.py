@@ -468,6 +468,16 @@ def test_create_session_model_and_reasoning_effort_overrides(api_setup):
                 raise ValueError("unsupported model: unsupported-model")
             self._model_name = value
 
+        @property
+        def reasoning_effort(self):
+            return self._effort
+
+        @reasoning_effort.setter
+        def reasoning_effort(self, value):
+            if value == "turbo":
+                raise ValueError("unsupported reasoning effort: 'turbo'")
+            self._effort = value
+
         async def complete(self, prompt):
             seen_calls.append((self.model, self.reasoning_effort))
             return await super().complete(prompt)

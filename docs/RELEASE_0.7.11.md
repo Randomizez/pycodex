@@ -11,9 +11,8 @@ Changes since 0.7.10:
     snapshots across `pycodex`, `pyagy`, and `peer:` profiles).
   - `POST /api/sessions` now supports optional `model` and `reasoning_effort`
     overrides applied before any initial `prompt` using the same validation and
-    runtime semantics as `/model` and `/effort` (including catalog validation
-    for known `supported_reasoning_levels` and clean rollback with zero leftover
-    tabs on rejection).
+    runtime semantics as `/model` and `/effort` (with clean rollback and zero
+    leftover tabs when rejected by the session or profile).
   - `agent_api_request` now allows `POST .../api/sessions/{id}/read` alongside
     profile-aware session creation (`POST /api/sessions`), cleanup
     (`DELETE /api/sessions/{id}`), and peer discovery (`GET /api/peer-nodes*`).

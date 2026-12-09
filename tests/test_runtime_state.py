@@ -958,32 +958,38 @@ async def test_runtime_set_model_and_reasoning_effort_validation(tmp_path):
             with pytest.raises(ValueError, match="reasoning effort"):
                 runtime.set_reasoning_effort(bad)
 
-        # Known built-in model validates reasoning_effort against supported_reasoning_levels.
+        # Native runtime preserves provider-defined single-token efforts (e.g. adaptive/none/ultra).
         assert runtime.set_model("gpt-6.2-sol") == "gpt-6.2-sol"
-        with pytest.raises(ValueError, match="unsupported reasoning effort"):
-            runtime.set_reasoning_effort("turbo")
+        assert runtime.set_reasoning_effort("adaptive") == "adaptive"
         assert runtime.set_reasoning_effort("ultra") == "ultra"
         assert runtime.set_reasoning_effort("default") is None
 
-        # Explicit model_slug alias (e.g. deployment-A -> gpt-6.2-sol) validates against model_slug too.
-        alias_model = ScriptedModelClient([ModelResponse([AssistantMessage("ok")])], model="deployment-A")
-        alias_runtime = make_runtime(
-            make_agent(
-                alias_model,
-                ToolRegistry(),
-                ContextConfig(cwd=tmp_path, model="deployment-A", model_slug="gpt-6.2-sol"),
-            )
+        # Client-enforced effort restrictions propagate identically from set_reasoning_effort and /effort.
+        class StrictEffortClient(ScriptedModelClient):
+            @property
+            def reasoning_effort(self):
+                return self._effort
+
+            @reasoning_effort.setter
+            def reasoning_effort(self, value):
+                if value == "turbo":
+                    raise ValueError("unsupported reasoning effort: 'turbo'")
+                self._effort = value
+
+        strict_client = StrictEffortClient([ModelResponse([AssistantMessage("ok")])], model="deployment-A")
+        strict_runtime = make_runtime(
+            make_agent(strict_client, ToolRegistry(), ContextConfig(cwd=tmp_path))
         )
-        await alias_runtime.start()
+        await strict_runtime.start()
         try:
             with pytest.raises(ValueError, match="unsupported reasoning effort"):
-                alias_runtime.set_reasoning_effort("turbo")
-            effort_cmd = await alias_runtime.submit_input("/effort turbo")
+                strict_runtime.set_reasoning_effort("turbo")
+            effort_cmd = await strict_runtime.submit_input("/effort turbo")
             with pytest.raises(ValueError, match="unsupported reasoning effort"):
                 await effort_cmd.future
-            assert alias_runtime.set_reasoning_effort("ultra") == "ultra"
+            assert strict_runtime.set_reasoning_effort("high") == "high"
         finally:
-            await alias_runtime.close()
+            await strict_runtime.close()
 
         # Custom model outside models.json preserves permissive single-token semantics.
         assert runtime.set_model("  next-model  ") == "next-model"
