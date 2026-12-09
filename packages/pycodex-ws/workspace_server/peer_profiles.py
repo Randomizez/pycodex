@@ -47,9 +47,14 @@ import pycodex_router.client as _router_client_mod
 from pycodex_router.client import (
     peer_forward,
     peer_http_request,
+    peer_list_nodes,
     router_client_loop,
 )
-from pycodex_router.protocol import trusted_peer_request
+from pycodex_router.protocol import (
+    NODE_ID_RE,
+    NODE_ROUTE_ID_RE,
+    trusted_peer_request,
+)
 from responses_server.config import CompatServerConfig
 
 from .sessions import (
@@ -60,10 +65,14 @@ from .sessions import (
 
 PEER_BRIDGE_API_KEY_ENV = "PYCODEX_PEER_BRIDGE_KEY"
 PEER_BASE_SENTINEL = "@base"
-PEER_NODE_ID_RE = re.compile(r"^[a-z2-7]{52}$")
+PEER_NODE_ID_RE = NODE_ID_RE
+PEER_NODE_REF_RE = NODE_ROUTE_ID_RE
 PEER_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 PEER_PROFILE_ID_RE = re.compile(
     r"^peer:([a-z2-7]{52})(?:(@base)|:([A-Za-z0-9_-]+))?$"
+)
+PEER_PROFILE_REF_RE = re.compile(
+    r"^peer:([a-z2-7]{5}(?:[a-z2-7]{47})?)(?:(@base)|:([A-Za-z0-9_-]+))?$"
 )
 PEER_PROXY_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
@@ -109,21 +118,83 @@ _SECRET_PROVIDER_KEYS = frozenset(
 )
 
 
+class PeerNodeResolutionError(ValueError):
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def is_peer_profile(profile: "typing.Optional[object]") -> bool:
     return isinstance(profile, str) and profile.startswith("peer:")
 
 
 def parse_peer_profile(
     profile: "typing.Optional[str]",
+    allow_short: bool = False,
 ) -> "typing.Tuple[str, typing.Optional[str]]":
     if not isinstance(profile, str):
         raise ValueError("invalid peer profile: {0!r}".format(profile))
-    match = PEER_PROFILE_ID_RE.fullmatch(profile)
+    pattern = PEER_PROFILE_REF_RE if allow_short else PEER_PROFILE_ID_RE
+    match = pattern.fullmatch(profile)
     if match is None:
         raise ValueError("invalid peer profile: {0!r}".format(profile))
     if match.group(2) is not None:
         return match.group(1), PEER_BASE_SENTINEL
     return match.group(1), match.group(3)
+
+
+async def resolve_peer_node_id(router_client, node_ref: str) -> str:
+    if not isinstance(node_ref, str) or not PEER_NODE_REF_RE.fullmatch(node_ref):
+        raise PeerNodeResolutionError("invalid peer node ID", status_code=400)
+    own_id = getattr(router_client, "node_id", None)
+    if PEER_NODE_ID_RE.fullmatch(node_ref):
+        if isinstance(own_id, str) and node_ref == own_id:
+            raise PeerNodeResolutionError(
+                "cannot target current device as a peer", status_code=400
+            )
+        return node_ref
+    if router_client is None or not router_client.connected:
+        raise PeerNodeResolutionError("router tunnel is not connected", status_code=503)
+    peers = await call_on_router_loop(
+        router_client, lambda: peer_list_nodes(router_client)
+    )
+    prefix_matches = [
+        peer
+        for peer in peers
+        if isinstance(peer, dict)
+        and isinstance(peer.get("id"), str)
+        and PEER_NODE_ID_RE.fullmatch(peer["id"])
+        and peer["id"].startswith(node_ref)
+    ]
+    self_matches = isinstance(own_id, str) and own_id.startswith(node_ref)
+    if len(prefix_matches) > 1:
+        raise PeerNodeResolutionError(
+            "ambiguous peer node short ID; use the full 52-character node ID",
+            status_code=400,
+        )
+    if len(prefix_matches) == 1:
+        peer = prefix_matches[0]
+        if "short_id" not in peer:
+            raise PeerNodeResolutionError(
+                "router does not support short peer node IDs; use the full 52-character node ID",
+                status_code=400,
+            )
+        if self_matches or peer.get("short_id") != node_ref:
+            raise PeerNodeResolutionError(
+                "ambiguous peer node short ID; use the full 52-character node ID",
+                status_code=400,
+            )
+        return peer["id"]
+    if self_matches:
+        raise PeerNodeResolutionError(
+            "cannot target current device as a peer", status_code=400
+        )
+    if peers and all(isinstance(p, dict) and "short_id" not in p for p in peers):
+        raise PeerNodeResolutionError(
+            "router does not support short peer node IDs; use the full 52-character node ID",
+            status_code=400,
+        )
+    raise PeerNodeResolutionError("Workspace device is offline.", status_code=503)
 
 
 def format_peer_profile(
@@ -1068,15 +1139,17 @@ async def resolve_peer_session_factory(
     cache: PeerManifestCache,
     allow_cached: bool = False,
 ):
-    node_id, profile_name = parse_peer_profile(profile_id)
+    node_ref, profile_name = parse_peer_profile(profile_id, allow_short=True)
     if peer_config is None or peer_bridge is None:
         raise ValueError("peer profiles are unavailable in this workspace")
     fetch_selector = selector_for_profile_name(profile_name)
+    is_full_node_id = bool(PEER_NODE_ID_RE.fullmatch(node_ref))
     manifest = (
         cache.get(profile_id)
-        if (allow_cached and profile_name is not None)
+        if (allow_cached and is_full_node_id and profile_name is not None)
         else None
     )
+    node_id = node_ref
     if manifest is None:
         router_client = peer_bridge.router_client
         if router_client is None or not router_client.connected:
@@ -1086,6 +1159,7 @@ async def resolve_peer_session_factory(
                 )
             )
         try:
+            node_id = await resolve_peer_node_id(router_client, node_ref)
             status, _headers, body = await call_on_router_loop(
                 router_client,
                 lambda: peer_http_request(

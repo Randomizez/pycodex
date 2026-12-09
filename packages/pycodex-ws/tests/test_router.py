@@ -204,7 +204,7 @@ def ip_browser(address, ip="127.0.0.1", timeout=5):
     )
 
 
-def workspace_app(directory, password=None, response_factory=None):
+def workspace_app(directory, password=None, response_factory=None, peer_provider=None):
     directory.mkdir()
     state_path = directory / "workspace"
     state_path.with_suffix(".html").write_text(
@@ -230,7 +230,7 @@ def workspace_app(directory, password=None, response_factory=None):
             )
         ]
     )
-    return create_multi_workspace_app(registry, password), registry
+    return create_multi_workspace_app(registry, password, peer_provider=peer_provider), registry
 
 
 @asynccontextmanager
@@ -716,12 +716,12 @@ async def test_device_access_requires_explicit_browser_verification():
             for origin_header in ("null", "https://other.example"):
                 response = await browser.post(endpoint, headers={"Origin": origin_header})
                 assert response.status_code == 403
-            short_endpoint = "/api/nodes/" + client.node_id[:5] + "/verify"
-            assert (await browser.post(short_endpoint)).status_code == 404
+            assert (await browser.post("/api/nodes/zzzzz/verify")).status_code == 404
 
             inventory = (await browser.get("/api/workspaces")).json()
             assert inventory["workspaces"] == []
             node, = inventory["nodes"]
+            assert node["short_id"] == client.node_id[:5]
             assert node["verified"] is False
             for path in (node["url"], "/n/" + client.node_id + "/w/shared/api/session"):
                 assert (await browser.get(path)).status_code == 403
@@ -736,6 +736,10 @@ async def test_device_access_requires_explicit_browser_verification():
                     pass
             assert denied.value.status_code == 403
 
+            short_verify = await browser.post("/api/nodes/" + client.node_id[:5] + "/verify")
+            assert short_verify.status_code == 200
+            assert short_verify.json() == {"verified": True, "url": node["url"]}
+            assert client.node_id in gate.state.router.verified_ids
             destination = await verify_device(browser, client.node_id)
             assert destination == node["url"]
             assert (await browser.get(destination)).text == "device page"
@@ -1754,8 +1758,10 @@ async def test_legacy_client_connects_with_short_public_links(tmp_path, root, sa
                 await login(browser, root)
                 inventory = (await browser.get(root + "/api/workspaces")).json()
                 assert inventory["nodes"][0]["id"] == identity
+                assert inventory["nodes"][0]["short_id"] == identity[:5]
                 assert inventory["nodes"][0]["url"] == urlsplit(short_url).path
                 assert inventory["nodes"][0]["verified"] is False
+                assert client.route_id == identity[:5]
                 assert await verify_device(browser, identity, root) == urlsplit(short_url).path
                 for url in (short_url, long_url):
                     assert (await browser.get(url)).text == "legacy client"
@@ -1766,12 +1772,13 @@ async def test_legacy_client_connects_with_short_public_links(tmp_path, root, sa
                     ) as websocket:
                         await websocket.send("hello")
                         assert await websocket.recv() == "hello"
-                # Legacy private Agent API bridges only recognize full ID paths.
+                # Agent discovery also emits short URLs when unambiguous, while full IDs stay valid.
                 listing = await browser.get(root + "/api/workspaces", headers={
                     "Authorization": "Bearer " + client._identity_key,
                 })
-                assert listing.json()["nodes"][0]["url"] == urlsplit(long_url).path
-                assert listing.json()["workspaces"][0]["url"] == urlsplit(long_url).path + "w/shared/"
+                assert listing.json()["nodes"][0]["short_id"] == identity[:5]
+                assert listing.json()["nodes"][0]["url"] == urlsplit(short_url).path
+                assert listing.json()["workspaces"][0]["url"] == urlsplit(short_url).path + "w/shared/"
         finally:
             await client.close()
 
@@ -1787,15 +1794,41 @@ async def test_short_link_collisions_keep_full_links_and_offline_ownership(monke
     second_app = Starlette(routes=[Route("/", lambda request: Response("second"))])
     async with serve_router(gate) as (address, target):
         async with device(first_app, target) as first:
+            assert first.route_id == "a" * 5
             async with device(second_app, target) as second:
+                await eventually(lambda: first.route_id == first.node_id)
+                assert second.route_id == second.node_id
                 async with ip_browser(address) as browser:
                     await login(browser)
                     inventory = (await browser.get("/api/workspaces")).json()
                     assert {node["url"] for node in inventory["nodes"]} == {
                         "/n/" + first.node_id + "/", "/n/" + second.node_id + "/",
                     }
+                    assert {node["short_id"] for node in inventory["nodes"]} == {
+                        first.node_id, second.node_id,
+                    }
+                    # Colliding 5-char prefix is rejected by management APIs too.
+                    assert (await browser.post("/api/nodes/aaaaa/verify")).status_code == 404
+                    assert (
+                        await browser.post("/api/nodes/aaaaa/alias", json={"alias": "dup"})
+                    ).status_code == 404
+                    assert (
+                        await browser.post("/api/nodes/order", json={"order": ["aaaaa", second.node_id]})
+                    ).status_code == 409
                     for client in (first, second):
                         assert await verify_device(browser, client.node_id) == "/n/" + client.node_id + "/"
+                    agent_listing = (
+                        await browser.get(
+                            "/api/workspaces",
+                            headers={"Authorization": "Bearer " + first._identity_key},
+                        )
+                    ).json()
+                    assert {node["url"] for node in agent_listing["nodes"]} == {
+                        "/n/" + first.node_id + "/", "/n/" + second.node_id + "/",
+                    }
+                    assert {node["short_id"] for node in agent_listing["nodes"]} == {
+                        first.node_id, second.node_id,
+                    }
                     assert (await browser.get(node_url(address, first.node_id))).text == "first"
                     assert (await browser.get(node_url(address, second.node_id))).text == "second"
                     short_url = node_url(address, "a" * 5)
@@ -1803,7 +1836,15 @@ async def test_short_link_collisions_keep_full_links_and_offline_ownership(monke
                     await first.close()
                     await eventually(lambda: first.node_id not in gate.state.router.nodes)
                     assert (await browser.get(short_url)).status_code == 503
+                    assert (await browser.post("/api/nodes/aaaaa/verify")).status_code == 404
+                    assert (
+                        await browser.post("/api/nodes/aaaaa/alias", json={"alias": "still-dup"})
+                    ).status_code == 404
+                    assert (
+                        await browser.post("/api/nodes/order", json={"order": ["aaaaa"]})
+                    ).status_code == 409
                     assert (await browser.get(node_url(address, second.node_id))).text == "second"
+                    assert second.route_id == second.node_id
 
 
 async def test_connection_limits_timeouts_and_inventory_changes():
@@ -4396,3 +4437,406 @@ async def test_router_workspaces_include_sessions_truncation_validation_and_comp
     wire_frame = encode({"type": "workspaces", "workspaces": bounded}).encode("utf-8")
     assert len(wire_frame) <= 900 * 1024
     validate_inventory(bounded)
+
+
+@pytest.mark.asyncio
+async def test_short_device_ids_across_agent_api_help_and_management(tmp_path):
+    from workspace_server.peer_profiles import PeerProfileProvider
+
+    aliases_path = tmp_path / "router-aliases.json"
+    verified_path = tmp_path / "router-verified.json"
+    gate = create_app(
+        "router-password",
+        aliases_path=aliases_path,
+        verified_path=verified_path,
+    )
+    source_cfg = tmp_path / "source_codex" / "config.toml"
+    source_cfg.parent.mkdir(parents=True)
+    source_cfg.write_text(
+        'model = "base-src"\n[profiles.alpha]\nmodel = "alpha-src"\n',
+        encoding="utf-8",
+    )
+    source, _source_registry = workspace_app(
+        tmp_path / "source",
+        "source-password",
+        peer_provider=PeerProfileProvider(source_cfg),
+    )
+    target_app, target_registry = workspace_app(tmp_path / "target", "target-password")
+    async with serve_router(gate) as (address, target):
+        gate.state.router.api_url = address
+        attach_router(target_app, target, 6007)
+        async with serve(target_app):
+            async with owned_workspace(source, target) as (_local_addr, _hdr, local):
+                agent = source.state.router_client
+                peer = target_app.state.router_client
+                await eventually(lambda: agent.connected and peer.connected)
+                short_agent = agent.node_id[:5]
+                short_peer = peer.node_id[:5]
+                assert agent.route_id == short_agent
+                assert peer.route_id == short_peer
+
+                # Router standard management APIs accept 5-char short IDs and persist canonical 52-char IDs.
+                async with ip_browser(address) as admin:
+                    await login(admin)
+                    verify_a = await admin.post("/api/nodes/{0}/verify".format(short_agent))
+                    assert verify_a.status_code == 200
+                    assert verify_a.json() == {
+                        "verified": True,
+                        "url": "/n/{0}/".format(short_agent),
+                    }
+                    verify_p = await admin.post("/api/nodes/{0}/verify".format(short_peer))
+                    assert verify_p.status_code == 200
+                    assert set(json.loads(verified_path.read_text(encoding="utf-8"))) == {
+                        agent.node_id,
+                        peer.node_id,
+                    }
+
+                    rename_p = await admin.post(
+                        "/api/nodes/{0}/alias".format(short_peer),
+                        json={"alias": "Peer Box"},
+                    )
+                    assert rename_p.status_code == 200
+                    assert rename_p.json() == {"alias": "Peer Box"}
+                    saved_aliases = json.loads(aliases_path.read_text(encoding="utf-8"))
+                    assert saved_aliases[peer.node_id] == "Peer Box"
+                    assert short_peer not in saved_aliases
+
+                    reordered = await admin.post(
+                        "/api/nodes/order",
+                        json={"order": [short_peer, short_agent]},
+                    )
+                    assert reordered.status_code == 200
+                    assert reordered.json() == {"order": [peer.node_id, agent.node_id]}
+                    assert list(json.loads(aliases_path.read_text(encoding="utf-8"))) == [
+                        peer.node_id,
+                        agent.node_id,
+                    ]
+
+                    mixed_order = await admin.post(
+                        "/api/nodes/order",
+                        json={"order": [agent.node_id, short_peer]},
+                    )
+                    assert mixed_order.status_code == 200
+                    assert mixed_order.json() == {"order": [agent.node_id, peer.node_id]}
+
+                    # Duplicate canonical targets (short + full for the same device) -> 422.
+                    dup_same = await admin.post(
+                        "/api/nodes/order",
+                        json={"order": [short_agent, agent.node_id]},
+                    )
+                    assert dup_same.status_code == 422
+                    dup_with_missing = await admin.post(
+                        "/api/nodes/order",
+                        json={"order": ["zzzzz", short_agent, agent.node_id]},
+                    )
+                    assert dup_with_missing.status_code == 422
+                    # Valid syntax but unknown/offline short ID -> 409; invalid syntax -> 422.
+                    assert (
+                        await admin.post(
+                            "/api/nodes/order",
+                            json={"order": ["zzzzz", short_agent]},
+                        )
+                    ).status_code == 409
+                    assert (
+                        await admin.post("/api/nodes/order", json={"order": ["abcd"]})
+                    ).status_code == 422
+                    assert (
+                        await admin.post(
+                            "/api/nodes/order", json={"order": [short_agent + "a"]}
+                        )
+                    ).status_code == 422
+
+                # /api/help emits short device route ID and documents peer_nodes[].short_id.
+                help_text = (await local.get("/w/shared/api/help")).text
+                assert "device=/n/" + short_agent in help_text
+                assert "device=/n/" + agent.node_id not in help_text
+                assert "peer_nodes[].id/short_id/route" in help_text
+
+                # Agent discovery returns short URLs and short_id for both nodes and workspaces.
+                listing = (await local.get("/router/api/workspaces")).json()
+                peer_node = next(n for n in listing["nodes"] if n["id"] == peer.node_id)
+                assert peer_node["short_id"] == short_peer
+                assert peer_node["url"] == "/n/{0}/".format(short_peer)
+                peer_ws = next(w for w in listing["workspaces"] if w["node_id"] == peer.node_id)
+                assert peer_ws["url"] == "/n/{0}/w/shared/".format(short_peer)
+
+                # Agent API works end-to-end with the returned short URL, including double-short peer-nodes profiles.
+                short_prefix = "/router" + peer_ws["url"].rstrip("/")
+                sessions_resp = await local.get(short_prefix + "/api/sessions")
+                assert sessions_resp.status_code == 200
+                sid = sessions_resp.json()["sessions"][0]["id"]
+                msg_resp = await local.post(
+                    short_prefix + "/api/session/message",
+                    json={"session_id": sid, "prompt": "/queue short url ping", "name": "agent"},
+                )
+                assert msg_resp.status_code == 200
+                link = target_registry.get("shared").manager.get()
+                await eventually(
+                    lambda: bool(link.snapshot()["turns"])
+                    and link.snapshot()["turns"][-1]["response"] == "done"
+                )
+                assert link.snapshot()["turns"][-1]["prompt"] == "short url ping"
+
+                # Double-short peer profile lookup through /router works (short target node + short peer node).
+                remote_peer_profiles = await local.get(
+                    "{0}/api/peer-nodes/{1}/profiles".format(short_prefix, short_agent)
+                )
+                assert remote_peer_profiles.status_code == 200
+                assert remote_peer_profiles.json() == {
+                    "profiles": ["alpha"],
+                    "default_profile": None,
+                }
+
+                # Full 52-char URLs remain valid alongside short URLs.
+                full_prefix = "/router/n/{0}/w/shared".format(peer.node_id)
+                assert (await local.get(full_prefix + "/api/sessions")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_router_client_route_id_validation_and_legacy_fallback():
+    """RouterClient ignores invalid or absent route_id in registered replies."""
+    from pycodex_router.client import RouterClient
+
+    responses = [
+        {"type": "registered", "api_url": "https://router.example"},  # older router omits route_id
+        {"type": "registered", "route_id": "../xx", "api_url": "https://router.example"},  # traversal
+        {"type": "registered", "route_id": "zzzzz", "api_url": "https://router.example"},  # wrong prefix
+        {"type": "registered", "route_id": "short", "api_url": "https://router.example"},  # mismatch
+    ]
+    call_idx = {"i": 0}
+
+    async def fake_control(websocket):
+        await websocket.accept()
+        reg = decode(await websocket.receive_text())
+        idx = call_idx["i"]
+        call_idx["i"] += 1
+        reply = dict(responses[idx])
+        reply["id"] = device_id(reg["identity_key"])
+        await websocket.send_text(encode(reply))
+        await asyncio.sleep(0.2)
+        await websocket.close()
+
+    fake_router = Starlette(routes=[WebSocketRoute("/tunnel/control", fake_control)])
+    async with serve(fake_router) as fake_addr:
+        target = "testkey@" + urlsplit(fake_addr).netloc
+        for idx in range(len(responses)):
+            client = RouterClient(
+                Starlette(), target, "node", 6010 + idx, lambda: [], refresh_seconds=10.0
+            )
+            client._standby_count = 0
+            await client.start()
+            try:
+                await eventually(lambda: client.connected)
+                assert client.route_id == client.node_id
+            finally:
+                await client.close()
+                assert client.route_id == client.node_id
+
+
+@pytest.mark.asyncio
+async def test_legacy_client_route_update_safety_and_rename_race(monkeypatch):
+    """Verify:
+    1) GET /api/workspaces with Agent Bearer auth uniformly returns 5-char short URLs
+       (with no special capability header required);
+    2) Legacy connected clients without route_updates do not receive route_id control frames
+       when a colliding peer joins;
+    3) rename_device reads the request body before resolving a 5-char short ID, so a prefix
+       collision appearing mid-body is rejected with 404 instead of mutating an ambiguous node.
+    """
+    import pycodex_router.server as router_server
+
+    gate = create_app("router-password")
+    legacy_key = secrets.token_hex(32)
+    legacy_id = device_id(legacy_key)
+    short_legacy = legacy_id[:5]
+    async with serve_router(gate) as (address, target):
+        async with tunnel_connect(target) as legacy_control:
+            await legacy_control.send(
+                encode(
+                    {
+                        "type": "register",
+                        "version": 2,
+                        "identity_key": legacy_key,
+                        "name": "legacy-client",
+                        "port": 6007,
+                        "workspaces": [workspace_record()],
+                    }
+                )
+            )
+            reg_reply = decode(await legacy_control.recv())
+            assert reg_reply["type"] == "registered"
+            assert reg_reply["route_id"] == short_legacy
+            assert gate.state.router.nodes[legacy_id].route_updates is False
+
+            async with ip_browser(address) as browser:
+                await login(browser)
+                await verify_device(browser, legacy_id)
+
+                # Agent API uniformly returns 5-char short URLs without extra headers.
+                agent_listing = (
+                    await browser.get(
+                        "/api/workspaces",
+                        headers={"Authorization": "Bearer " + legacy_key},
+                    )
+                ).json()
+                assert agent_listing["nodes"][0]["short_id"] == short_legacy
+                assert agent_listing["nodes"][0]["url"] == "/n/{0}/".format(short_legacy)
+                assert (
+                    agent_listing["workspaces"][0]["url"]
+                    == "/n/{0}/w/shared/".format(short_legacy)
+                )
+
+                # Rename race: a colliding alias appears while json_object_body awaits the body.
+                colliding_id = short_legacy + ("z" * 47)
+                if colliding_id == legacy_id:
+                    colliding_id = short_legacy + ("y" * 47)
+                orig_json_body = router_server.json_object_body
+
+                async def colliding_json_body(request, *args, **kwargs):
+                    data = await orig_json_body(request, *args, **kwargs)
+                    gate.state.router.aliases[colliding_id] = "Joined Mid Body"
+                    return data
+
+                monkeypatch.setattr(router_server, "json_object_body", colliding_json_body)
+                race_resp = await browser.post(
+                    "/api/nodes/{0}/alias".format(short_legacy),
+                    json={"alias": "Should Fail"},
+                )
+                assert race_resp.status_code == 404
+                assert gate.state.router.aliases[legacy_id] == ""
+                monkeypatch.setattr(router_server, "json_object_body", orig_json_body)
+
+                # Legacy client without route_updates must NOT receive any route_id frame
+                # when a colliding device registers online.
+                gate.state.router.aliases.pop(colliding_id, None)
+                monkeypatch.setattr(
+                    router_server,
+                    "device_id",
+                    lambda key: short_legacy + device_id(key)[5:],
+                )
+                peer_key = secrets.token_hex(32)
+                async with tunnel_connect(target) as peer_control:
+                    await peer_control.send(
+                        encode(
+                            {
+                                "type": "register",
+                                "version": 2,
+                                "identity_key": peer_key,
+                                "name": "colliding-peer",
+                                "port": 6008,
+                                "workspaces": [],
+                            }
+                        )
+                    )
+                    peer_reply = decode(await peer_control.recv())
+                    assert peer_reply["type"] == "registered"
+                    assert len(peer_reply["route_id"]) == 52
+                    with pytest.raises(asyncio.TimeoutError):
+                        await asyncio.wait_for(legacy_control.recv(), 0.2)
+
+
+@pytest.mark.asyncio
+async def test_colliding_registration_sends_registered_before_connect_and_closes_stalled_peer(
+    monkeypatch,
+):
+    """Verify:
+    1) A newly registering colliding node always receives `registered` before any `connect`
+       frame even while notifying an older colliding peer is delayed;
+    2) If sending a `route_id` update to an online colliding peer times out, the router closes
+       that peer's control socket (1012) so the peer resets and reconnects with the 52-char route_id.
+    """
+    import pycodex_router.server as router_server
+
+    def colliding_id(key):
+        return "a" * 5 + device_id(key)[5:]
+
+    monkeypatch.setattr("pycodex_router.client.device_id", colliding_id)
+    monkeypatch.setattr("pycodex_router.server.device_id", colliding_id)
+    monkeypatch.setattr(router_server, "_ROUTE_UPDATE_TIMEOUT", 0.2)
+
+    gate = create_app("router-password")
+    first_app = Starlette(routes=[Route("/", lambda request: Response("first"))])
+    second_app = Starlette(routes=[Route("/", lambda request: Response("second"))])
+    async with serve_router(gate) as (address, target):
+        async with ip_browser(address) as browser:
+            await login(browser)
+            async with device(first_app, target) as first:
+                assert first.route_id == "a" * 5
+                # Pre-verify second's identity so requests can be routed immediately on registration.
+                second_key = secrets.token_hex(32)
+                second_id = colliding_id(second_key)
+                gate.state.router.verified_ids.add(second_id)
+
+                # Stall first's control websocket on route_id write past _ROUTE_UPDATE_TIMEOUT.
+                first_server_ws = gate.state.router.nodes[first.node_id].websocket
+                orig_send_text = first_server_ws.send_text
+                stalled = asyncio.Event()
+
+                async def slow_send_text(text):
+                    if '"route_id"' in text:
+                        stalled.set()
+                        await asyncio.sleep(1.0)
+                    return await orig_send_text(text)
+
+                first_server_ws.send_text = slow_send_text
+
+                # Register second while firing a browser request as soon as second appears in nodes.
+                second_client = RouterClient(
+                    second_app,
+                    target,
+                    "second",
+                    6008,
+                    lambda: [workspace_record()],
+                    refresh_seconds=0.5,
+                    reconnect_seconds=0.05,
+                    identity_key=second_key,
+                )
+                first.reconnect_seconds = 0.05
+                await second_client.start()
+                try:
+                    await eventually(lambda: second_id in gate.state.router.nodes)
+                    # Fire request immediately while server is still stalled notifying `first`!
+                    resp = await browser.get(node_url(address, second_id))
+                    assert resp.status_code == 200
+                    assert resp.text == "second"
+                    await eventually(lambda: second_client.connected)
+                    assert second_client.route_id == second_id
+                    assert stalled.is_set()
+                    # `first` had its stalled control socket closed (1012) and reconnected with 52-char route_id!
+                    await eventually(
+                        lambda: first.connected
+                        and first.route_id == first.node_id
+                        and gate.state.router.nodes.get(first.node_id) is not None
+                        and gate.state.router.nodes[first.node_id].websocket is not first_server_ws
+                    )
+                finally:
+                    await second_client.close()
+
+                # Once `first` already has its 52-char route_id, reconnecting the known colliding
+                # `second` must NOT re-send `route_id` or close `first` even if `first.send_lock` is busy!
+                await eventually(lambda: second_id not in gate.state.router.nodes)
+                first_node_after = gate.state.router.nodes[first.node_id]
+                first_ws_after = first_node_after.websocket
+                second_reconnect = RouterClient(
+                    second_app,
+                    target,
+                    "second",
+                    6008,
+                    lambda: [workspace_record()],
+                    refresh_seconds=0.5,
+                    reconnect_seconds=0.05,
+                    identity_key=second_key,
+                )
+                async with first_node_after.send_lock:
+                    await second_reconnect.start()
+                    try:
+                        await eventually(lambda: second_reconnect.connected)
+                        # Even a queued duplicate _notify_route_update timing out on send_lock
+                        # must NOT close `first` once announced_route_id is already up to date.
+                        await gate.state.router._notify_route_update(first_node_after)
+                        await asyncio.sleep(0.15)
+                        assert first.connected
+                        assert gate.state.router.nodes[first.node_id].websocket is first_ws_after
+                        assert first.route_id == first.node_id
+                    finally:
+                        await second_reconnect.close()

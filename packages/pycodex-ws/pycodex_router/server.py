@@ -32,6 +32,7 @@ from pycodex_ws.workspace_config import normalize_workspace_id
 
 from .browser import BrowserAccess, require_login
 from .protocol import (
+    NODE_ROUTE_ID_RE,
     decode,
     device_id,
     direct_ticket_ack,
@@ -118,7 +119,15 @@ def save_router_json(path, value):
 
 class Node:
     def __init__(
-        self, websocket, node_id, name, workspaces, identity_key, direct=None, meta=None
+        self,
+        websocket,
+        node_id,
+        name,
+        workspaces,
+        identity_key,
+        direct=None,
+        meta=None,
+        route_updates=False,
     ):
         self.websocket = websocket
         self.id = node_id
@@ -127,6 +136,8 @@ class Node:
         self.workspaces = workspaces
         self.direct = direct
         self.meta = meta
+        self.route_updates = bool(route_updates)
+        self.announced_route_id = None
         self.streams = {}
         self.standby = deque()
         self.send_lock = asyncio.Lock()
@@ -175,6 +186,7 @@ _INVENTORY_SESSION_ALLOWED = _INVENTORY_SESSION_REQUIRED | _INVENTORY_SESSION_OP
 
 
 _INVENTORY_MAX_TIMESTAMP = 10 ** 12
+_ROUTE_UPDATE_TIMEOUT = 2.0
 
 
 def _is_valid_inventory_number(value, max_value):
@@ -372,7 +384,7 @@ class Router:
     async def verify_device(self, request):
         if not self.has_browser_login(request):
             raise HTTPException(401, "Authentication required.")
-        node = self.nodes.get(request.path_params["node_id"])
+        node = self.node_for_route(request.path_params["node_id"])
         if node is None:
             raise HTTPException(404, "Device is not connected.")
         if node.id not in self.verified_ids:
@@ -390,35 +402,49 @@ class Router:
             not isinstance(order, list)
             or any(
                 not isinstance(node_id, str)
-                or not re.fullmatch("[a-z2-7]{52}", node_id)
+                or not NODE_ROUTE_ID_RE.fullmatch(node_id)
                 for node_id in order
             )
             or len(set(order)) != len(order)
         ):
             raise HTTPException(422, "Device order must be a list of unique device IDs.")
-        if set(order) != set(self.nodes):
+        resolved = []
+        seen = set()
+        missing = False
+        for raw_id in order:
+            node = self.node_for_route(raw_id)
+            if node is None:
+                missing = True
+                continue
+            if node.id in seen:
+                raise HTTPException(
+                    422, "Device order must be a list of unique device IDs."
+                )
+            seen.add(node.id)
+            resolved.append(node.id)
+        if missing or seen != set(self.nodes):
             raise HTTPException(409, "Connected devices changed. Refresh and try again.")
-        online_order = iter(order)
+        online_order = iter(resolved)
         saved_order = [
             next(online_order) if node_id in self.nodes else node_id
             for node_id in self.aliases
         ]
         self._save_aliases({node_id: self.aliases[node_id] for node_id in saved_order})
-        return JSONResponse({"order": order})
+        return JSONResponse({"order": resolved})
 
     async def rename_device(self, request):
         if not self.has_browser_login(request):
             raise HTTPException(401, "Authentication required.")
-        node_id = request.path_params["node_id"]
-        if node_id not in self.nodes:
-            raise HTTPException(404, "Device is not connected.")
         payload = await json_object_body(request)
         try:
             alias = normalize_alias(payload.get("alias"))
         except ValueError as exc:
             raise HTTPException(422, str(exc))
+        node = self.node_for_route(request.path_params["node_id"])
+        if node is None:
+            raise HTTPException(404, "Device is not connected.")
         aliases = dict(self.aliases)
-        aliases[node_id] = alias
+        aliases[node.id] = alias
         self._save_aliases(aliases)
         return JSONResponse({"alias": alias})
 
@@ -502,6 +528,7 @@ class Router:
                 message["identity_key"],
                 direct=direct_info,
                 meta=meta_info,
+                route_updates=message.get("route_updates") is True,
             )
             if node_id not in self.aliases:
                 aliases = dict(self.aliases)
@@ -515,7 +542,14 @@ class Router:
                 else:
                     aliases[node_id] = ""
                 self._save_aliases(aliases)
-            self.nodes[node_id] = node
+            colliding = [
+                other
+                for other_id, other in tuple(self.nodes.items())
+                if other_id != node_id
+                and other_id[:5] == node_id[:5]
+                and other.route_updates
+                and other.announced_route_id != self.route_id(other_id)
+            ]
             api_url = self.api_url
             if api_url is None and self.api_port is not None:
                 host = websocket.url.hostname
@@ -524,13 +558,22 @@ class Router:
                 api_url = normalize_api_url(
                     "http://{0}:{1}".format(host, self.api_port)
                 )
-            await websocket.send_text(encode({
-                "type": "registered",
-                "id": node_id,
-                "api_url": api_url,
-                "direct": True,
-                "inventory_sessions": True,
-            }))
+            try:
+                async with node.send_lock:
+                    route_id = self.route_id(node_id)
+                    node.announced_route_id = route_id
+                    self.nodes[node_id] = node
+                    await websocket.send_text(encode({
+                        "type": "registered",
+                        "id": node_id,
+                        "route_id": route_id,
+                        "api_url": api_url,
+                        "direct": True,
+                        "inventory_sessions": True,
+                    }))
+            finally:
+                for other in colliding:
+                    await self._notify_route_update(other)
             while True:
                 message = await control_message(websocket)
                 if message.get("type") != "workspaces":
@@ -605,7 +648,41 @@ class Router:
         finally:
             await close_websocket(websocket)
 
+    async def _notify_route_update(self, other):
+        async def _send():
+            async with other.send_lock:
+                if self.nodes.get(other.id) is not other:
+                    return
+                route_id = self.route_id(other.id)
+                if other.announced_route_id == route_id:
+                    return
+                await other.websocket.send_text(
+                    encode(
+                        {
+                            "type": "route_id",
+                            "route_id": route_id,
+                        }
+                    )
+                )
+                other.announced_route_id = route_id
+
+        try:
+            await asyncio.wait_for(_send(), _ROUTE_UPDATE_TIMEOUT)
+        except (WebSocketDisconnect, OSError, RuntimeError, asyncio.TimeoutError):
+            if (
+                self.nodes.get(other.id) is other
+                and other.announced_route_id != self.route_id(other.id)
+            ):
+                await close_websocket(other.websocket, 1012)
+
+    def route_id(self, node_id):
+        short_id = node_id[:5]
+        matches = [saved for saved in self.aliases if saved[:5] == short_id]
+        return short_id if matches == [node_id] else node_id
+
     def node_for_route(self, route_id):
+        if not isinstance(route_id, str):
+            return None
         if len(route_id) != 5:
             return self.nodes.get(route_id)
         # Include offline identities so a saved short link cannot target a peer.
@@ -613,13 +690,7 @@ class Router:
         return self.nodes.get(matches[0]) if len(matches) == 1 else None
 
     def node_url(self, request, node):
-        route_id = node.id
-        # Older Agent API bridges only accept full identity paths.
-        if not request.scope.get("pycodex.agent_access"):
-            short_id = node.id[:5]
-            if self.node_for_route(short_id) is node:
-                route_id = short_id
-        return request.scope.get("root_path", "") + "/n/" + route_id + "/"
+        return request.scope.get("root_path", "") + "/n/" + self.route_id(node.id) + "/"
 
     def relay_node(self, node_id):
         node = self.node_for_route(node_id)
@@ -779,9 +850,11 @@ class Router:
             if not verified and request.scope.get("pycodex.agent_access"):
                 continue
             node = self.nodes[node_id]
+            short_id = self.route_id(node.id)
             base = self.node_url(request, node)
             node_record = {
                 "id": node.id,
+                "short_id": short_id,
                 "name": node.name,
                 "alias": self.aliases.get(node.id, ""),
                 "url": base,
@@ -853,7 +926,12 @@ class Router:
                     return
                 if action == "peers":
                     peers = [
-                        {"id": node_id, "name": self.nodes[node_id].name, "alias": alias}
+                        {
+                            "id": node_id,
+                            "short_id": self.route_id(node_id),
+                            "name": self.nodes[node_id].name,
+                            "alias": alias,
+                        }
                         for node_id, alias in self.aliases.items()
                         if node_id != caller.id
                         and node_id in self.nodes

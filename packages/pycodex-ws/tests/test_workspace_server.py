@@ -449,6 +449,11 @@ def test_runtime_info_router_state_contains_no_credentials(connected, api_url):
         assert "R=" + api_url in help_text
         assert "GET R/api/workspaces" in help_text
         assert "device=/n/" + client.node_id in help_text
+        client.route_id = client.node_id[:5]
+        with TestClient(app) as browser_short:
+            short_help_text = browser_short.get("/api/help").text
+        assert "device=/n/" + client.node_id[:5] in short_help_text
+        assert "device=/n/" + client.node_id not in short_help_text
     assert "http://127.0.0.1:12345/api/help?session_id=" in text
     assert "http://127.0.0.1:12345" in help_text
     assert "123456789ABCDEFGH" not in text

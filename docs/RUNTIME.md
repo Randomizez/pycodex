@@ -871,26 +871,34 @@ workspace inventories and HTTP/WebSocket routes become available when a signed-i
 user chooses **Verify and unfold** on the device's group heading (which verifies
 the device, refreshes its workspaces in place, and unfolds the group without
 leaving the directory) or **Verify** in Online devices (which verifies and
-refreshes in place). The button posts to `api/nodes/{full_node_id}/verify`,
-which records the online device and returns its directory URL. Repeated submissions
+refreshes in place). The button posts to `api/nodes/{node_id}/verify`
+(accepting either the full 52-character identity or a unique 5-character short ID,
+just like `api/nodes/{node_id}/alias` and `api/nodes/order`),
+which records the online device under its canonical 52-character identity and returns
+its directory URL. Repeated submissions
 are idempotent. Direct links and inventory polling leave verification unchanged.
 The CLI router atomically saves verified IDs in `<codex-home>/router-verified.json`.
 Existing aliases and device order are preserved on upgrade. Each previously
 registered device needs verification once, just like a newly registered ID.
 
 Registration version 2 retains the original 52-character Base32 SHA-256 identity.
-The registration response, device identifiers in API records, aliases and order
-use that full identity. Agent API requests and data channels authenticate with
-the complete identity key. Duplicate active identities are rejected.
+The registration response, canonical device identifiers (`id`, `node_id`) in API
+records, saved aliases and persisted order use that full identity; registration
+replies also include `route_id` (the unique 5-character short ID when unambiguous,
+else the full 52-character identity), and clients opting in with `route_updates: true`
+receive live `{"type": "route_id", "route_id": ...}` control updates if a colliding
+prefix registers while online so `/api/help` never serves a stale short `device=/n/...`
+path. Agent API requests and data channels authenticate with the complete identity
+key. Duplicate active identities are rejected.
 
-Browser directory links use `/n/<prefix>/` with the identity's first 5 characters.
-The Router resolves that prefix to a full identity; existing 52-character links
-remain valid. Prefixes must be unique among saved identities, including offline
-devices. Ambiguous prefixes do not resolve, and directory links use the full ID.
+Both browser directory links and Agent discovery links use `/n/<prefix>/` with the
+identity's first 5 characters (and `nodes[].short_id` exposes the same unique short
+ID or 52-character fallback). The Router resolves that prefix to a full
+identity; existing 52-character links remain valid. Prefixes must be unique among
+saved identities, including offline devices. Ambiguous prefixes do not resolve, and
+links plus `short_id` fall back to the full 52-character ID.
 Agent discovery lists verified online devices and their workspaces, including
-the caller's. It retains full-ID URLs because older clients'
-private API bridges only accept that format. Original clients can therefore
-connect without upgrading. Passing `?include_sessions=1` (also accepted as
+the caller's. Passing `?include_sessions=1` (also accepted as
 `true`/`yes`) on trusted `pycodex.agent_access` requests (including via
 `/router/api/workspaces?include_sessions=1`) additionally returns each online
 workspace's lightweight `sessions` summary list (`id`, `title`, `profile`,
@@ -923,7 +931,7 @@ a free port in `6000–6016` and falling back to an OS-assigned port when all ar
 in use). `/tunnel/peer` on the router
 authenticates the caller with the tunnel registration key plus an active
 verified device's `identity_key` and supports persistent connection reuse across
-`"peers"` (verified online peer `{id, name, alias}` in saved alias order, excluding the
+`"peers"` (verified online peer `{id, short_id, name, alias}` in saved alias order, excluding the
 caller), `"direct_advertise"` / `"direct_grant"` (endpoint + `cert_sha256`
 registration and short-lived `HMAC-SHA256` tickets plus mutual handshake acks
 derived from the target's `identity_key` and bound to `cert_sha256`), and
@@ -995,10 +1003,14 @@ Profile configuration and credentials stay on the device serving the request.
   **Node** (`This device` or an online peer) followed by **Profile**.
 - Peer sessions accept profile IDs `peer:<node_id>` (unpinned default request),
   `peer:<node_id>@base` (pinned peer base configuration), or
-  `peer:<node_id>:<profile>` (pinned named peer profile). Selecting
-  `peer:<node_id>` resolves and pins the peer's active profile at session
-  creation (`peer:<node_id>:<profile>` when a named default is active, or
-  `peer:<node_id>@base` when using its base config) so existing conversations
+  `peer:<node_id>:<profile>` (pinned named peer profile), where `<node_id>` may be
+  either the full 52-character identity or a unique 5-character short ID confirmed
+  by the router's `short_id` field (just like `GET api/peer-nodes/{node_id}/profiles`;
+  ambiguous, offline-colliding, self-targeting, or older-router unconfirmed short IDs
+  are rejected with `400`). Selecting `peer:<node_id>` (or any short peer ID)
+  resolves and pins the canonical 52-character node ID and active profile at session
+  creation (`peer:<full_node_id>:<profile>` when a named default is active, or
+  `peer:<full_node_id>@base` when using its base config) so existing conversations
   keep their provider across default switches and restarts while credentials in
   `.env` reload on each model request. Agent, Runtime, tools, working directory,
   `AGENTS.md`, skills, Canvas, local execution permissions and rollout files

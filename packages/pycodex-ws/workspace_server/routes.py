@@ -41,9 +41,11 @@ from pycodex_ws.server_support import (
 from .customization import frontend_asset_response, frontend_directory, load_workspace_template
 from . import external_call
 from .peer_profiles import (
-    PEER_NODE_ID_RE,
+    PEER_NODE_REF_RE,
+    PeerNodeResolutionError,
     _error_message_from_body,
     call_on_router_loop,
+    resolve_peer_node_id,
 )
 from .runtime_info import agent_help_text, runtime_info_prompt
 from .session_api import session_api_routes
@@ -764,7 +766,7 @@ async def _peer_nodes_response(request: Request) -> JSONResponse:
 async def _peer_node_profiles_response(
     request: Request, node_id: str
 ) -> JSONResponse:
-    if not PEER_NODE_ID_RE.fullmatch(node_id):
+    if not PEER_NODE_REF_RE.fullmatch(node_id):
         raise HTTPException(status_code=400, detail="invalid peer node ID")
     router_client = getattr(request.app.state, "router_client", None)
     if router_client is None or not router_client.connected:
@@ -774,11 +776,18 @@ async def _peer_node_profiles_response(
             headers={"Cache-Control": "no-store"},
         )
     try:
+        target_id = await resolve_peer_node_id(router_client, node_id)
         status, _headers, body = await call_on_router_loop(
             router_client,
             lambda: peer_http_request(
-                router_client, node_id, "GET", "/api/peer-profiles"
+                router_client, target_id, "GET", "/api/peer-profiles"
             ),
+        )
+    except PeerNodeResolutionError as exc:
+        return JSONResponse(
+            {"error": str(exc)},
+            status_code=exc.status_code,
+            headers={"Cache-Control": "no-store"},
         )
     except (OSError, ValueError) as exc:
         return JSONResponse(

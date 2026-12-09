@@ -103,9 +103,9 @@ Each session list entry includes its effective `profile` name or `null`.
 When connected to `pycodex-router` (browser requests without `pycodex.agent_access`),
 `GET api/sessions` returns the local catalog immediately with `router_connected: true`
 (no router RPC) and surfaces `local_profile_error` instead of failing HTTP 400 when
-local configuration cannot be loaded; `GET api/peer-nodes` returns `{peer_nodes: [{id, name, alias, route?}]}` in router
-alias order (`route` reports `{mode: "direct"}` or `{mode: "relay", reason}` once
-probed), and `GET api/peer-nodes/{node_id}/profiles` returns
+local configuration cannot be loaded; `GET api/peer-nodes` returns `{peer_nodes: [{id, short_id?, name, alias, route?}]}` in router
+alias order (`short_id` is the unambiguous 5-character route prefix or the full 52-character ID on collision; `route` reports `{mode: "direct"}` or `{mode: "relay", reason}` once
+probed), and `GET api/peer-nodes/{node_id}/profiles` accepts either the full 52-character identity or a router-confirmed unambiguous 5-character short ID (returning HTTP 400 if ambiguous, targeting the current device, or connected to an older router without `short_id`) and returns
 `{profiles, default_profile}` for that online peer node. Trusted
 `pycodex.agent_access` callers can also query `GET api/peer-nodes*`, create
 profile-selected sessions with `POST api/sessions`, mark replies read with
@@ -114,9 +114,9 @@ profile-selected sessions with `POST api/sessions`, mark replies read with
 
 `POST api/sessions` accepts `{title?, prompt?, profile?, name?, trigger?, model?, reasoning_effort?, extra_contextual_user_messages?}`. Title and
 prompt are strings and default to empty. Profile is a string name (local profile name, or
-`peer:<node_id>`, `peer:<node_id>@base` or `peer:<node_id>:<profile>` for an online router peer);
-omission or `null` uses the current server default, and `peer:<node_id>` resolves and pins the
-peer's current default (`peer:<node_id>:<profile>` or `peer:<node_id>@base`) at creation time. An
+`peer:<node_id>`, `peer:<node_id>@base` or `peer:<node_id>:<profile>` for an online router peer, where `<node_id>` may be the full 52-character identity or an unambiguous 5-character short ID);
+omission or `null` uses the current server default, and peer profiles resolve and pin the
+canonical 52-character peer ID and active profile (`peer:<full_node_id>:<profile>` or `peer:<full_node_id>@base`) at creation time. An
 unknown or removed name returns HTTP 400; invalid field types or unknown fields (such as `message`) return HTTP 422. An empty body still creates a default session.
 `model` and `reasoning_effort` are optional single-token strings or `null` (invalid types, empty strings, whitespace or control characters return HTTP 422). When supplied, they are applied after the session starts and before any optional initial `prompt` is submitted, using the same validation and runtime-only (non-persisted in `.pycodex-ws.json`) state semantics as `/model` and `/effort` across `pycodex`, `pyagy` and `peer:<node>...` profiles (`reasoning_effort: "default"` resets to the provider/profile default). If the session or profile rejects an unsupported `model` or `reasoning_effort`, creation fails with HTTP 400 and closes the temporary session without leaving a tab behind.
 `extra_contextual_user_messages` is an optional string, array of strings, or `null` (blank/whitespace-only entries are dropped; invalid types return HTTP 422). Nonempty entries are appended after the workspace's default contextual messages (such as Canvas), dynamically injected as contextual user messages on every turn without being written to conversation history or rollouts, and persisted in the saved tab state (`.pycodex-ws.json`) across restarts and degraded-session promotion. They are fixed at creation time and cannot be mutated once a conversation starts.

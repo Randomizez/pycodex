@@ -213,6 +213,7 @@ async def test_peer_node_discovery_and_profile_catalog(tmp_path):
                 expected_peers = [
                     {
                         "id": client_c.node_id,
+                        "short_id": client_c.node_id[:5],
                         "name": "{0}/127.0.0.1:{1}".format(
                             client_c.name, urlsplit(c_url).port
                         ),
@@ -220,6 +221,7 @@ async def test_peer_node_discovery_and_profile_catalog(tmp_path):
                     },
                     {
                         "id": client_a.node_id,
+                        "short_id": client_a.node_id[:5],
                         "name": "{0}/127.0.0.1:{1}".format(
                             client_a.name, urlsplit(a_url).port
                         ),
@@ -258,6 +260,11 @@ async def test_peer_node_discovery_and_profile_catalog(tmp_path):
                     "profiles": ["deep", "extra", "fast"],
                     "default_profile": "fast",
                 }
+                short_peer_catalog = await browser_b.get(
+                    "/w/work/api/peer-nodes/{0}/profiles".format(client_a.node_id[:5])
+                )
+                assert short_peer_catalog.status_code == 200
+                assert short_peer_catalog.json() == updated_catalog.json()
 
 
 async def test_peer_compat_profile_turn_local_tools_and_key_rotation_recovery(
@@ -3437,6 +3444,272 @@ async def test_peer_bridge_absorbs_transient_peer_offline_503_and_exposes_fallba
                     await b2_stack.aclose()
     finally:
         upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_peer_short_node_ids_resolution_pinning_and_collisions(tmp_path, monkeypatch):
+    """Short 5-char peer IDs work across /api/peer-nodes/{id}/profiles and POST /api/sessions,
+    pin canonical 52-char IDs in tab state, reject offline/online collisions, and stay compatible
+    with older routers omitting short_id."""
+    from workspace_server import peer_profiles as peer_mod
+
+    captured_requests = []
+
+    async def responses_endpoint(request):
+        auth = request.headers.get("authorization", "")
+        body = json.loads((await request.body()).decode("utf-8"))
+        captured_requests.append({"auth": auth, "json": body})
+        if auth != "Bearer secret-short-peer":
+            return JSONResponse({"error": {"message": "bad key"}}, status_code=401)
+        events = [
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "delta": "short-peer-ok",
+            },
+            {
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "short-peer-ok"}],
+                },
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_1",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_1",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "short-peer-ok"}],
+                        }
+                    ],
+                },
+            },
+        ]
+        payload = "".join(
+            "data: {0}\n\n".format(json.dumps(ev)) for ev in events
+        ).encode("utf-8")
+        return Response(payload, media_type="text/event-stream")
+
+    upstream_app = Starlette(
+        routes=[Route("/responses", responses_endpoint, methods=["POST"])]
+    )
+    async with serve(upstream_app) as upstream_base:
+        cfg_a = tmp_path / "node_a" / "config.toml"
+        cfg_a.parent.mkdir(parents=True)
+        cfg_a.write_text(
+            'profile = "fast"\n'
+            'model = "base-a"\n'
+            'model_provider = "up"\n'
+            "[model_providers.up]\n"
+            'base_url = "{0}"\n'
+            'env_key = "UP_KEY"\n'
+            "[profiles.fast]\n"
+            'model = "fast-a"\n'
+            "[profiles.deep]\n"
+            'model = "deep-a"\n'.format(upstream_base),
+            encoding="utf-8",
+        )
+        (cfg_a.parent / ".env").write_text(
+            "UP_KEY=secret-short-peer\n", encoding="utf-8"
+        )
+        cfg_b = tmp_path / "node_b" / "config.toml"
+        cfg_b.parent.mkdir(parents=True)
+        cfg_b.write_text('model = "base-b"\n', encoding="utf-8")
+
+        gate = create_router_app(
+            "router-password", aliases_path=tmp_path / "aliases.json"
+        )
+        tunnel = create_tunnel_app(gate.state.router)
+        async with serve(gate) as router_addr, serve(tunnel) as tunnel_addr:
+            gate.state.router.api_port = urlsplit(router_addr).port
+            target = client_target(tunnel_addr, gate.state.router.registration_key)
+            app_a, _, _ = build_cli_workspace_app(tmp_path / "ws_a", cfg_a)
+            app_b, _, _ = build_cli_workspace_app(tmp_path / "ws_b", cfg_b)
+            state_b = tmp_path / "ws_b" / "state.work.pycodex-ws.json"
+
+            async with serve_router_node(app_a, target, "host-a") as (
+                client_a,
+                _a_url,
+            ), serve_router_node(app_b, target, "host-b") as (
+                client_b,
+                b_url,
+            ):
+                async with ip_browser(router_addr) as admin:
+                    await login(admin)
+                    await verify_device(admin, client_a.node_id)
+                    await verify_device(admin, client_b.node_id)
+
+                short_a = client_a.node_id[:5]
+                short_b = client_b.node_id[:5]
+                assert short_a != short_b
+
+                async with httpx.AsyncClient(base_url=b_url, trust_env=False) as browser_b:
+                    # 1. GET /api/peer-nodes/{short_a}/profiles works
+                    prof = await browser_b.get(
+                        "/w/work/api/peer-nodes/{0}/profiles".format(short_a)
+                    )
+                    assert prof.status_code == 200
+                    assert prof.json() == {
+                        "profiles": ["deep", "fast"],
+                        "default_profile": "fast",
+                    }
+
+                    # 2. POST /api/sessions accepts peer:<short>, peer:<short>@base, peer:<short>:<profile>
+                    #    and always pins canonical 52-char peer:<full_id>:... in tab state & disk!
+                    created_default = await browser_b.post(
+                        "/w/work/api/sessions",
+                        json={
+                            "profile": "peer:" + short_a,
+                            "title": "short-default",
+                            "prompt": "hello short peer",
+                        },
+                    )
+                    assert created_default.status_code == 200, created_default.text
+                    sid_default = created_default.json()["session_id"]
+                    default_entry = next(
+                        s for s in created_default.json()["sessions"] if s["id"] == sid_default
+                    )
+                    assert default_entry["profile"] == "peer:{0}:fast".format(client_a.node_id)
+
+                    # Wait for real model turn through peer bridge to complete!
+                    await wait_async_snapshot(
+                        browser_b,
+                        "/w/work/api/session?session_id=" + sid_default,
+                        lambda snap: bool(snap["turns"])
+                        and snap["turns"][-1].get("response") == "short-peer-ok",
+                    )
+                    assert captured_requests[-1]["json"]["model"] == "fast-a"
+
+                    created_base = await browser_b.post(
+                        "/w/work/api/sessions",
+                        json={"profile": "peer:{0}@base".format(short_a), "title": "short-base"},
+                    )
+                    assert created_base.status_code == 200, created_base.text
+                    sid_base = created_base.json()["session_id"]
+                    assert next(
+                        s for s in created_base.json()["sessions"] if s["id"] == sid_base
+                    )["profile"] == "peer:{0}@base".format(client_a.node_id)
+
+                    created_named = await browser_b.post(
+                        "/w/work/api/sessions",
+                        json={"profile": "peer:{0}:deep".format(short_a), "title": "short-deep"},
+                    )
+                    assert created_named.status_code == 200, created_named.text
+                    sid_named = created_named.json()["session_id"]
+                    assert next(
+                        s for s in created_named.json()["sessions"] if s["id"] == sid_named
+                    )["profile"] == "peer:{0}:deep".format(client_a.node_id)
+
+                    saved_tabs = json.loads(state_b.read_text(encoding="utf-8"))["tabs"]
+                    saved_by_id = {tab["id"]: tab["profile"] for tab in saved_tabs}
+                    assert saved_by_id[sid_default] == "peer:{0}:fast".format(client_a.node_id)
+                    assert saved_by_id[sid_base] == "peer:{0}@base".format(client_a.node_id)
+                    assert saved_by_id[sid_named] == "peer:{0}:deep".format(client_a.node_id)
+
+                    # 3. Error cases: invalid syntax, self short ID, offline/unknown short ID
+                    for bad in ("abcd", "abcdef", "ABCDE"):
+                        assert (
+                            await browser_b.get("/w/work/api/peer-nodes/{0}/profiles".format(bad))
+                        ).status_code == 400
+                        assert (
+                            await browser_b.post(
+                                "/w/work/api/sessions", json={"profile": "peer:" + bad}
+                            )
+                        ).status_code == 400
+
+                    for self_ref in (short_b, client_b.node_id):
+                        self_prof = await browser_b.get(
+                            "/w/work/api/peer-nodes/{0}/profiles".format(self_ref)
+                        )
+                        assert self_prof.status_code == 400
+                        assert "current device" in self_prof.json()["error"]
+                        self_sess = await browser_b.post(
+                            "/w/work/api/sessions", json={"profile": "peer:" + self_ref}
+                        )
+                        assert self_sess.status_code == 400
+                        assert "current device" in self_sess.json()["detail"]
+
+                    unknown_short = "22222" if short_a != "22222" and short_b != "22222" else "33333"
+                    assert (
+                        await browser_b.get(
+                            "/w/work/api/peer-nodes/{0}/profiles".format(unknown_short)
+                        )
+                    ).status_code == 503
+                    assert (
+                        await browser_b.post(
+                            "/w/work/api/sessions", json={"profile": "peer:" + unknown_short}
+                        )
+                    ).status_code == 400
+
+                    # 4. Offline collision in router aliases forces short_id fallback and rejects short_a!
+                    colliding_offline_id = short_a + ("z" * 47)
+                    if colliding_offline_id == client_a.node_id:
+                        colliding_offline_id = short_a + ("y" * 47)
+                    gate.state.router.aliases[colliding_offline_id] = "Offline Colliding"
+
+                    peers_colliding = (
+                        await browser_b.get("/w/work/api/peer-nodes")
+                    ).json()["peer_nodes"]
+                    peer_a_row = next(p for p in peers_colliding if p["id"] == client_a.node_id)
+                    assert peer_a_row["short_id"] == client_a.node_id
+
+                    ambiguous_prof = await browser_b.get(
+                        "/w/work/api/peer-nodes/{0}/profiles".format(short_a)
+                    )
+                    assert ambiguous_prof.status_code == 400
+                    assert "ambiguous" in ambiguous_prof.json()["error"]
+                    ambiguous_sess = await browser_b.post(
+                        "/w/work/api/sessions",
+                        json={"profile": "peer:{0}:fast".format(short_a)},
+                    )
+                    assert ambiguous_sess.status_code == 400
+                    assert "ambiguous" in ambiguous_sess.json()["detail"]
+
+                    # Full 52-char ID still succeeds despite 5-char collision!
+                    assert (
+                        await browser_b.get(
+                            "/w/work/api/peer-nodes/{0}/profiles".format(client_a.node_id)
+                        )
+                    ).status_code == 200
+                    full_ok = await browser_b.post(
+                        "/w/work/api/sessions",
+                        json={"profile": "peer:{0}:fast".format(client_a.node_id)},
+                    )
+                    assert full_ok.status_code == 200
+
+                    # 5. Older router omitting short_id from peers list MUST NOT guess by prefix
+                    #    (since offline/unverified aliases on the router may collide); requires full 52-char ID!
+                    async def legacy_peers_no_short(_rc):
+                        return [{"id": client_a.node_id, "name": "host-a", "alias": ""}]
+
+                    monkeypatch.setattr(peer_mod, "peer_list_nodes", legacy_peers_no_short)
+                    with pytest.raises(peer_mod.PeerNodeResolutionError) as exc_info:
+                        await peer_mod.resolve_peer_node_id(client_b, short_a)
+                    assert exc_info.value.status_code == 400
+                    assert "does not support short peer node IDs" in str(exc_info.value)
+                    legacy_prof = await browser_b.get(
+                        "/w/work/api/peer-nodes/{0}/profiles".format(short_a)
+                    )
+                    assert legacy_prof.status_code == 400
+                    assert "does not support short peer node IDs" in legacy_prof.json()["error"]
+                    legacy_sess = await browser_b.post(
+                        "/w/work/api/sessions",
+                        json={"profile": "peer:{0}:fast".format(short_a)},
+                    )
+                    assert legacy_sess.status_code == 400
+                    assert "does not support short peer node IDs" in legacy_sess.json()["detail"]
+                    # Full 52-char ID continues working against an older router!
+                    assert (
+                        await peer_mod.resolve_peer_node_id(client_b, client_a.node_id)
+                        == client_a.node_id
+                    )
 
 
 

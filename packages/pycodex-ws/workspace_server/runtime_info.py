@@ -88,7 +88,8 @@ def agent_help_text(
             lines.append("Router: connected; API URL not supplied (availability unknown).")
         else:
             url = normalize_api_url(router.api_url)
-            lines.append("Router: R={0}; device=/n/{1}".format(url, router.node_id))
+            device_route = getattr(router, "route_id", None) or router.node_id
+            lines.append("Router: R={0}; device=/n/{1}".format(url, device_route))
             if agent_header_path is not None:
                 lines.append(
                     "G=L/router; GET G{0}/api/workspaces -> workspaces[].url; B=G+url (same header). "
@@ -102,7 +103,7 @@ def agent_help_text(
                     "Add ?include_sessions=1 for lightweight workspaces[].sessions."
                 )
         lines.append(
-            "GET B/api/peer-nodes -> peer_nodes[].id/route; "
+            "GET B/api/peer-nodes -> peer_nodes[].id/short_id/route; "
             "GET B/api/peer-nodes/<id>/profiles -> peer profiles."
         )
     sender_name = (summary["title"] if summary else "") or "<your agent name>"

@@ -468,6 +468,7 @@ class RouterClient:
             secrets.token_hex(32) if identity_key is None else identity_key
         )
         self.node_id = device_id(self._identity_key)
+        self.route_id = self.node_id
         self.name = name
         self.port = port
         self.workspaces = workspaces
@@ -555,6 +556,7 @@ class RouterClient:
             finally:
                 self.connected = False
                 self.api_url = None
+                self.route_id = self.node_id
                 self._router_supports_direct = None
                 self._registered_direct_info = None
                 if was_connected:
@@ -617,6 +619,15 @@ class RouterClient:
             return True
         return False
 
+    def _apply_route_id(self, value):
+        if isinstance(value, str) and (
+            value == self.node_id
+            or (len(value) == 5 and self.node_id.startswith(value))
+        ):
+            self.route_id = value
+        else:
+            self.route_id = self.node_id
+
     async def _register(self, channel):
         workspaces_payload = self._inventory_payload()
         sent_sessions = isinstance(workspaces_payload, list) and any(
@@ -630,6 +641,7 @@ class RouterClient:
             "name": self.name,
             "port": self.port,
             "workspaces": workspaces_payload,
+            "route_updates": True,
         }
         rt = getattr(self, "_direct_runtime", None)
         sent_direct = None
@@ -666,6 +678,7 @@ class RouterClient:
             raise NodeIdInUse("router node id is still registered")
         if reply.get("type") != "registered" or reply.get("id") != self.node_id:
             raise ValueError("unexpected router registration response")
+        self._apply_route_id(reply.get("route_id"))
         api_url = reply.get("api_url")
         self.api_url = normalize_api_url(api_url) if api_url is not None else None
         self._router_supports_direct = bool(reply.get("direct"))
@@ -679,7 +692,11 @@ class RouterClient:
         async def receive_requests():
             async for payload in channel:
                 message = decode(payload)
-                if message.get("type") != "connect":
+                msg_type = message.get("type")
+                if msg_type == "route_id":
+                    self._apply_route_id(message.get("route_id"))
+                    continue
+                if msg_type != "connect":
                     raise ValueError("unknown router control message")
                 task = asyncio.create_task(self._serve(message["stream_id"]))
                 self._requests.add(task)
