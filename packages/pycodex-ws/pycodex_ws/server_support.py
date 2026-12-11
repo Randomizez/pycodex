@@ -303,6 +303,7 @@ def install_auth(
         if accepted_token is None:
             if blocked_ips is not None:
                 login_failures[client_ip] = login_failures.get(client_ip, 0) + 1
+                request.scope["pycodex.login_failures"] = login_failures[client_ip]
                 if login_failures[client_ip] >= 3:
                     blocked_ips.add(client_ip)
                     del login_failures[client_ip]

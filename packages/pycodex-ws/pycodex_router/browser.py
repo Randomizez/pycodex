@@ -8,7 +8,7 @@ from starlette.exceptions import HTTPException
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, RedirectResponse
 
-from .protocol import agent_api_request, route_path
+from .protocol import agent_api_operation, route_path
 
 
 def request_origin(connection):
@@ -48,10 +48,24 @@ class BrowserAccess:
 
     async def __call__(self, scope, receive, send):
         connection = HTTPConnection(scope)
-        origin = request_origin(connection)
+        login = scope.get("method") == "POST" and route_path(scope) == "/login"
+        operation = agent_api_operation(scope) if "authorization" in connection.headers else None
+        device = None
+        denial = "invalid_host"
 
         async def secured_send(message):
             if message["type"] == "http.response.start":
+                status = message["status"]
+                if login:
+                    self.router.audit.login(connection, status, denial)
+                elif operation is not None:
+                    target = self.router.node_for_route(scope.get("path_params", {}).get("node_id"))
+                    self.router.audit.record(
+                        connection, "agent_api", "denied" if denial else "accepted",
+                        status=status, reason=denial, method=scope["method"], operation=operation,
+                        node_id=device.id if device else None,
+                        target_node_id=target.id if target else None,
+                    )
                 message = dict(
                     message,
                     headers=list(message["headers"])
@@ -67,21 +81,23 @@ class BrowserAccess:
             await send(message)
 
         try:
+            origin = request_origin(connection)
+            denial = None
             if connection.client.host in self.router.blocked_ips:
+                denial = "ip_blocked"
                 raise HTTPException(
                     403,
                     "Too many incorrect passwords. This IP is blocked "
                     "until the router restarts.",
                 )
             if connection.headers.get("origin") not in (None, origin):
+                denial = "cross_origin"
                 raise HTTPException(
                     403, "Cross-origin router requests are not allowed."
                 )
-            device = (
-                self.router.authenticated_device(connection)
-                if agent_api_request(scope) else None
-            )
-            scope["pycodex.agent_access"] = device is not None
+            if operation is not None:
+                device, denial = self.router.authenticate_agent(connection)
+            scope["pycodex.agent_access"] = device is not None and denial is None
             await self.app(scope, receive, secured_send)
         except HTTPException as exc:
             if scope["type"] == "websocket":

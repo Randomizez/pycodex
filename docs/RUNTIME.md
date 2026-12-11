@@ -894,6 +894,15 @@ The CLI router atomically saves verified IDs in `<codex-home>/router-verified.js
 Existing aliases and device order are preserved on upgrade. Each previously
 registered device needs verification once, just like a newly registered ID.
 
+The CLI keeps a rotating, owner-only (POSIX) JSONL audit file at
+`<codex-home>/router-audit.jsonl`, plus four 1 MiB generations. Its inputs are
+router authentication decisions, ASGI client addresses, public device IDs and
+fixed operation templates. Agent API records distinguish bearer authentication
+from the final HTTP status, including the target device's response. Passwords,
+keys, cookies, request URLs, bodies, inventory payloads and close-reason text
+are excluded. Routine inventory updates and standby data connections generate
+no success events. Embedded routers use the `pycodex_router.audit` logger.
+
 Registration version 2 retains the original 52-character Base32 SHA-256 identity.
 The registration response, canonical device identifiers (`id`, `node_id`) in API
 records, saved aliases and persisted order use that full identity; registration

@@ -30,6 +30,7 @@ from pycodex_ws.server_support import (
 )
 from pycodex_ws.workspace_config import normalize_workspace_id
 
+from .audit import RouterAudit
 from .browser import BrowserAccess, require_login
 from .protocol import (
     NODE_ROUTE_ID_RE,
@@ -346,6 +347,7 @@ class Router:
             raise ValueError("invalid router registration key")
         self.connect_timeout = connect_timeout
         self.max_connections = max_connections
+        self.audit = RouterAudit()
         self.nodes = {}
         self.streams = {}
         self.browser_token = ""
@@ -392,6 +394,7 @@ class Router:
             verified = self.verified_ids | {node.id}
             save_router_json(self.verified_path, sorted(verified))
             self.verified_ids = verified
+            self.audit.record(request, "device_verify", "accepted", node_id=node.id)
         return JSONResponse({"verified": True, "url": self.node_url(request, node)})
 
     async def reorder_devices(self, request):
@@ -449,26 +452,39 @@ class Router:
         self._save_aliases(aliases)
         return JSONResponse({"alias": alias})
 
-    async def accept_tunnel(self, websocket):
+    async def reject_tunnel(self, websocket, channel, reason, node_id=None):
+        self.audit.record(websocket, "tunnel", "denied", channel=channel, reason=reason, node_id=node_id)
+        if websocket.application_state == WebSocketState.CONNECTING:
+            await websocket.close(code=1008)
+        else:
+            await close_websocket(websocket, 1008)
+
+    async def accept_tunnel(self, websocket, channel):
         authorization = websocket.headers.get("authorization", "").encode("utf-8")
         expected = ("Bearer " + self.registration_key).encode("ascii")
-        if websocket.headers.get("origin") or not secrets.compare_digest(
-            authorization, expected
-        ):
-            await websocket.close(code=1008)
+        if websocket.headers.get("origin"):
+            await self.reject_tunnel(websocket, channel, "browser_origin")
+            return False
+        if not secrets.compare_digest(authorization, expected):
+            await self.reject_tunnel(websocket, channel, "invalid_registration_key")
             return False
         await websocket.accept()
         return True
 
-    def authenticated_device(self, connection):
+    def authenticate_agent(self, connection):
         if "origin" in connection.headers or "sec-fetch-site" in connection.headers:
-            return None
+            return None, "browser_headers"
         authorization = connection.headers.get("authorization", "")
         if not authorization.startswith("Bearer "):
-            return None
+            return None, "invalid_authorization"
         if connection.scope["scheme"] != "https" and not is_loopback_host(connection.client.host):
-            return None
-        return self.verified_device(authorization[7:])
+            return None, "insecure_transport"
+        node = self.registered_device(authorization[7:])
+        if node is None:
+            return None, "invalid_identity"
+        if node.id not in self.verified_ids:
+            return node, "unverified_device"
+        return node, None
 
     def registered_device(self, identity_key):
         try:
@@ -487,9 +503,10 @@ class Router:
         return node
 
     async def control(self, websocket):
-        if not await self.accept_tunnel(websocket):
+        if not await self.accept_tunnel(websocket, "control"):
             return
         node = None
+        close_code = None
         try:
             message = await asyncio.wait_for(control_message(websocket), 10)
             node_id = device_id(message["identity_key"])
@@ -511,7 +528,7 @@ class Router:
             )
             if node_id in self.nodes:
                 await websocket.send_text(encode({"type": "rejected"}))
-                await close_websocket(websocket, 1008)
+                await self.reject_tunnel(websocket, "control", "duplicate_device", node_id)
                 return
             direct_info = (
                 validate_direct_info(message["direct"])
@@ -533,7 +550,8 @@ class Router:
                 meta=meta_info,
                 route_updates=message.get("route_updates") is True,
             )
-            if node_id not in self.aliases:
+            known = node_id in self.aliases
+            if not known:
                 aliases = dict(self.aliases)
                 short_id = node_id[:16]
                 if short_id in aliases:
@@ -571,6 +589,10 @@ class Router:
                     route_id = self.route_id(node_id)
                     node.announced_route_id = route_id
                     self.nodes[node_id] = node
+                    self.audit.record(
+                        websocket, "device_connect", "accepted", node_id=node_id,
+                        known_device=known, verified=node_id in self.verified_ids,
+                    )
                     await websocket.send_text(encode({
                         "type": "registered",
                         "id": node_id,
@@ -588,13 +610,18 @@ class Router:
                 if message.get("type") != "workspaces":
                     raise ValueError("unknown router control message")
                 node.workspaces = validate_inventory(message["workspaces"])
-        except WebSocketDisconnect:
-            pass
-        except (ValueError, KeyError, TypeError, asyncio.TimeoutError):
-            await close_websocket(websocket, 1008)
+        except WebSocketDisconnect as exc:
+            close_code = exc.code
+        except (ValueError, KeyError, TypeError, asyncio.TimeoutError) as exc:
+            close_code = 1008
+            reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else "invalid_message"
+            await self.reject_tunnel(websocket, "control", reason, node.id if node else None)
         finally:
             if node is not None:
-                self.nodes.pop(node.id, None)
+                if self.nodes.pop(node.id, None) is node:
+                    self.audit.record(
+                        websocket, "device_disconnect", "closed", node_id=node.id, close_code=close_code
+                    )
                 while node.standby:
                     standby = node.standby.popleft()
                     if standby.websocket is not None:
@@ -608,7 +635,7 @@ class Router:
                     stream.done.set()
 
     async def data(self, websocket):
-        if not await self.accept_tunnel(websocket):
+        if not await self.accept_tunnel(websocket, "data"):
             return
         stream = None
         try:
@@ -616,14 +643,11 @@ class Router:
             if message.get("type") == "standby":
                 node_id = device_id(message["identity_key"])
                 node = self.nodes.get(node_id)
-                if (
-                    node is None
-                    or len(node.standby) >= 8
-                    or not secrets.compare_digest(
-                        message["identity_key"], node.identity_key
-                    )
-                ):
-                    await close_websocket(websocket, 1008)
+                if node is None or not secrets.compare_digest(message["identity_key"], node.identity_key):
+                    await self.reject_tunnel(websocket, "data", "invalid_identity")
+                    return
+                if len(node.standby) >= 8:
+                    await self.reject_tunnel(websocket, "data", "standby_limit", node.id)
                     return
                 stream = Stream(node.id)
                 stream.websocket = websocket
@@ -639,21 +663,20 @@ class Router:
                 return
             stream = self.streams.get(message["stream_id"])
             node = self.nodes.get(stream.node_id) if stream is not None else None
-            if (
-                stream is None
-                or node is None
-                or stream.ready.done()
-                or not secrets.compare_digest(message["identity_key"], node.identity_key)
-            ):
-                await close_websocket(websocket, 1008)
+            if stream is None or node is None or stream.ready.done():
+                await self.reject_tunnel(websocket, "data", "stream_unavailable")
+                return
+            if not secrets.compare_digest(message["identity_key"], node.identity_key):
+                await self.reject_tunnel(websocket, "data", "invalid_identity")
                 return
             stream.websocket = websocket
             stream.ready.set_result(websocket)
             await stream.done.wait()
         except WebSocketDisconnect:
             pass
-        except (ValueError, KeyError, TypeError, asyncio.TimeoutError):
-            await close_websocket(websocket, 1008)
+        except (ValueError, KeyError, TypeError, asyncio.TimeoutError) as exc:
+            reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else "invalid_message"
+            await self.reject_tunnel(websocket, "data", reason)
         finally:
             await close_websocket(websocket)
 
@@ -906,7 +929,7 @@ class Router:
         return addrs
 
     async def peer(self, websocket):
-        if not await self.accept_tunnel(websocket):
+        if not await self.accept_tunnel(websocket, "peer"):
             return
         try:
             first_message = True
@@ -920,7 +943,7 @@ class Router:
                 if action == "direct_advertise":
                     node = self.registered_device(message["identity_key"])
                     if node is None:
-                        await close_websocket(websocket, 1008)
+                        await self.reject_tunnel(websocket, "peer", "invalid_identity")
                         return
                     node.direct = validate_direct_info(message["direct"])
                     if node.meta is not None:
@@ -931,7 +954,7 @@ class Router:
                     continue
                 caller = self.verified_device(message["identity_key"])
                 if caller is None:
-                    await close_websocket(websocket, 1008)
+                    await self.reject_tunnel(websocket, "peer", "verified_device_required")
                     return
                 if action == "peers":
                     peers = [
@@ -986,6 +1009,9 @@ class Router:
                     if cert_sha256:
                         grant["cert_sha256"] = cert_sha256
                     await websocket.send_text(encode(grant))
+                    self.audit.record(
+                        websocket, "peer_grant", "issued", node_id=caller.id, target_node_id=target.id
+                    )
                     continue
                 if action != "open":
                     raise ValueError("unknown router peer action")
@@ -1001,7 +1027,7 @@ class Router:
                     raise ValueError("peer requests must use HTTP scopes")
                 clean_scope = request_scope(raw_scope, preserve_headers=True)
                 if not peer_profile_request(clean_scope):
-                    await close_websocket(websocket, 1008)
+                    await self.reject_tunnel(websocket, "peer", "route_not_allowed", caller.id)
                     return
                 clean_scope["pycodex.peer_access"] = True
 
@@ -1055,6 +1081,9 @@ class Router:
                 }
                 try:
                     async with self.peer_connection(target_id, opening) as target_ws:
+                        self.audit.record(
+                            websocket, "peer_relay", "opened", node_id=caller.id, target_node_id=target_id
+                        )
                         await _run_relay_pair(requests(target_ws), responses(target_ws))
                 except TunnelUnavailable as exc:
                     if not started:
@@ -1096,8 +1125,10 @@ class Router:
                     return
         except WebSocketDisconnect:
             pass
-        except (ValueError, KeyError, TypeError, asyncio.TimeoutError):
+        except asyncio.TimeoutError:
             await close_websocket(websocket, 1008)
+        except (ValueError, KeyError, TypeError):
+            await self.reject_tunnel(websocket, "peer", "invalid_message")
         finally:
             await close_websocket(websocket)
 
@@ -1261,6 +1292,7 @@ def main(argv=None):
         parser.error("browser and device listeners must use different ports")
     codex_home = resolve_codex_home()
     key_path = codex_home / "router.key"
+    audit_path = codex_home / "router-audit.jsonl"
     tunnel_cert_path = codex_home / "router-tunnel.pem"
     tunnel_key_path = codex_home / "router-tunnel.key"
     _tunnel_cert_pem, tunnel_cert_sha256, tunnel_ssl_context = (
@@ -1300,9 +1332,10 @@ def main(argv=None):
             print(
                 "Device registration key stored in {0}\n"
                 "Tunnel TLS certificate stored in {1}\n"
+                "Router security audit log: {3}\n"
                 "Connect a device:\n"
                 "  pycodex-ws --listen-to {2}".format(
-                    key_path, tunnel_cert_path, display_target
+                    key_path, tunnel_cert_path, display_target, audit_path
                 ),
                 flush=True,
             )
@@ -1352,7 +1385,8 @@ def main(argv=None):
             ws="websockets",
             ws_max_size=32 * 1024 * 1024,
         )
-        RouterServer(config).run(sockets=sockets)
+        with app.state.router.audit.rotating_file(audit_path):
+            RouterServer(config).run(sockets=sockets)
     finally:
         for listener_socket in sockets:
             listener_socket.close()

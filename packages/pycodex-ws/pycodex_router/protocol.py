@@ -83,28 +83,34 @@ def route_path(scope):
     return path[len(root) :] if root and path.startswith(root + "/") else path
 
 
-def agent_api_request(scope):
-    """The HTTP discovery, session lifecycle, message and polling endpoints."""
+def agent_api_operation(scope):
+    """Return the matching Agent API route template, without request-specific IDs."""
     if scope["type"] != "http":
-        return False
+        return None
     match = re.fullmatch(
         r"(?:/n/[a-z2-7]{5}(?:[a-z2-7]{47})?)?(?:/w/[^/]+)?/api/"
         r"(workspaces|sessions|sessions/[^/]+(?:/read)?|session|session/message|help|peer-nodes|peer-nodes/[a-z2-7]{5}(?:[a-z2-7]{47})?/profiles)",
         route_path(scope),
     )
     if match is None:
-        return False
+        return None
     endpoint = match.group(1)
     method = scope["method"]
     if endpoint == "session/message":
-        return method == "POST"
+        return endpoint if method == "POST" else None
     if endpoint == "sessions":
-        return method in {"GET", "POST"}
+        return endpoint if method in {"GET", "POST"} else None
     if endpoint.startswith("sessions/"):
         if endpoint.count("/") == 2:
-            return method == "POST"
-        return method == "DELETE"
-    return method == "GET"
+            return "sessions/{id}/read" if method == "POST" else None
+        return "sessions/{id}" if method == "DELETE" else None
+    if endpoint.startswith("peer-nodes/"):
+        endpoint = "peer-nodes/{id}/profiles"
+    return endpoint if method == "GET" else None
+
+
+def agent_api_request(scope):
+    return agent_api_operation(scope) is not None
 
 
 def external_call_request(scope):

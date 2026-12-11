@@ -70,6 +70,23 @@ and peer access. The router remembers the full node ID across reconnects,
 workspace reloads and router restarts. Devices first seen before upgrading
 also need this one-time verification.
 
+### Router security log
+
+The router CLI writes one JSON record per event to
+`<codex-home>/router-audit.jsonl`. It rotates at 1 MiB and keeps four backups,
+with `.1` the most recent. Follow the current file across rotations with
+`tail -F ~/.codex/router-audit.jsonl` when using the default Codex home.
+
+Look for `login` to see successful sign-ins, password failures and IP lockouts.
+`device_connect`, `device_verify` and `device_disconnect` trace a device by its
+public `node_id`. `agent_api` records the authentication outcome, HTTP status,
+method and route template. `tunnel`, `peer_grant` and `peer_relay` cover tunnel
+rejections and peer access. Each record includes UTC time, source IP, transport
+and a `loopback` flag for the client address the router used for authentication.
+Behind a proxy this depends on Uvicorn's trusted proxy configuration. The
+router uses a shared browser password, so a login identifies a source IP.
+Requests handled entirely on a workspace device are visible only to that device.
+
 ## Conversations and views
 
 The session sidebar starts collapsed. Hover to preview it, click to keep it

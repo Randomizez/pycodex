@@ -1048,6 +1048,101 @@ async def test_router_and_workspace_passwords_protect_remote_visitors(tmp_path, 
                 assert (await local.get("/w/shared/api/session")).status_code == 200
 
 
+@pytest.mark.asyncio
+async def test_router_audit_records_login_agent_and_tunnel_outcomes(tmp_path):
+    password = "private-login-password"
+    marker = "private-request-content"
+    gate = create_app(password)
+    router = gate.state.router
+    path = tmp_path / "audit.jsonl"
+    with router.audit.rotating_file(path):
+        async with serve_router(gate, "/edge") as (web, target):
+            base = web + "/edge"
+            async with ip_browser(base) as admin, ip_browser(base) as agent:
+                assert (await admin.post("login?next=" + marker, json={"password": marker})).status_code == 401
+                await login(admin, password=password)
+                cookie = admin.cookies.get("pycodex_router_auth")
+                async with device(Starlette(), target, name=marker) as node:
+                    identity = node._identity_key
+                    headers = {"Authorization": "Bearer " + identity}
+                    assert (await agent.get("api/workspaces", headers=headers)).status_code == 401
+                    await verify_device(admin, node.node_id)
+                    assert (await agent.get("api/workspaces", headers=headers)).status_code == 200
+                    response = await agent.delete(
+                        "n/{0}/w/{1}/api/sessions/{1}?q={1}".format(node.route_id, marker),
+                        headers=headers,
+                    )
+                    assert response.status_code == 404
+                    for url in (node.control_url, node.data_url, node.peer_url):
+                        with pytest.raises(InvalidStatusCode):
+                            async with connect(url, extra_headers={"Authorization": "Bearer " + marker}):
+                                pass
+                    original = router.nodes[node.node_id]
+                    await original.websocket.close(code=1012)
+                    await eventually(lambda: router.nodes.get(node.node_id) not in (None, original))
+                await eventually(lambda: node.node_id not in router.nodes)
+
+        transport = httpx.ASGITransport(app=gate, client=("192.0.2.7", 12345))
+        async with httpx.AsyncClient(transport=transport, base_url="http://router.example") as external:
+            headers = {"X-Forwarded-For": "127.0.0.1", "Authorization": "Bearer " + marker}
+            assert (await external.get("/api/workspaces", headers=headers)).status_code == 401
+            for status in (401, 401, 403, 403):
+                assert (await external.post("/login", json={"password": marker})).status_code == status
+
+    raw = path.read_text(encoding="utf-8")
+    for private in (password, marker, cookie, identity, router.registration_key):
+        assert private not in raw
+    records = [json.loads(line) for line in raw.splitlines()]
+    assert all(row["time"].endswith("+00:00") for row in records)
+    local = [row for row in records if row["loopback"]]
+    logins = [row for row in local if row["event"] == "login"]
+    assert [(row["outcome"], row["status"]) for row in logins] == [("denied", 401), ("accepted", 200)]
+    connects = [row for row in local if row["event"] == "device_connect"]
+    assert [(row["known_device"], row["verified"]) for row in connects] == [(False, False), (True, True)]
+    assert all(row["node_id"] == node.node_id and row["transport"] == "ws" for row in connects)
+    assert any(row["event"] == "device_verify" and row["node_id"] == node.node_id for row in local)
+    assert any(row["event"] == "device_disconnect" and row.get("close_code") == 1012 for row in local)
+    assert {row["channel"] for row in local if row.get("reason") == "invalid_registration_key"} == {
+        "control", "data", "peer",
+    }
+    api = [row for row in local if row["event"] == "agent_api"]
+    assert [row["outcome"] for row in api] == ["denied", "accepted", "accepted"]
+    assert api[0]["reason"] == "unverified_device"
+    assert api[2]["operation"] == "sessions/{id}" and api[2]["method"] == "DELETE"
+    assert api[2]["status"] == 404 and api[2]["target_node_id"] == node.node_id
+    remote = [row for row in records if row["source_ip"] == "192.0.2.7"]
+    assert all(row["loopback"] is False for row in remote)
+    assert [row["reason"] for row in remote] == [
+        "insecure_transport", "invalid_password", "invalid_password", "lockout", "ip_blocked",
+    ]
+    assert [row.get("failures") for row in remote[1:]] == [1, 2, 3, None]
+
+
+def test_router_audit_rotation_retains_private_json_lines(tmp_path):
+    from starlette.requests import HTTPConnection
+    from pycodex_router.audit import RouterAudit
+
+    path = tmp_path / "audit.jsonl"
+    connection = HTTPConnection({"type": "http", "scheme": "https", "client": ("::ffff:127.0.0.1", 42)})
+    audit = RouterAudit()
+    with audit.rotating_file(path):
+        handler = audit.logger.handlers[0]
+        assert handler.maxBytes == 1024 * 1024 and handler.backupCount == 4
+        handler.maxBytes = 1
+        for count in range(8):
+            audit.record(connection, "login", "denied", failures=count)
+    paths = [path] + [tmp_path / ("audit.jsonl." + str(n)) for n in range(1, 5)]
+    assert set(tmp_path.iterdir()) == set(paths)
+    rows = [json.loads(item.read_text(encoding="utf-8")) for item in paths]
+    assert [row["failures"] for row in rows] == [7, 6, 5, 4, 3]
+    assert all(row["loopback"] and row["transport"] == "https" for row in rows)
+    if os.name == "posix":
+        assert all(item.stat().st_mode & 0o777 == 0o600 for item in paths)
+    with audit.rotating_file(path):
+        audit.record(connection, "login", "accepted")
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 2
+
+
 @pytest.mark.parametrize("root", ["", "/remote"])
 async def test_router_login_ip_lock_blocks_browser_access(root):
     gate = create_app("router-password")
@@ -2886,6 +2981,10 @@ async def test_cli_starts_two_listeners_and_attaches_an_owned_workspace(
             assert ("pycodex workspace listening on " + local_url).encode() in diagnostics.splitlines()
             snapshot = (await browser.get("/api/workspaces")).json()
             assert snapshot["nodes"] == []
+            audit_path = verified_file.with_name("router-audit.jsonl")
+            audit_rows = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+            assert any(row["event"] == "login" and row["outcome"] == "accepted" for row in audit_rows)
+            assert any(row["event"] == "device_verify" and row["node_id"] == node["id"] for row in audit_rows)
     finally:
         try:
             if workspace is not None and workspace.returncode is None:
