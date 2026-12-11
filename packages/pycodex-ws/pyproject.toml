@@ -44,6 +44,7 @@ artifacts = [
     "workspace_server/editor.mjs",
     "workspace_server/editor.css",
     "pycodex_router/index.html",
+    "pycodex_router/manage.html",
 ]
 
 [tool.hatch.build.targets.sdist]

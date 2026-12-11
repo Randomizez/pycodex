@@ -61,7 +61,7 @@ class RouterAudit:
         record.update((name, value) for name, value in fields.items() if value is not None)
         self.logger.log(level, json.dumps(record, separators=(",", ":")))
 
-    def login(self, connection, status, reason):
+    def login(self, connection, status, reason, event="login"):
         failures = connection.scope.get("pycodex.login_failures")
         if reason is None and status >= 400:
             if status == 401:
@@ -71,6 +71,6 @@ class RouterAudit:
             else:
                 reason = "invalid_request"
         self.record(
-            connection, "login", "accepted" if status == 200 else "denied",
+            connection, event, "accepted" if status == 200 else "denied",
             status=status, reason=reason, failures=failures,
         )

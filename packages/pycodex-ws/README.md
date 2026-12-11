@@ -70,6 +70,13 @@ and peer access. The router remembers the full node ID across reconnects,
 workspace reloads and router restarts. Devices first seen before upgrading
 also need this one-time verification.
 
+The browser login lets you browse verified workspaces. Verifying or renaming
+a device, saving device order, and showing the device connection command each
+open an isolated form. Enter the router password in that form to confirm the
+displayed action. The command and management credentials stay inside the form.
+Use HTTPS for remote management. A local loopback connection also works.
+Upgrading the router applies this boundary to already connected workspaces.
+
 ### Router security log
 
 The router CLI writes one JSON record per event to
@@ -78,6 +85,7 @@ with `.1` the most recent. Follow the current file across rotations with
 `tail -F ~/.codex/router-audit.jsonl` when using the default Codex home.
 
 Look for `login` to see successful sign-ins, password failures and IP lockouts.
+`management_login` records password checks for the isolated management form.
 `device_connect`, `device_verify` and `device_disconnect` trace a device by its
 public `node_id`. `agent_api` records the authentication outcome, HTTP status,
 method and route template. `tunnel`, `peer_grant` and `peer_relay` cover tunnel

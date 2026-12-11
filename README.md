@@ -42,7 +42,8 @@ in the browser.
 - **Multi-device Router & Peer Profiles** — connect multiple machines into one
   `pycodex-router` directory, share workspaces by password, run tools locally while
   borrowing another verified node's model profiles (API keys never leave the peer), and
-  upgrade running nodes in place via **Settings → Update & reboot**.
+  upgrade running nodes in place via **Settings → Update & reboot**. Device approvals
+  and connection commands require password confirmation in an isolated management form.
 - **External Call, Feishu & Portable config** — bridge a remote client terminal into a
   Web session (**External Call**), chat from Feishu cards (`/link`), or transfer
   encrypted config and skills across machines (`pycodex --put` / `--call`).

@@ -187,6 +187,14 @@ async def device(app, target, name="device", workspaces=None):
 async def login(browser, root="", password="router-password"):
     response = await browser.post(root + "/login", json={"password": password})
     assert response.status_code == 200
+    if "pycodex_router_auth" in response.cookies:
+        await authorize_management(browser, root, password)
+
+
+async def authorize_management(browser, root="", password="router-password"):
+    grant = await browser.post(root + "/manage/login", json={"password": password})
+    assert grant.status_code == 200
+    browser.headers["X-Pycodex-Router-Management"] = grant.json()["token"]
 
 
 async def verify_device(browser, node_id, root=""):
@@ -894,10 +902,7 @@ async def test_runtime_info_through_router_keeps_local_and_public_addresses(tmp_
             app.state.local_api_url = local_address
             await eventually(lambda: app.state.router_client.connected)
             async with httpx.AsyncClient(trust_env=False) as browser:
-                response = await browser.post(
-                    address + "/remote/login", json={"password": "router-password"}
-                )
-                assert response.status_code == 200
+                await login(browser, address + "/remote")
                 await verify_device(browser, app.state.router_client.node_id, address + "/remote")
                 records = (await browser.get(address + "/remote/api/workspaces")).json()
                 prefix = address + records["workspaces"][0]["url"].rstrip("/")
@@ -964,11 +969,7 @@ async def test_router_and_workspace_passwords_protect_remote_visitors(tmp_path, 
                 assert "<h1>Log in to pycodex router</h1>" in router_login
                 assert "<strong>test&lt;device&gt;</strong>" in router_login
                 assert "<code>" + address + root + "/</code>" in router_login
-                assert (
-                    await browser.post(
-                        root + "/login", json={"password": "router-password"}
-                    )
-                ).status_code == 200
+                await login(browser, root)
 
                 await verify_device(browser, node_id, root)
                 redirect = await browser.get(target)
@@ -1160,11 +1161,7 @@ async def test_router_login_ip_lock_blocks_browser_access(root):
         async with device(downstream, target) as client:
             base = node_url(address, client.node_id, root)
             async with ip_browser(address, "127.0.0.2") as browser:
-                assert (
-                    await browser.post(
-                        root + "/login", json={"password": "router-password"}
-                    )
-                ).status_code == 200
+                await login(browser, root)
                 await verify_device(browser, client.node_id, root)
                 assert (await browser.get(base)).status_code == 200
                 websocket_url = (base + "ws").replace("http:", "ws:")
@@ -2083,9 +2080,7 @@ async def test_router_can_be_mounted_under_a_path_prefix(tmp_path):
             async with ip_browser(address) as browser:
                 response = await browser.get("/remote/")
                 assert response.headers["location"].startswith("/remote/login?")
-                await browser.post(
-                    "/remote/login", json={"password": "router-password"}
-                )
+                await login(browser, "/remote")
                 await verify_device(browser, client.node_id, "/remote")
                 inventory = (await browser.get("/remote/api/workspaces")).json()
                 destination = node_url(address, client.node_id[:5], "/remote") + "w/shared/"
@@ -2313,7 +2308,8 @@ async def test_data_channel_is_bound_to_its_device(monkeypatch, collision):
 async def test_trusted_devices_use_ip_paths_and_keep_browser_header_checks():
     async def page(request):
         response = JSONResponse(
-            {"router_cookie_received": "pycodex_router_auth" in request.cookies}
+            {"router_cookie_received": "pycodex_router_auth" in request.cookies,
+             "management_header_received": "x-pycodex-router-management" in request.headers}
         )
         response.headers.append(
             "set-cookie", "pycodex_router_auth=poison; Path=/; Domain=router.localhost"
@@ -2342,7 +2338,7 @@ async def test_trusted_devices_use_ip_paths_and_keep_browser_header_checks():
                     second_url = node_url(address, second.node_id)
                     assert origin(first_url) == origin(second_url) == address
                     response = await browser.get(first_url)
-                    assert response.json() == {"router_cookie_received": False}
+                    assert response.json() == {"router_cookie_received": False, "management_header_received": False}
                     assert (
                         response.headers["service-worker-allowed"]
                         == urlsplit(first_url).path
@@ -2392,9 +2388,7 @@ async def test_device_aliases_are_authenticated_and_do_not_change_identity(
                     response = await browser.post(endpoint, json={"alias": "开发机"})
                     assert response.status_code == 401
                     assert path.read_bytes() == registered
-                    await browser.post(
-                        root + "/login", json={"password": "router-password"}
-                    )
+                    await login(browser, root)
                     await verify_device(browser, first.node_id, root)
                     before = (await browser.get(root + "/api/workspaces")).json()
                     original = next(
@@ -2500,9 +2494,7 @@ async def test_device_order_is_shared_persistent_and_preserves_offline_slots(
                             endpoint, json={"order": original[::-1]}
                         )).status_code == 401
                         assert path.read_bytes() == saved
-                        await browser.post(
-                            root + "/login", json={"password": "router-password"}
-                        )
+                        await login(browser, root)
                         for node_id in original:
                             await verify_device(browser, node_id, root)
                         assert (await browser.post(
@@ -2668,7 +2660,7 @@ def test_registration_key_file_rejects_shared_permissions(tmp_path):
 
 
 @pytest.mark.parametrize("root", ["", "/remote"])
-async def test_registration_key_requires_browser_login_and_is_not_cached(root):
+async def test_registration_key_requires_management_proof_and_is_not_cached(root):
     gate = create_app("router-password")
     key = gate.state.router.registration_key
     async with serve_router(gate, root) as (address, target):
@@ -2677,6 +2669,8 @@ async def test_registration_key_requires_browser_login_and_is_not_cached(root):
             assert (await browser.get(path)).status_code == 401
             assert key not in (await browser.get(root + "/login")).text
             await browser.post(root + "/login", json={"password": "router-password"})
+            assert (await browser.get(path)).status_code == 401
+            await authorize_management(browser, root)
             response = await browser.get(path)
             assert response.status_code == 200
             assert response.headers["cache-control"] == "no-store"
@@ -2689,6 +2683,41 @@ async def test_registration_key_requires_browser_login_and_is_not_cached(root):
             for _attempt in range(3):
                 await browser.post(root + "/login", json={"password": "incorrect"})
             assert (await browser.get(path)).status_code == 403
+
+
+@pytest.mark.parametrize("root", ["", "/remote"])
+async def test_browsing_session_is_separate_from_router_management(root):
+    gate = create_app("fixture-password")
+    async with serve_router(gate, root) as (address, target), ip_browser(address) as browser:
+        response = await browser.post(root + "/login", json={"password": "fixture-password"})
+        assert set(response.json()) == {"ok", "redirect"}
+        assert (await browser.get(root + "/api/workspaces")).status_code == 200
+        frame = await browser.get(root + "/manage")
+        sandbox = frame.headers.get_list("content-security-policy")[0].split(";")[0]
+        assert set(sandbox.split()) == {"sandbox", "allow-scripts", "allow-forms"}
+        for method, path in (
+            ("GET", "/api/registration-key"), ("POST", "/api/nodes/abcde/verify"),
+            ("POST", "/api/nodes/abcde/alias"), ("POST", "/api/nodes/order"),
+        ):
+            denied = await browser.request(method, root + path, headers={"Origin": address})
+            assert denied.status_code == 401
+        assert (await browser.post(root + "/manage/login", json={})).status_code == 401
+
+        async with ip_browser(address) as form:
+            null_origin = {"Origin": "null"}
+            grant = await form.post(root + "/manage/login", json={"password": "fixture-password"},
+                                    headers=null_origin)
+            assert grant.status_code == 200 and not grant.cookies
+            assert grant.headers["cache-control"] == "no-store"
+            assert grant.headers["access-control-allow-origin"] == "null"
+            assert "access-control-allow-credentials" not in grant.headers
+            headers = dict(null_origin, **{"X-Pycodex-Router-Management": grant.json()["token"]})
+            assert (await form.get(root + "/api/registration-key", headers=headers)).status_code == 200
+            assert (await form.get(root + "/api/workspaces", headers=headers)).status_code == 403
+            assert (await form.post(root + "/manage/login", json={}, headers=null_origin)).status_code == 401
+            assert (await form.post(root + "/login", json={})).status_code == 401
+            assert (await form.post(root + "/manage/login", json={}, headers=null_origin)).status_code == 403
+            assert (await form.get(root + "/api/registration-key", headers=headers)).status_code == 403
 
 
 async def test_registration_key_is_not_exposed_by_an_app_without_a_password():

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Router management</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; padding: 12px; color: #17232e; font: 14px/1.5 system-ui, sans-serif }
+  h2 { font-size: 16px; margin: 0 0 6px }
+  p { margin: 4px 0 10px; overflow-wrap: anywhere; white-space: pre-line }
+  label { display: block; margin-bottom: 4px }
+  .row { display: flex; gap: 6px }
+  input, button { font: inherit; padding: 6px 9px; border: 1px solid #bac6ce; border-radius: 5px }
+  input { min-width: 0; flex: 1 }
+  button { background: #075e70; color: white; cursor: pointer }
+  [role="alert"] { color: #a42e40 }
+</style>
+<h2 id="title"></h2>
+<p id="details"></p>
+<form id="form" hidden>
+  <label for="password">Router password</label>
+  <div class="row"><input id="password" type="password" autocomplete="off" required><button>Confirm</button></div>
+</form>
+<div id="connection" hidden>
+  <label for="command">Run on the device</label>
+  <div class="row"><input id="command" readonly spellcheck="false"><button id="copy">Copy</button></div>
+</div>
+<p id="status" role="alert"></p>
+<script type="module">
+  const field = id => document.getElementById(id);
+  const form = field("form");
+  const status = field("status");
+  const targetOrigin = new URL(location.href).origin;
+
+  function operation(spec) {
+    const validId = id => typeof id === "string" && /^(?:[a-z2-7]{5}|[a-z2-7]{52})$/.test(id);
+    if (spec.action === "connect") return {title: "Show device connection command", path: "api/registration-key"};
+    if (spec.action === "order" && Array.isArray(spec.order) && spec.order.every(validId)) {
+      return {title: "Reorder devices", detail: spec.order.join("\n"), path: "api/nodes/order", body: {order: spec.order}};
+    }
+    if (validId(spec.node)) {
+      const prefix = "api/nodes/" + spec.node + "/";
+      if (spec.action === "verify") return {title: "Verify device", detail: spec.node, path: prefix + "verify", body: {}};
+      if (spec.action === "alias" && typeof spec.alias === "string") {
+        return {title: "Rename device", detail: spec.node + "\n" + spec.alias, path: prefix + "alias", body: {alias: spec.alias}};
+      }
+    }
+    throw new Error("Unknown router management operation.");
+  }
+
+  async function request(path, body, proof) {
+    const headers = {};
+    if (proof) headers["X-Pycodex-Router-Management"] = proof;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const response = await fetch(path, {
+      method: body === undefined ? "GET" : "POST", headers, body: JSON.stringify(body),
+      credentials: "omit", redirect: "error", cache: "no-store",
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || data.detail || "HTTP " + response.status);
+    return data;
+  }
+
+  function showCommand(data) {
+    const host = location.hostname;
+    const address = host + ":" + (data.device_port || 6000);
+    const target = data.cert_sha256 ? `wss://${data.key}.${data.cert_sha256}@${address}` : `${data.key}@${address}`;
+    const command = field("command");
+    command.value = "pycodex-ws --listen-to " + (host.startsWith("[") ? "'" + target + "'" : target);
+    field("connection").hidden = false;
+    field("copy").onclick = async () => {
+      command.select();
+      try { await navigator.clipboard.writeText(command.value); }
+      catch { if (!document.execCommand("copy")) { status.textContent = "Press Ctrl/Cmd+C to copy."; return; } }
+      status.textContent = "Copied.";
+    };
+  }
+
+  try {
+    const spec = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+    const op = operation(spec);
+    field("title").textContent = op.title;
+    field("details").textContent = op.detail || "";
+    form.hidden = false;
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const button = form.querySelector("button");
+      if (button.disabled) return;
+      button.disabled = true;
+      status.textContent = "";
+      try {
+        const password = field("password").value;
+        field("password").value = "";
+        const grant = await request("manage/login", {password});
+        const result = await request(op.path, op.body, grant.token);
+        form.hidden = true;
+        if (spec.action === "connect") showCommand(result);
+        else {
+          status.textContent = "Done.";
+          if (parent !== window) parent.postMessage({type: "router-managed", result}, targetOrigin);
+        }
+      } catch (error) { status.textContent = error.message; }
+      finally { button.disabled = false; }
+    });
+  } catch (error) { status.textContent = error.message; }
+</script>
+</html>

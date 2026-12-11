@@ -894,6 +894,22 @@ The CLI router atomically saves verified IDs in `<codex-home>/router-verified.js
 Existing aliases and device order are preserved on upgrade. Each previously
 registered device needs verification once, just like a newly registered ID.
 
+The router browser cookie grants directory and verified-device browsing.
+`GET api/registration-key` and the three device mutations require an independent
+`X-Pycodex-Router-Management` proof. `POST manage/login` with a JSON `password`
+issues the proof after a fresh password check and shares the login IP lockout.
+The proof expires when the router restarts. Remote management requires HTTPS.
+
+The directory displays each requested operation in `manage`, a document with
+an opaque origin enforced by both its iframe sandbox and its HTTP CSP. Its
+requests omit cookies. The router permits credential-free CORS from the opaque
+origin only for the management login and those four endpoints. The form keeps
+the proof in memory for the action and displays the registration command
+inside the sandbox. The directory receives only the public mutation result
+from its current frame. Device forwarding strips the management header.
+This boundary is enforced by the router regardless of the workspace version.
+HTML previews continue to run with the workspace's permissions.
+
 The CLI keeps a rotating, owner-only (POSIX) JSONL audit file at
 `<codex-home>/router-audit.jsonl`, plus four 1 MiB generations. Its inputs are
 router authentication decisions, ASGI client addresses, public device IDs and

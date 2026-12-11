@@ -31,7 +31,7 @@ from pycodex_ws.server_support import (
 from pycodex_ws.workspace_config import normalize_workspace_id
 
 from .audit import RouterAudit
-from .browser import BrowserAccess, require_login
+from .browser import BrowserAccess, request_origin, require_login
 from .protocol import (
     NODE_ROUTE_ID_RE,
     decode,
@@ -351,6 +351,7 @@ class Router:
         self.nodes = {}
         self.streams = {}
         self.browser_token = ""
+        self.management_token = secrets.token_urlsafe(32)
         self.blocked_ips = set()
         self.aliases_path = Path(aliases_path) if aliases_path is not None else None
         self.aliases = {}
@@ -379,14 +380,12 @@ class Router:
         save_router_json(self.aliases_path, aliases)
         self.aliases = aliases
 
-    def has_browser_login(self, request):
-        return bool(self.browser_token) and auth_cookie_matches(
-            self.browser_token, request.cookies.get("pycodex_router_auth")
-        )
+    def require_management(self, request):
+        if not request.scope.get("pycodex.router_management"):
+            raise HTTPException(401, "Router management authentication required.")
 
     async def verify_device(self, request):
-        if not self.has_browser_login(request):
-            raise HTTPException(401, "Authentication required.")
+        self.require_management(request)
         node = self.node_for_route(request.path_params["node_id"])
         if node is None:
             raise HTTPException(404, "Device is not connected.")
@@ -398,8 +397,7 @@ class Router:
         return JSONResponse({"verified": True, "url": self.node_url(request, node)})
 
     async def reorder_devices(self, request):
-        if not self.has_browser_login(request):
-            raise HTTPException(401, "Authentication required.")
+        self.require_management(request)
         payload = await json_object_body(request, max_bytes=64 * 1024)
         order = payload.get("order")
         if (
@@ -437,8 +435,7 @@ class Router:
         return JSONResponse({"order": resolved})
 
     async def rename_device(self, request):
-        if not self.has_browser_login(request):
-            raise HTTPException(401, "Authentication required.")
+        self.require_management(request)
         payload = await json_object_body(request)
         try:
             alias = normalize_alias(payload.get("alias"))
@@ -1163,8 +1160,7 @@ def create_app(
         )
 
     async def registration_key_info(request):
-        if not router.has_browser_login(request):
-            return JSONResponse({"error": "authentication required"}, status_code=401)
+        router.require_management(request)
         payload = {"key": router.registration_key}
         if router.device_port:
             payload["device_port"] = router.device_port
@@ -1175,9 +1171,21 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    async def management_page(request):
+        return HTMLResponse(
+            Path(__file__).with_name("manage.html").read_text(encoding="utf-8"),
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": "sandbox allow-scripts allow-forms; "
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                "base-uri 'none'; form-action 'none'; connect-src " + request_origin(request),
+            },
+        )
+
     web = Starlette(
         routes=[
             Route("/", index),
+            Route("/manage", management_page),
             Route("/api/workspaces", router.workspaces),
             Route("/api/registration-key", registration_key_info),
             Route("/api/nodes/order", router.reorder_devices, methods=["POST"]),
@@ -1191,6 +1199,7 @@ def create_app(
         cookie_name="pycodex_router_auth",
         login_title="pycodex router",
         blocked_ips=router.blocked_ips,
+        management_token=router.management_token,
     )
 
     @asynccontextmanager

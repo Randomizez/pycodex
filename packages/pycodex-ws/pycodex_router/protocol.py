@@ -416,6 +416,8 @@ def request_scope(scope, preserve_headers=False):
     for name, value in scope["headers"]:
         if not isinstance(name, bytes) or not isinstance(value, bytes):
             raise TypeError("HTTP scope headers must be byte pairs")
+        if name.lower() == b"x-pycodex-router-management":
+            continue
         if not preserve_headers:
             if name.lower() in {b"authorization", b"proxy-authorization"}:
                 continue

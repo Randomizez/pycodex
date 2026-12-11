@@ -81,16 +81,13 @@
     .registration { max-width: 680px; margin-bottom: 20px; }
     .registration summary { width: fit-content; color: var(--accent); font-weight: 500; cursor: pointer; }
     .registration-content { display: grid; gap: 12px; margin-top: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
-    .registration-field { display: grid; gap: 6px; }
-    .registration-field label { color: var(--muted); font-size: 11px; font-weight: 550; }
-    .copy-row { display: flex; align-items: stretch; gap: 8px; }
-    .registration input { flex: 1; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); color: var(--ink); font: 12px var(--mono); }
-    .copy-button, .subtle-button, .filter-chip { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: 11px/1.4 inherit; font-weight: 550; white-space: nowrap; cursor: pointer; }
-    .copy-button:hover:not(:disabled), .subtle-button:hover:not(:disabled) { background: var(--soft); }
-    .copy-button:disabled, .subtle-button:disabled { opacity: .45; cursor: default; }
-    .copy-button[data-copied="true"] { border-color: var(--green-line); background: var(--green-soft); color: var(--green); }
+    .subtle-button, .filter-chip { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: 11px/1.4 inherit; font-weight: 550; white-space: nowrap; cursor: pointer; }
+    .subtle-button:hover:not(:disabled) { background: var(--soft); }
+    .subtle-button:disabled { opacity: .45; cursor: default; }
+    .management { margin: auto; width: min(460px, 95vw); padding: 12px; border: 1px solid var(--line); border-radius: 9px; }
+    .management::backdrop { background: #17232e70; }
+    .management iframe, .registration iframe { display: block; width: 100%; height: 190px; border: 0; }
     .registration p { color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
-    #registration-status:empty { display: none; }
     .status-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; padding: 10px 12px; border: 1px solid var(--danger-line); border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 12px; line-height: 1.5; }
     .status-banner[data-empty="true"] { position: absolute; width: 1px; height: 1px; margin: 0; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); }
     .status-dismiss { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 26px; height: 26px; border: 0; border-radius: 5px; background: transparent; color: inherit; cursor: pointer; }
@@ -212,8 +209,6 @@
       .brand-context { display: none; }
       .connection { max-width: 160px; font-size: 11px; }
       .intro { padding: 20px 0 14px; }
-      .copy-row { flex-wrap: wrap; }
-      .copy-button { min-height: 36px; }
       .workspace-controls { width: 100%; }
       .search-input { flex: 1 1 160px; width: auto; min-height: 36px; }
       .filter-chip, .subtle-button, .manage-link, .verify-link, .device-jump { min-height: 36px; }
@@ -248,14 +243,7 @@
       <details id="device-connection" class="registration">
         <summary>Connect a device</summary>
         <div class="registration-content">
-          <div class="registration-field">
-            <label for="registration-command">Command</label>
-            <div class="copy-row">
-              <input id="registration-command" readonly autocomplete="off" spellcheck="false">
-              <button type="button" id="copy-registration-command" class="copy-button" disabled>Copy</button>
-            </div>
-          </div>
-          <p id="registration-status" role="status"></p>
+          <div id="registration-form"></div>
           <p id="registration-hint">Run this on the device. Replace the host or port if your router is reached through a different address or port forwarding.</p>
         </div>
       </details>
@@ -397,9 +385,6 @@
     const filterInput = $("workspace-filter");
     const toggleAllButton = $("toggle-all-groups");
     const deviceConnection = $("device-connection");
-    const registrationCommand = $("registration-command");
-    const copyCommandButton = $("copy-registration-command");
-    const registrationStatus = $("registration-status");
     const deviceStatus = $("device-status");
     const deviceStatusText = $("device-status-text");
     const deviceStatusDismiss = $("device-status-dismiss");
@@ -418,7 +403,6 @@
     const expandedStore = createExpandedStore(`pycodex-router:expanded:${window.location.pathname}`);
     const defaultOpenCache = new Map();
     const filterOpenOverrides = new Map();
-    let copyResetTimer = null;
 
     let inventory = null;
     let signature = "";
@@ -431,7 +415,6 @@
     let drag = null;
     let workingOnly = false;
     let highlightTimer = null;
-    let registrationToken = 0;
 
     // -- Helpers -------------------------------------------------------------
 
@@ -526,25 +509,6 @@
       return response.json();
     }
 
-    const postJson = (url, body) => requestJson(url, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(body),
-    });
-
-    async function copyToClipboard(text, fallbackInput) {
-      if (navigator.clipboard?.writeText) {
-        try {
-          await navigator.clipboard.writeText(text);
-          return true;
-        } catch {}
-      }
-      if (!fallbackInput) return false;
-      fallbackInput.focus();
-      fallbackInput.select();
-      try { return document.execCommand("copy"); } catch { return false; }
-    }
-
     function setStatus(state, message) {
       status.dataset.state = state;
       setText(statusText, message);
@@ -590,73 +554,49 @@
       render();
     }
 
-    // -- Device registration -------------------------------------------------
-
-    function formatListenCommand(data) {
-      const rawHost = window.location.hostname || "ROUTER_ADDRESS";
-      const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
-      const port = data.device_port || 6000;
-      const target = data.cert_sha256
-        ? `wss://${data.key}.${data.cert_sha256}@${host}:${port}`
-        : `${data.key}@${host}:${port}`;
-      return host.startsWith("[")
-        ? `pycodex-ws --listen-to '${target}'`
-        : `pycodex-ws --listen-to ${target}`;
-    }
-
-    function resetCopyButton() {
-      clearTimeout(copyResetTimer);
-      copyResetTimer = null;
-      delete copyCommandButton.dataset.copied;
-      setText(copyCommandButton, "Copy");
+    function managementFrame(spec) {
+      const frame = document.createElement("iframe");
+      frame.title = "Router management";
+      frame.setAttribute("sandbox", "allow-scripts allow-forms");
+      frame.src = "manage#" + encodeURIComponent(JSON.stringify(spec));
+      return frame;
     }
 
     function setupRegistration() {
-      registrationCommand.addEventListener("focus", () => registrationCommand.select());
-      registrationCommand.addEventListener("mouseup", event => {
-        if (registrationCommand.selectionStart === 0
-            && registrationCommand.selectionEnd === registrationCommand.value.length) {
-          event.preventDefault();
-        }
+      const container = $("registration-form");
+      deviceConnection.addEventListener("toggle", () => {
+        container.replaceChildren();
+        if (deviceConnection.open) container.append(managementFrame({action: "connect"}));
       });
+    }
 
-      copyCommandButton.addEventListener("click", async () => {
-        if (!registrationCommand.value) return;
-        const token = registrationToken;
-        const copied = await copyToClipboard(registrationCommand.value, registrationCommand);
-        if (!deviceConnection.open || token !== registrationToken) return;
-        clearTimeout(copyResetTimer);
-        if (copied) {
-          copyCommandButton.dataset.copied = "true";
-          setText(copyCommandButton, "Copied");
-          setText(registrationStatus, "Command copied to clipboard.");
-          copyResetTimer = setTimeout(resetCopyButton, 1600);
-        } else {
-          registrationCommand.focus();
-          registrationCommand.select();
-          setText(registrationStatus, "Selected text — press Ctrl/Cmd+C to copy.");
-        }
-      });
-
-      deviceConnection.addEventListener("toggle", async () => {
-        const token = ++registrationToken;
-        registrationCommand.value = "";
-        copyCommandButton.disabled = true;
-        resetCopyButton();
-        setText(registrationStatus, "");
-        if (!deviceConnection.open) return;
-        setText(registrationStatus, "Loading…");
-        try {
-          const data = await requestJson("api/registration-key", {cache: "no-store"});
-          if (!data || !deviceConnection.open || token !== registrationToken) return;
-          registrationCommand.value = formatListenCommand(data);
-          copyCommandButton.disabled = false;
-          setText(registrationStatus, "");
-        } catch (error) {
-          if (deviceConnection.open && token === registrationToken) {
-            setText(registrationStatus, `Could not load command: ${error.message}`);
-          }
-        }
+    function manage(spec) {
+      return new Promise(resolve => {
+        const dialog = document.createElement("dialog");
+        dialog.className = "management";
+        dialog.setAttribute("aria-label", "Router management");
+        const frame = managementFrame(spec);
+        const cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.className = "subtle-button";
+        cancel.textContent = "Cancel";
+        cancel.onclick = () => dialog.close();
+        let result = null;
+        const receive = event => {
+          if (event.source !== frame.contentWindow || event.origin !== "null" ||
+              event.data?.type !== "router-managed") return;
+          result = event.data.result;
+          dialog.close();
+        };
+        dialog.addEventListener("close", () => {
+          window.removeEventListener("message", receive);
+          dialog.remove();
+          resolve(result);
+        }, {once: true});
+        dialog.append(frame, cancel);
+        document.body.append(dialog);
+        window.addEventListener("message", receive);
+        dialog.showModal();
       });
     }
 
@@ -670,7 +610,7 @@
       clearDeviceError();
       render();
       try {
-        const data = await requestJson(`api/nodes/${encodeURIComponent(nodeId)}/verify`, {method: "POST"});
+        const data = await manage({action: "verify", node: nodeId});
         if (!data) {
           verifyingDevice = null;
           return;
@@ -795,7 +735,7 @@
         for (const btn of buttons) btn.disabled = true;
         clearDeviceError();
         try {
-          const result = await postJson(`api/nodes/${encodeURIComponent(node.id)}/alias`, {alias});
+          const result = await manage({action: "alias", node: node.id, alias});
           if (!result) {
             close(false, false);
             return;
@@ -835,7 +775,7 @@
       let redirected = false;
       try {
         if (order.some((id, index) => id !== inventory.nodes[index]?.id)) {
-          const result = await postJson("api/nodes/order", {order});
+          const result = await manage({action: "order", order});
           if (!result) {
             redirected = true;
             return;

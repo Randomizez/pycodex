@@ -2,13 +2,15 @@
 
 import ipaddress
 import re
+import secrets
 from urllib.parse import urlencode, urlsplit
 
 from starlette.exceptions import HTTPException
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, RedirectResponse
 
-from .protocol import agent_api_operation, route_path
+from .protocol import agent_api_operation, is_loopback_host, route_path
 
 
 def request_origin(connection):
@@ -45,10 +47,20 @@ class BrowserAccess:
     def __init__(self, router, app):
         self.router = router
         self.app = app
+        self.management_app = CORSMiddleware(
+            app, allow_origins=["null"], allow_methods=["GET", "POST"],
+            allow_headers=["Content-Type", "X-Pycodex-Router-Management"],
+        )
 
     async def __call__(self, scope, receive, send):
         connection = HTTPConnection(scope)
-        login = scope.get("method") == "POST" and route_path(scope) == "/login"
+        path = route_path(scope)
+        management_login = scope["type"] == "http" and path == "/manage/login"
+        management = scope["type"] == "http" and (
+            path in {"/api/registration-key", "/api/nodes/order"}
+            or re.fullmatch(r"/api/nodes/[^/]+/(?:verify|alias)", path) is not None
+        )
+        login = scope.get("method") == "POST" and (path == "/login" or management_login)
         operation = agent_api_operation(scope) if "authorization" in connection.headers else None
         device = None
         denial = "invalid_host"
@@ -57,7 +69,9 @@ class BrowserAccess:
             if message["type"] == "http.response.start":
                 status = message["status"]
                 if login:
-                    self.router.audit.login(connection, status, denial)
+                    self.router.audit.login(
+                        connection, status, denial, "management_login" if management_login else "login",
+                    )
                 elif operation is not None:
                     target = self.router.node_for_route(scope.get("path_params", {}).get("node_id"))
                     self.router.audit.record(
@@ -90,7 +104,17 @@ class BrowserAccess:
                     "Too many incorrect passwords. This IP is blocked "
                     "until the router restarts.",
                 )
-            if connection.headers.get("origin") not in (None, origin):
+            if (management or management_login or path == "/manage") and (
+                scope["scheme"] != "https" and not is_loopback_host(connection.client.host)
+            ):
+                denial = "insecure_transport"
+                raise HTTPException(403, "Open the router over HTTPS to manage devices.")
+            caller_origin = connection.headers.get("origin")
+            isolated_management = (
+                caller_origin == "null" and (management or management_login)
+                and "cookie" not in connection.headers and "authorization" not in connection.headers
+            )
+            if caller_origin not in (None, origin) and not isolated_management:
                 denial = "cross_origin"
                 raise HTTPException(
                     403, "Cross-origin router requests are not allowed."
@@ -98,7 +122,13 @@ class BrowserAccess:
             if operation is not None:
                 device, denial = self.router.authenticate_agent(connection)
             scope["pycodex.agent_access"] = device is not None and denial is None
-            await self.app(scope, receive, secured_send)
+            if management:
+                proof = connection.headers.get("x-pycodex-router-management", "").encode("utf-8")
+                scope["pycodex.router_management"] = secrets.compare_digest(
+                    proof, self.router.management_token.encode("ascii"),
+                )
+            app = self.management_app if isolated_management else self.app
+            await app(scope, receive, secured_send)
         except HTTPException as exc:
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1008})

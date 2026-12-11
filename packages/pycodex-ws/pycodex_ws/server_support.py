@@ -179,7 +179,7 @@ def install_auth(
     cookie_name: str = AUTH_COOKIE_NAME,
     login_title: str = "pycodex workspace",
     blocked_ips: "typing.Union[typing.Set[str], None]" = None,
-    sharing=None,
+    sharing=None, management_token=None,
 ) -> str:
     password_text = str(password or "")
     if not password_text and sharing is None:
@@ -235,6 +235,9 @@ def install_auth(
             return RedirectResponse(login_url + "?" + urlencode({"next": destination}), 303)
         if (
             path in {"/favicon.ico", "/login"}
+            or management_token is not None and (
+                path in {"/manage", "/manage/login"} or request.scope.get("pycodex.router_management")
+            )
             or trusted_agent_request(request.scope)
             or trusted_peer_request(request.scope)
             or auth_cookie_matches(
@@ -313,6 +316,8 @@ def install_auth(
                 status_code=401,
             )
         login_failures.pop(client_ip, None)
+        if management_token is not None and route_path(request.scope) == "/manage/login":
+            return JSONResponse({"token": management_token}, headers={"Cache-Control": "no-store"})
         target = destination
         if (
             not target.startswith("/")
@@ -337,4 +342,6 @@ def install_auth(
         Route("/login", login_page, methods=["GET"]),
         Route("/login", login, methods=["POST"]),
     ])
+    if management_token is not None:
+        app.routes.append(Route("/manage/login", login, methods=["POST"]))
     return token
