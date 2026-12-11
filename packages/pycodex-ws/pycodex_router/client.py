@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import time
+from urllib.parse import urlsplit
 
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatusCode
 from websockets.legacy.client import connect
@@ -16,12 +17,14 @@ from .protocol import (
     decode,
     device_id,
     encode,
+    is_loopback_host,
     normalize_api_url,
     parse_tunnel_target,
+    router_api_allows_credentials,
     send_event,
     tunnel_url,
 )
-from .tls import build_pinned_client_ssl_context, pinned_client_protocol
+from .tls import build_pinned_client_ssl_context, normalize_cert_sha256, pinned_client_protocol
 
 
 class NodeIdInUse(Exception):
@@ -476,6 +479,7 @@ class RouterClient:
         self.reconnect_seconds = reconnect_seconds
         self.connected = False
         self.api_url = None
+        self.api_cert_sha256 = None
         self.loop = None
         self.direct_ports = ()
         self.version = _package_version()
@@ -556,6 +560,7 @@ class RouterClient:
             finally:
                 self.connected = False
                 self.api_url = None
+                self.api_cert_sha256 = None
                 self.route_id = self.node_id
                 self._router_supports_direct = None
                 self._registered_direct_info = None
@@ -628,6 +633,28 @@ class RouterClient:
         else:
             self.route_id = self.node_id
 
+    def _set_api_endpoint(self, reply):
+        self.api_url = None
+        self.api_cert_sha256 = None
+        if reply.get("api_url") is None:
+            return
+        url = normalize_api_url(reply["api_url"])
+        if not router_api_allows_credentials(url, self.control_url):
+            self._logger.warning("Remote router Agent API disabled: configure an HTTPS API URL.")
+            return
+        api = urlsplit(url)
+        control = urlsplit(self.control_url)
+        pin = reply.get("api_cert_sha256")
+        different_remote_host = api.hostname != control.hostname and not is_loopback_host(control.hostname)
+        if control.scheme != "wss" and (pin is not None or different_remote_host):
+            self._logger.warning("Router Agent API discovery requires a trusted WSS connection.")
+            return
+        if pin is not None:
+            if api.scheme != "https":
+                raise ValueError("router API certificate pin requires HTTPS")
+            self.api_cert_sha256 = normalize_cert_sha256(pin)
+        self.api_url = url
+
     async def _register(self, channel):
         workspaces_payload = self._inventory_payload()
         sent_sessions = isinstance(workspaces_payload, list) and any(
@@ -679,8 +706,7 @@ class RouterClient:
         if reply.get("type") != "registered" or reply.get("id") != self.node_id:
             raise ValueError("unexpected router registration response")
         self._apply_route_id(reply.get("route_id"))
-        api_url = reply.get("api_url")
-        self.api_url = normalize_api_url(api_url) if api_url is not None else None
+        self._set_api_endpoint(reply)
         self._router_supports_direct = bool(reply.get("direct"))
         self._registered_direct_info = (
             sent_direct if self._router_supports_direct else None

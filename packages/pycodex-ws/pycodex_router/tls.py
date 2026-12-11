@@ -627,8 +627,8 @@ class DualTLSProtocol(asyncio.Protocol):
                 transport.close()
                 return
             if local_port != self._tls_port:
-                self._handoff_plain()
-                return
+                # The browser/API listener accepts HTTPS and existing HTTP clients.
+                self._require_tls = False
         self._handshake_timer = self._loop.call_later(
             self._handshake_timeout, self._on_handshake_timeout
         )
@@ -878,7 +878,7 @@ class DualTLSProtocol(asyncio.Protocol):
 
 
 def dual_tls_http_protocol(ssl_context, tls_port=None, require_tls=False):
-    """Build a uvicorn `http=` protocol factory supporting dual-mode TLS/plaintext."""
+    """Accept TLS on both listeners, applying require_tls on tls_port."""
     from uvicorn.config import HTTP_PROTOCOLS
     from uvicorn.importer import import_from_string
 

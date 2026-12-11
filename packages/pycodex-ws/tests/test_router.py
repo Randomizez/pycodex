@@ -81,7 +81,7 @@ class TestServer(uvicorn.Server):
 
 
 @asynccontextmanager
-async def serve(app, listener=None):
+async def serve(app, listener=None, http="auto"):
     if listener is None:
         listener = socket.socket()
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -92,6 +92,7 @@ async def serve(app, listener=None):
         uvicorn.Config(
             app,
             loop="asyncio",
+            http=http,
             ws="websockets",
             access_log=False,
             log_level="error",
@@ -799,6 +800,88 @@ async def test_registration_advertises_public_api_with_proxy_prefix():
     async with serve_router(gate) as (_address, target):
         async with device(Starlette(), target) as client:
             assert client.api_url == "https://router.example/remote"
+            assert client.api_cert_sha256 is None
+
+
+@pytest.mark.parametrize("url", ["http://router.example", "http://192.0.2.1/proxy", "http://[2001:db8::1]"])
+def test_remote_http_agent_api_rejected_from_config_and_legacy_registration(url):
+    with pytest.raises(ValueError, match="require HTTPS"):
+        create_app(api_url=url)
+    client = RouterClient(Starlette(), "123@router.example:6000", "test", 0, lambda: [])
+    client._set_api_endpoint({"api_url": url})
+    assert client.api_url is None
+
+
+def test_plain_control_cannot_supply_a_remote_api_pin_or_redirect_trust():
+    client = RouterClient(Starlette(), "123@router.example:6000", "test", 0, lambda: [])
+    url = "https://router.example"
+    client._set_api_endpoint({"api_url": url, "api_cert_sha256": "1" * 64})
+    assert client.api_url is None
+    assert client.api_cert_sha256 is None
+    client._set_api_endpoint({"api_url": "https://other.example"})
+    assert client.api_url is None
+    client._set_api_endpoint({"api_url": "http://127.0.0.1"})
+    assert client.api_url is None
+    client._set_api_endpoint({"api_url": url})
+    assert client.api_url == url
+    assert client.api_cert_sha256 is None
+
+
+@pytest.mark.asyncio
+async def test_agent_bridge_sends_identity_only_after_https_verification(tmp_path, monkeypatch):
+    from pycodex_router.tls import (
+        build_server_ssl_context,
+        dual_tls_http_protocol,
+        generate_self_signed_cert,
+    )
+
+    pem, key, pin = generate_self_signed_cert("router")
+    http = dual_tls_http_protocol(build_server_ssl_context(pem, key))
+    gate = create_app("router-password", tunnel_cert_sha256=pin)
+    router = gate.state.router
+    received = []
+
+    async def observe(scope, receive, send):
+        if scope["type"] == "http" and any(k == b"authorization" for k, _ in scope["headers"]):
+            received.append(scope["scheme"])
+        await gate(scope, receive, send)
+
+    async with serve(observe, http=http) as web, serve(create_tunnel_app(router), http=http) as tunnel:
+        router.api_port = urlsplit(web).port
+        target = "wss://{0}.{1}@{2}".format(router.registration_key, pin, urlsplit(tunnel).netloc)
+        app, _ = workspace_app(tmp_path / "secure")
+        async with owned_workspace(app, target) as (_, _, agent):
+            client = app.state.router_client
+            await eventually(lambda: client.connected)
+            assert client.api_url == web.replace("http://", "https://")
+            assert client.api_cert_sha256 == pin
+            async with ip_browser(web) as browser:
+                await login(browser)
+                await verify_device(browser, client.node_id)
+            result = await agent.get("/router/api/workspaces")
+            assert result.status_code == 200
+            assert result.json()["nodes"][0]["id"] == client.node_id
+            assert received == ["https"]
+
+            transport = httpx.ASGITransport(app=gate, client=("192.0.2.10", 12345))
+            async with httpx.AsyncClient(transport=transport, base_url=web) as external:
+                headers = {"Authorization": "Bearer " + client._identity_key}
+                assert (await external.get("/api/workspaces", headers=headers)).status_code == 401
+
+            # Both a pin mismatch and an untrusted CA must stop before HTTP headers.
+            client._set_api_endpoint({"api_url": client.api_url, "api_cert_sha256": "0" * 64})
+            assert (await agent.get("/router/api/workspaces")).status_code == 503
+            client._set_api_endpoint({"api_url": client.api_url})
+            assert (await agent.get("/router/api/workspaces")).status_code == 503
+            assert received == ["https"]
+
+            def unexpected_request(*args, **kwargs):
+                pytest.fail("plaintext remote API request reached the HTTP client")
+
+            # Check the send boundary independently of registration (e.g. on reload).
+            monkeypatch.setattr("requests.Session.request", unexpected_request)
+            client.api_url = "http://router.example"
+            assert (await agent.get("/router/api/workspaces")).status_code == 503
 
 
 async def test_runtime_info_through_router_keeps_local_and_public_addresses(tmp_path):
@@ -2700,8 +2783,16 @@ async def test_cli_starts_two_listeners_and_attaches_an_owned_workspace(
         probe = RouterClient(Starlette(), target, "probe", 0, lambda: [])
         async with probe._connect(probe.control_url) as channel:
             await probe._register(channel)
+            assert urlsplit(probe.api_url).scheme == "https"
+            assert probe.api_cert_sha256 == expected_pin
             assert urlsplit(probe.api_url).port == urlsplit(public).port
             assert urlsplit(probe.api_url).hostname == urlsplit(probe.control_url).hostname
+            # Verify the CLI enabled HTTPS on the actual browser/API socket.
+            import ssl
+            api_tls = ssl.create_default_context(cafile=str(cert_file))
+            api_tls.check_hostname = False  # This fixture trusts the exact self-signed router certificate.
+            async with httpx.AsyncClient(base_url=probe.api_url, verify=api_tls, trust_env=False) as api:
+                assert (await api.get("/api/workspaces")).status_code == 401
         # Dual-mode default also keeps legacy plaintext ws:// clients working on the same port.
         plain_target = "{0}@{1}:{2}".format(
             registration_key,

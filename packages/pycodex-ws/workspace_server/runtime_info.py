@@ -85,7 +85,7 @@ def agent_help_text(
         )
     if router is not None and router.connected:
         if router.api_url is None:
-            lines.append("Router: connected; API URL not supplied (availability unknown).")
+            lines.append("Router connected. Agent API unavailable. Remote access requires HTTPS.")
         else:
             url = normalize_api_url(router.api_url)
             device_route = getattr(router, "route_id", None) or router.node_id

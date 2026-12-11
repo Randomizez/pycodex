@@ -38,9 +38,10 @@ from .protocol import (
     direct_ticket_ack,
     encode,
     external_call_request,
+    is_loopback_host,
     issue_direct_ticket,
-    normalize_api_url,
     normalize_direct_ip,
+    normalize_router_api_url,
     peer_profile_request,
     request_scope,
     response_headers,
@@ -326,7 +327,7 @@ class Router:
         device_port=None,
         tunnel_cert_sha256=None,
     ):
-        self.api_url = normalize_api_url(api_url) if api_url is not None else None
+        self.api_url = normalize_router_api_url(api_url) if api_url is not None else None
         self.api_port = api_port
         self.device_port = device_port
         self.tunnel_cert_sha256 = (
@@ -465,6 +466,8 @@ class Router:
         authorization = connection.headers.get("authorization", "")
         if not authorization.startswith("Bearer "):
             return None
+        if connection.scope["scheme"] != "https" and not is_loopback_host(connection.client.host):
+            return None
         return self.verified_device(authorization[7:])
 
     def registered_device(self, identity_key):
@@ -551,13 +554,18 @@ class Router:
                 and other.announced_route_id != self.route_id(other_id)
             ]
             api_url = self.api_url
+            api_cert_sha256 = None
             if api_url is None and self.api_port is not None:
                 host = websocket.url.hostname
+                scheme = "https"
+                if self.tunnel_cert_sha256 is None and is_loopback_host(host):
+                    scheme = "http"
                 if ":" in host:
                     host = "[" + host + "]"
-                api_url = normalize_api_url(
-                    "http://{0}:{1}".format(host, self.api_port)
+                api_url = normalize_router_api_url(
+                    "{0}://{1}:{2}".format(scheme, host, self.api_port)
                 )
+                api_cert_sha256 = self.tunnel_cert_sha256
             try:
                 async with node.send_lock:
                     route_id = self.route_id(node_id)
@@ -568,6 +576,7 @@ class Router:
                         "id": node_id,
                         "route_id": route_id,
                         "api_url": api_url,
+                        "api_cert_sha256": api_cert_sha256,
                         "direct": True,
                         "inventory_sessions": True,
                     }))
@@ -1196,7 +1205,9 @@ def build_parser():
             "the router's browser origin."
         ),
     )
-    parser.add_argument("--listen", default="0.0.0.0:6007", help="Browser host:port.")
+    parser.add_argument(
+        "--listen", default="0.0.0.0:6007", help="Browser HTTP/HTTPS and Agent API host:port."
+    )
     parser.add_argument(
         "--tunnel-listen", default="0.0.0.0:6000", help="Device host:port."
     )
@@ -1211,9 +1222,9 @@ def build_parser():
     parser.add_argument(
         "--api-url",
         help=(
-            "Public browser/API base URL advertised to devices, including any proxy "
-            "path prefix. Defaults to the device connection hostname and browser "
-            "HTTP port; set this for HTTPS, reverse proxies or port forwarding."
+            "Public HTTPS Agent API base URL advertised to devices, including any "
+            "reverse proxy path prefix. Defaults to HTTPS on the browser port "
+            "using the router certificate. HTTP is accepted for loopback IPs."
         ),
     )
     parser.add_argument(
@@ -1242,7 +1253,7 @@ def main(argv=None):
         parser.error("--password must not be empty")
     if args.api_url is not None:
         try:
-            args.api_url = normalize_api_url(args.api_url)
+            args.api_url = normalize_router_api_url(args.api_url)
         except ValueError as exc:
             parser.error(str(exc))
     addresses = [parse_listen(args.listen), parse_listen(args.tunnel_listen)]

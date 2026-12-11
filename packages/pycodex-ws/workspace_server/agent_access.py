@@ -9,7 +9,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from pycodex_router.protocol import agent_api_request
+from pycodex_router.protocol import agent_api_request, router_api_allows_credentials
 
 AGENT_TOKEN_HEADER = "X-Pycodex-Agent-Token"
 _AGENT_TOKEN_HEADER_BYTES = b"x-pycodex-agent-token"
@@ -71,6 +71,18 @@ def _match_agent_access(scope, state):
     return True, cleaned
 
 
+class _PinnedRouterAdapter(requests.adapters.HTTPAdapter):
+    def __init__(self, fingerprint):
+        self.fingerprint = fingerprint
+        super().__init__()
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        # urllib3 checks the peer certificate on the TLS socket before writing HTTP.
+        super().init_poolmanager(
+            connections, maxsize, block, assert_fingerprint=self.fingerprint, **pool_kwargs
+        )
+
+
 class AgentSocketAccess:
     def __init__(self, app):
         self.app = app
@@ -86,10 +98,16 @@ class AgentSocketAccess:
             await self.app(scope, receive, send)
             return
         client = getattr(self.app.state, "router_client", None)
-        if client is None or not client.connected or client.api_url is None:
+        if client is None or not client.connected:
             await JSONResponse({"error": "router API is unavailable"}, 503)(scope, receive, send)
             return
+        if client.api_url is None or not router_api_allows_credentials(client.api_url, client.control_url):
+            await JSONResponse({"error": "router Agent API unavailable. Remote access requires HTTPS."}, 503)(
+                scope, receive, send
+            )
+            return
         remote = urlsplit(client.api_url)
+        fingerprint = client.api_cert_sha256
         scope["path"] = scope["path"][len("/router"):]
         scope["root_path"] = unquote(remote.path)
         if not scope["path"].startswith(scope["root_path"] + "/") or not agent_api_request(scope):
@@ -105,11 +123,13 @@ class AgentSocketAccess:
         def forward():
             with requests.Session() as session:
                 session.trust_env = False
+                if fingerprint is not None:
+                    session.mount("https://", _PinnedRouterAdapter(fingerprint))
                 result = session.request(
                     scope["method"], url, data=body,
                     headers={"Authorization": "Bearer " + client._identity_key,
                              "Content-Type": "application/json"},
-                    allow_redirects=False, timeout=(10, 30),
+                    verify=fingerprint is None, allow_redirects=False, timeout=(10, 30),
                 )
                 return Response(
                     result.content, result.status_code,

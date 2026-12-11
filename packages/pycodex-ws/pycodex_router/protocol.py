@@ -40,6 +40,34 @@ def normalize_api_url(value):
     return value.rstrip("/")
 
 
+def is_loopback_host(host):
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+
+
+def router_api_allows_credentials(url, control_url=None):
+    parsed = urlsplit(url)
+    if parsed.scheme == "https":
+        return True
+    # A plaintext exception refers to a local router, using a literal IP authority.
+    return (
+        parsed.scheme == "http"
+        and re.fullmatch(r"(?:[0-9.]+|\[[0-9a-fA-F:.]+\])(?::[0-9]+)?", parsed.netloc) is not None
+        and is_loopback_host(parsed.hostname)
+        and (control_url is None or is_loopback_host(urlsplit(control_url).hostname))
+    )
+
+
+def normalize_router_api_url(value):
+    url = normalize_api_url(value)
+    if not router_api_allows_credentials(url):
+        raise ValueError("Remote router Agent API URLs require HTTPS.")
+    return url
+
+
 def device_id(identity_key):
     if not isinstance(identity_key, str) or not re.fullmatch(
         "[0-9a-f]{64}", identity_key

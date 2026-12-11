@@ -859,12 +859,25 @@ certificate (`<codex-home>/router-tunnel.pem` and `0600`
 default: accepting both TLS (1.2+, negotiating TLS 1.3 when supported, with
 pre-Upgrade SHA-256 certificate fingerprint pinning via
 `wss://KEY.<cert_sha256>@host:port`) and legacy plaintext `ws://`
-(`KEY@host:port` or plain TLS-terminating reverse proxies) on the same port
-without affecting the browser HTTP listener (`--listen`). Pass
+(`KEY@host:port` or plain TLS-terminating reverse proxies) on the same port.
+The browser/API listener (`--listen`) accepts HTTPS with the same certificate
+and continues to accept HTTP for browser and reverse-proxy connections. Pass
 `--require-tunnel-tls` to reject plaintext `ws://` connections on
 `--tunnel-listen`. Both the CLI startup banner and `/api/registration-key`
 advertise `cert_sha256` so newly connected devices use pinned `wss://` by
 default.
+
+The CLI advertises `https://<device-connection-host>:<browser-port>` and the
+API certificate's SHA-256 fingerprint in its registration reply. The workspace
+accepts a fingerprint from an authenticated WSS control connection and verifies
+it during the HTTPS handshake, before sending the device identity bearer.
+An explicit `--api-url` uses normal CA and hostname verification and can
+include a reverse-proxy path prefix. Remote HTTP advertisements disable Agent
+forwarding, including those from older routers. The local HTTP exception requires
+literal loopback IPs for the control and API addresses. The router accepts a
+device bearer over HTTPS or from a loopback client. A legacy remote plaintext
+control connection can advertise a CA-verified HTTPS API on its configured host. Reconnect with WSS
+to use certificate pinning or discover a different remote API host.
 
 New node IDs appear in the browser directory with `verified: false`. Their
 workspace inventories and HTTP/WebSocket routes become available when a signed-in

@@ -51,6 +51,18 @@ with the router over pinned TLS (1.2+, TLS 1.3 when supported); peer-to-peer
 direct shortcuts also use automatic pinned self-signed TLS. Add
 `--listen 127.0.0.1:6007` to use a fixed port.
 
+The router advertises HTTPS on its browser port for the Agent API. Devices
+using the WSS connection above verify the router certificate fingerprint before
+sending their identity key. For a reverse proxy, set `--api-url` to its public
+HTTPS base URL, including the path prefix. Devices verify that endpoint using
+the normal HTTPS CA and hostname checks. The local workspace API and loopback
+IP addresses can still use HTTP.
+
+To upgrade an existing installation, restart the router and workspace
+processes with the updated package. For the built-in HTTPS endpoint, reconnect
+legacy devices using the pinned WSS address from the router. Updated devices
+disable Agent forwarding when an older router advertises remote HTTP.
+
 New devices appear as **Unverified** in the router directory. Sign in and
 choose **Verify and unfold** on the device group (or **Verify** in Online
 devices) to verify the device in place and enable workspace forwarding
