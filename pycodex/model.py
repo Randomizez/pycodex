@@ -941,7 +941,8 @@ class ResponsesModelClient:
         session_id = self._session_id if prompt.session_id is None else prompt.session_id
         use_responses_lite = self._config.use_responses_lite()
         input_items = [item.serialize() for item in prompt.input]
-        _filter_audio_inputs(input_items, self._config.metadata())
+        metadata = self._config.metadata()
+        _filter_audio_inputs(input_items, metadata)
         if use_responses_lite:
             _strip_image_details(input_items)
 
@@ -1001,7 +1002,8 @@ class ResponsesModelClient:
         reasoning_effort = self._config.effective_reasoning_effort()
         reasoning_summary = self._config.effective_reasoning_summary()
         if reasoning_effort is not None:
-            reasoning["effort"] = reasoning_effort
+            aliases = metadata.get("responses_reasoning_effort_aliases", {}) if metadata else {}
+            reasoning["effort"] = aliases.get(reasoning_effort, reasoning_effort)
         if reasoning_summary is not None:
             reasoning["summary"] = reasoning_summary
         if use_responses_lite and reasoning:

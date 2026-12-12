@@ -1050,6 +1050,43 @@ def test_responses_lite_payload_respects_explicit_reasoning_and_verbosity() -> "
     assert payload["text"] == {"verbosity": "medium"}
 
 
+@pytest.mark.parametrize("selected, wire", [
+    (None, "low"), ("low", "low"), ("medium", "medium"), ("high", "high"),
+    ("xhigh", "xhigh"), ("max", "max"), ("ultra", "xhigh"),
+    ("persistent", "disabled"), ("gateway-custom", "gateway-custom"),
+])
+def test_gpt63_astra_responses_effort_for_deployment_alias(selected, wire):
+    client = ResponsesModelClient(ResponsesProviderConfig(
+        "my-deployment", "demo", "https://example.invalid/v1", None,
+        model_slug="gpt-6.3-astra", reasoning_effort=selected,
+    ))
+    payload = client._build_payload(Prompt(input=[UserMessage("hi")], tools=[]))
+    assert client.reasoning_effort == (selected or "low")
+    assert payload["model"] == "my-deployment"
+    assert payload["reasoning"] == {"effort": wire, "context": "all_turns"}
+    assert payload["text"] == {"verbosity": "low"}
+    assert payload["input"][0]["type"] == "additional_tools"
+
+
+def test_gpt63_astra_retains_audio_in_responses_input_and_tool_output():
+    audio = {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,YWJj"}
+    prompt = Prompt(input=[
+        ContextMessage(role="user", content_items=(audio,)),
+        ToolResult("call-1", "exec", "", content_items=(audio,), tool_type="custom"),
+    ], tools=[])
+    provider = ResponsesProviderConfig(
+        "gpt-6.3-astra", "demo", "https://example.invalid/v1", None,
+    )
+    for model in ("gpt-6.2-astra", "gpt-6.3-astra"):
+        client = ResponsesModelClient(replace(provider, model=model))
+        user, result = client._build_payload(prompt)["input"][-2:]
+        assert user["content"] == result["output"]
+        if model == "gpt-6.3-astra":
+            assert user["content"] == [audio]
+        else:
+            assert user["content"][0]["type"] == "input_text"
+
+
 def test_responses_payload_omits_default_service_tier() -> "None":
     provider = ResponsesProviderConfig(
         model="gpt-5.6-sol",

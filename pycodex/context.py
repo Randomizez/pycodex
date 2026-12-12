@@ -3,7 +3,7 @@ import json
 import typing
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid5
 from xml.sax.saxutils import escape
@@ -203,6 +203,7 @@ class ForkContext:
     messages: "typing.Tuple[typing.Tuple[int, typing.Tuple[ContextMessage, ...]], ...]"
     base_instructions: "str"
     multi_agent: "typing.Tuple[typing.Union[ContextMessage, None], typing.Union[ContextMessage, None]]"
+    persistent_instructions: "typing.Union[str, None]" = None
 
 
 class ContextManager:
@@ -239,6 +240,13 @@ class ContextManager:
         self._fork_context: "typing.Union[ForkContext, None]" = None
         self._last_context: "typing.Union[ForkContext, None]" = None
         self._fork_local_context: "typing.Tuple[ContextMessage, ...]" = ()
+        self._budget_turn_id: "typing.Union[str, None]" = None
+        self._budget_start: "typing.Union[datetime, None]" = None
+
+    def start_turn(self, turn_id: "str") -> "None":
+        if self._budget_turn_id != turn_id:
+            self._budget_turn_id = turn_id
+            self._budget_start = datetime.now(timezone.utc)
 
     @property
     def extra_contextual_user_messages(self) -> "typing.Tuple[str, ...]":
@@ -299,10 +307,18 @@ class ContextManager:
     ) -> "Prompt":
         turn_metadata = self.get_turn_metadata(turn_id) if turn_id is not None else None
         multi_agent = self._build_multi_agent_context(tools, reasoning_effort)
+        persistent = self._persistent_instructions(reasoning_effort)
         if self._fork_context is None:
-            messages = ((0, self._build_initial_context(multi_agent)),)
+            initial = self._build_initial_context(multi_agent)
+            initial += _persistent_mode_update(None, persistent)
+            if persistent and self.agent_path in (None, "/root") and turn_id is not None:
+                initial += self._persistent_turn_budget(turn_id)
+            messages = ((0, initial),)
         else:
             messages = self._fork_context_messages(history)
+            updates = _persistent_mode_update(
+                self._fork_context.persistent_instructions, persistent,
+            )
             if capture_context:
                 current_context = self._build_initial_context(multi_agent)
                 updates = tuple(
@@ -312,16 +328,17 @@ class ContextManager:
                         item is multi_agent[1]
                         and multi_agent != self._fork_context.multi_agent
                     )
-                )
-                if updates:
-                    # Keep inherited blocks intact when the child's cwd, model,
-                    # effort or instructions change after the fork.
-                    messages += ((len(history), updates),)
+                ) + updates
+                self._fork_local_context = current_context
+            if updates:
+                # Keep inherited blocks intact when the child's cwd, model,
+                # effort or instructions change after the fork.
+                messages += ((len(history), updates),)
+                if capture_context:
                     self._fork_context = ForkContext(
                         tuple(history), messages, self.resolve_base_instructions(),
-                        multi_agent,
+                        multi_agent, persistent,
                     )
-                self._fork_local_context = current_context
         input_items: "typing.List[ConversationItem]" = []
         position = 0
         for offset, block in messages:
@@ -333,7 +350,7 @@ class ContextManager:
         base_instructions = self.resolve_base_instructions()
         if capture_context:
             self._last_context = ForkContext(
-                tuple(history), messages, base_instructions, multi_agent,
+                tuple(history), messages, base_instructions, multi_agent, persistent,
             )
         return Prompt(
             input=input_items,
@@ -360,10 +377,7 @@ class ContextManager:
         context = self._last_context
         # Calls emitted since the last sample extend its history without changing
         # the fixed prefix. Copy items and blocks together to keep child ownership.
-        return deepcopy(ForkContext(
-            tuple(history), context.messages, context.base_instructions,
-            context.multi_agent,
-        ))
+        return deepcopy(replace(context, history=tuple(history)))
 
     def inherit_fork_context(self, context: "ForkContext", tools, reasoning_effort):
         handoff = [ContextMessage(
@@ -384,10 +398,13 @@ class ContextManager:
         # Upstream reasserts the mode when either its text or the role changes.
         if mode is not None and multi_agent != context.multi_agent:
             handoff.append(mode)
+        persistent = self._persistent_instructions(reasoning_effort)
+        handoff.extend(_persistent_mode_update(context.persistent_instructions, persistent))
         self._fork_context = replace(
             context,
             messages=context.messages + ((len(context.history), tuple(handoff)),),
             multi_agent=multi_agent,
+            persistent_instructions=persistent,
         )
         self._base_instructions_override = context.base_instructions
         self.config = replace(
@@ -564,6 +581,38 @@ class ContextManager:
                 return None
             value = value.get(key)
         return value
+
+    def _persistent_instructions(self, reasoning_effort):
+        if reasoning_effort != "persistent":
+            return None
+        metadata = model_metadata(
+            self.config.model_slug or self.config.model, self.config.model_catalog,
+        )
+        if metadata and any(
+            level["effort"] == "persistent"
+            for level in metadata.get("supported_reasoning_levels", ())
+        ):
+            return self._model_message("persistent_instructions")
+        return None
+
+    def _persistent_turn_budget(self, turn_id):
+        budget = self._model_message("persistent_turn_budget")
+        if budget is None:
+            return ()
+        # Standalone callers can build prompts without an Agent opening the turn.
+        self.start_turn(turn_id)
+        now = datetime.now(timezone.utc)
+        refresh = budget.get("refresh_interval_seconds")
+        if refresh and (now - self._budget_start).total_seconds() >= refresh:
+            self._budget_start = now
+        deadline = self._budget_start + timedelta(seconds=budget["budget_seconds"])
+        deadline_text = budget["deadline_template"].replace(
+            "{{ deadline }}", deadline.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        )
+        text = "<developer_instructions>{}</developer_instructions>\n\n{}".format(
+            budget["instructions"], deadline_text,
+        )
+        return (ContextMessage(role="developer", text=text),)
 
     def _build_multi_agent_messages(self, tools, reasoning_effort):
         return [
@@ -845,6 +894,14 @@ class ContextManager:
         )
         lines.append("</environment_context>")
         return "\n".join(lines)
+
+
+def _persistent_mode_update(previous, current):
+    if previous == current:
+        return ()
+    body = current or "The previously provided persistent-mode instructions no longer apply."
+    text = "<persistent_mode>\n{}\n</persistent_mode>".format(body)
+    return (ContextMessage(role="developer", text=text),)
 
 
 def _normalize_tool_calls(items, complete_calls):

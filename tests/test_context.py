@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -93,10 +93,70 @@ def test_context_manager_resolves_gpt56_model_metadata() -> "None":
     assert manager.resolve_model_context_window() == 258400
 
 
+def test_gpt63_astra_catalog_and_prompt():
+    manager = ContextManager(ContextConfig(model="my-deployment", model_slug="gpt-6.3-astra"))
+    entry = manager.config.model_catalog["gpt-6.3-astra"]
+    assert entry["display_name"] == "GPT-6.3-Astra"
+    assert [level["effort"] for level in entry["supported_reasoning_levels"]] == [
+        "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+    ]
+    assert entry["input_modalities"] == ["text", "image", "audio"]
+    assert "## Writing for others" in manager.resolve_base_instructions()
+    assert manager.resolve_code_mode_only()
+    assert manager.resolve_model_max_context_window() == 272000
+    assert manager.resolve_model_context_window() == 258400
+    assert entry["max_context_window"] == 872000
+
+
+def test_astra_persistent_deadline_tracks_root_turn_and_renews(monkeypatch, tmp_path):
+    now = datetime(2026, 12, 1, 1, 2, 3, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr("pycodex.context.datetime", Clock)
+    manager = ContextManager(ContextConfig(
+        model="gpt-6.3-astra", cwd=tmp_path, codex_home=tmp_path,
+        include_environment_context=False,
+    ))
+    manager.agent_path = "/root"
+    history = [UserMessage("task")]
+
+    def developer_texts(turn_id="first", effort="persistent"):
+        prompt = manager.build_prompt(history, [], False, turn_id, effort)
+        return [item.text for item in prompt.input if item.role == "developer" and item.text]
+
+    manager.start_turn("first")
+    assert not any("<persistent_mode>" in text for text in developer_texts(effort="low"))
+    now += timedelta(hours=1)
+    manager.start_turn("first")  # A steer can reopen the same logical turn.
+    first = developer_texts()
+    assert sum("<persistent_mode>" in text for text in first) == 1
+    assert first[-1].endswith("The task deadline is 2026-12-02 01:02:03 UTC.")
+    assert developer_texts() == first
+    now += timedelta(hours=11)
+    assert developer_texts()[-1].endswith("The task deadline is 2026-12-02 13:02:03 UTC.")
+    now += timedelta(days=3, minutes=1)
+    assert developer_texts()[-1].endswith("The task deadline is 2026-12-05 13:03:03 UTC.")
+    now += timedelta(seconds=20)
+    assert developer_texts("second")[-1].endswith("The task deadline is 2026-12-05 13:03:23 UTC.")
+    assert not any("task deadline" in text for text in developer_texts("second", "high"))
+    manager.agent_path = "/root/child"
+    child = developer_texts("child")
+    assert any("<persistent_mode>" in text for text in child)
+    assert not any("The task deadline is " in text for text in child)
+    manager.set_model("gpt-6.2-astra")
+    assert not any("<persistent_mode>" in text for text in developer_texts())
+    assert history == [UserMessage("task")]
+
+
 @pytest.mark.parametrize(
     "slug, expected",
     [
         ("gpt-6-astra:caishi-azure", "gpt-6-astra"),
+        ("custom/gpt-6.3-astra:azure", "gpt-6.3-astra"),
         ("custom/gpt-6-astra:azure", "gpt-6-astra"),
         ("step-3.5-flash-2603:local", "step-3.5-flash-2603"),
         ("step4pro-v2-final", None),

@@ -67,6 +67,20 @@ AGY 工具名与 `thinkingBudget: -1`（会破坏 pycodex 工具执行或丢掉 
 不表示与官方最终请求的完整 system prompt 相同。未匹配到模型条目时 system prompt 回退到默认 slug
 `step-5`（`model_metadata` 自身仍为 `None`）；显式 prompt 配置继续优先。
 
+### GPT-6.3-Astra
+
+使用 `model = "gpt-6.3-astra"`，部署名不同时可设置 `model_slug = "gpt-6.3-astra"`。
+该条目使用上游基础提示词、Responses Lite 和 Code Mode，输入支持文本、图像和音频。
+默认窗口为 272,000 tokens，有效窗口为 258,400，模型目录标注的最大窗口为 872,000。
+显式 `model_context_window` 沿用本地窗口覆盖规则。[上游模型目录](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/models-manager/models.json)
+
+默认推理档位为 `low`。`low`、`medium`、`high`、`xhigh`、`max` 原样发给 Responses。
+`ultra` 启用主动委派并发送 `xhigh`。`persistent` 发送 `disabled`，同时注入模型的
+持续工作指令。会话仍显示用户所选档位。根 Agent 的 `persistent` 回合从开始算起有
+24 小时预算，满 12 小时后的下一次采样会从当前时间续算 24 小时。
+完整 fork 可看到父回合的历史截止时间，子 Agent 不另设预算。
+本地提示词使用 Python `datetime` 查询 UTC 时间，并省去工作区未提供的 `update_up_next` 指令。
+
 ## 配置读取与 profile
 
 当部署模型名与内置模型目录不同，可显式选择其元数据，例如：

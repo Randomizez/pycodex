@@ -379,6 +379,7 @@ class Agent:
     def _bind_turn(self, turn, messages):
         self._turn = turn
         try:
+            self.context_manager.start_turn(turn.turn_id)
             turn.messages = turn.bind_items(messages)
             yield turn
         finally:

@@ -254,6 +254,37 @@ async def test_full_and_nested_forks_preserve_prefix_then_append_context_updates
         await root.close()
 
 
+def test_fork_retires_inherited_persistent_mode_and_preserves_parent_deadline(tmp_path):
+    config = ContextConfig(
+        model="gpt-6.3-astra", cwd=tmp_path, codex_home=tmp_path,
+        include_environment_context=False,
+    )
+    parent = ContextManager(config)
+    parent.agent_path = "/root"
+    history = [UserMessage("parent task")]
+    prefix = parent.build_prompt(history, [], False, "parent-turn", "persistent")
+    child = ContextManager(config)
+    child.agent_path = "/root/child"
+    snapshot = parent.snapshot_for_fork(history, [], "persistent")
+    child.inherit_fork_context(snapshot, [], "high")
+    child_history = list(snapshot.history) + [UserMessage("child task")]
+
+    def child_texts(effort, capture=True):
+        prompt = child.build_prompt(child_history, [], False, "child-turn", effort, capture)
+        assert list(prompt.input[:len(prefix.input)]) == list(prefix.input)
+        return [item.text for item in prompt.input[len(prefix.input):] if item.text]
+
+    texts = child_texts("high")
+    assert "no longer apply" in next(text for text in texts if "<persistent_mode>" in text)
+    texts = child_texts("persistent")
+    assert sum("<persistent_mode>" in text for text in texts) == 2
+    assert "## Persistence" in texts[-1]
+    assert not any("The task deadline is " in text for text in texts)
+    assert "no longer apply" in child_texts("low", capture=False)[-1]
+    assert child_texts("persistent") == texts
+    assert "no longer apply" in child_texts("low")[-1]
+
+
 @pytest.mark.parametrize("tool_type, prefix", [("function", "fco"), ("custom", "ctco")])
 def test_fork_aborted_results_are_stable_and_pruned_items_do_not_reappear(tool_type, prefix):
     parent = ContextManager(ContextConfig(base_instructions="Base"))
