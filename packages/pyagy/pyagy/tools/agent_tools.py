@@ -5,7 +5,7 @@ import typing
 from pycodex.protocol import JSONDict, JSONValue
 from pycodex.tools.base_tool import ToolContext
 
-from . import AgyBaseTool, AgyToolError, AgyToolRegistry, format_sync_tool_header
+from . import AgyBaseTool, AgyToolError, AgyToolRegistry
 
 if typing.TYPE_CHECKING:
     from ..multi_agents import AgyMultiAgentController
@@ -26,7 +26,6 @@ class DefineSubagentTool(AgyBaseTool):
         self._multi_agents = multi_agents
 
     async def run(self, context: "ToolContext", args: "JSONValue") -> "str":
-        created_at = self.now_local_iso()
         params = self.require_dict_args(args)
         name = params.get("Name")
         description = params.get("Description")
@@ -51,9 +50,7 @@ class DefineSubagentTool(AgyBaseTool):
         except ValueError as exc:
             raise AgyToolError(str(exc)) from exc
 
-        completed_at = self.now_local_iso()
         return (
-            f"{format_sync_tool_header(created_at, completed_at)}"
             f'Subagent "{name.strip()}" defined successfully. '
             "It can now be invoked via invoke_subagent."
         )
@@ -74,7 +71,6 @@ class InvokeSubagentTool(AgyBaseTool):
         self._multi_agents = multi_agents
 
     async def run(self, context: "ToolContext", args: "JSONValue") -> "str":
-        created_at = self.now_local_iso()
         params = self.require_dict_args(args)
         type_name = params.get("TypeName")
         role = params.get("Role")
@@ -94,7 +90,7 @@ class InvokeSubagentTool(AgyBaseTool):
             raise AgyToolError("Workspace must be a string")
 
         try:
-            body = await self._multi_agents.invoke_subagent(
+            return await self._multi_agents.invoke_subagent(
                 caller_conversation_id=context.session_id or self._conversation_id,
                 type_name=type_name.strip(),
                 role=role.strip(),
@@ -104,9 +100,6 @@ class InvokeSubagentTool(AgyBaseTool):
             )
         except ValueError as exc:
             raise AgyToolError(str(exc)) from exc
-
-        completed_at = self.now_local_iso()
-        return f"{format_sync_tool_header(created_at, completed_at)}{body}"
 
 
 class ManageSubagentsTool(AgyBaseTool):
@@ -124,7 +117,6 @@ class ManageSubagentsTool(AgyBaseTool):
         self._multi_agents = multi_agents
 
     async def run(self, context: "ToolContext", args: "JSONValue") -> "str":
-        created_at = self.now_local_iso()
         params = self.require_dict_args(args)
         action = params.get("Action")
         if action not in ("list", "kill", "kill_all"):
@@ -136,20 +128,20 @@ class ManageSubagentsTool(AgyBaseTool):
             if not isinstance(raw_ids, list) or not raw_ids or not all(
                 isinstance(item, str) and item.strip() for item in raw_ids
             ):
-                raise AgyToolError("ConversationIds must be a non-empty array of strings for Action='kill'")
+                raise AgyToolError(
+                    'the "kill" action requires ConversationIds; run "list" to get the ids of the active subagents, '
+                    'or use "kill_all" to kill all of them'
+                )
             conv_ids = [item.strip() for item in raw_ids]
 
         try:
-            body = await self._multi_agents.manage_subagents(
+            return await self._multi_agents.manage_subagents(
                 caller_conversation_id=context.session_id or self._conversation_id,
                 action=action,
                 conversation_ids=conv_ids,
             )
         except ValueError as exc:
             raise AgyToolError(str(exc)) from exc
-
-        completed_at = self.now_local_iso()
-        return f"{format_sync_tool_header(created_at, completed_at)}{body}"
 
 
 class SendMessageTool(AgyBaseTool):
@@ -167,7 +159,6 @@ class SendMessageTool(AgyBaseTool):
         self._multi_agents = multi_agents
 
     async def run(self, context: "ToolContext", args: "JSONValue") -> "str":
-        created_at = self.now_local_iso()
         params = self.require_dict_args(args)
         recipient = params.get("Recipient")
         message = params.get("Message")
@@ -185,8 +176,4 @@ class SendMessageTool(AgyBaseTool):
         except ValueError as exc:
             raise AgyToolError(str(exc)) from exc
 
-        completed_at = self.now_local_iso()
-        return (
-            f"{format_sync_tool_header(created_at, completed_at)}"
-            f'Message sent to "{recipient.strip()}".'
-        )
+        return f'Message sent to "{recipient.strip()}".'

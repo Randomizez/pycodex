@@ -62,7 +62,7 @@ def truncate_agy_tool_output(
     max_bytes: "int" = AGY_TOOL_OUTPUT_MAX_BYTES,
     always_persist: "bool" = False,
 ) -> "str":
-    """Apply exact agy 1.5.13 10 KiB middle truncation and optional step file persistence."""
+    """Apply exact agy 1.5.30 10 KiB middle truncation and optional step file persistence."""
     raw_bytes = text.encode("utf-8")
     total_bytes = len(raw_bytes)
     should_truncate = total_bytes > max_bytes
@@ -599,7 +599,7 @@ class AgyTranscriptStore:
 
         transcript_full = system_dir / "logs" / "transcript_full.jsonl"
         if not transcript_full.is_file():
-            raise FileNotFoundError(f"conversation {conversation_id!r} not found under {brain_dir}")
+            raise FileNotFoundError(f'conversation "{conversation_id}" not found')
 
         reconstructed: "typing.List[ConversationItem]" = []
         reconstructed_user_reqs: "typing.List[str]" = []

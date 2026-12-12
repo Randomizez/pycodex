@@ -1,4 +1,4 @@
-"""AGY 14-declaration tool registry and 11 active + 3 disabled/placeholder tools."""
+"""AGY 15-declaration tool registry and active + disabled/placeholder tools."""
 
 import asyncio
 from copy import deepcopy
@@ -37,17 +37,69 @@ RESEARCH_SUBAGENT_TOOLS: "typing.Tuple[str, ...]" = (
 )
 
 IMAGE_GENERATOR_SUBAGENT_TOOLS: "typing.Tuple[str, ...]" = (
+    "generate_image",
     "read_file",
-    "write_file",
-    "run_command",
     "send_message",
-    "schedule",
     "manage_task",
 )
 
+GENERATE_IMAGE_DECLARATION: "JSONDict" = {
+    "description": "Generate an image, or edit existing images, from a text prompt.",
+    "name": "generate_image",
+    "parametersJsonSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": False,
+        "properties": {
+            "AspectRatio": {
+                "description": "Defaults to 1:1.",
+                "enum": ["1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9"],
+                "type": "string",
+            },
+            "ImageName": {
+                "description": "Short descriptive name for the saved file.",
+                "minLength": 1,
+                "type": "string",
+            },
+            "ImagePaths": {
+                "description": "Images to edit, combine, or use as references.",
+                "items": {"type": "string"},
+                "maxItems": 3,
+                "type": "array",
+            },
+            "Prompt": {
+                "description": "What the image should depict, or how to edit the given images.",
+                "minLength": 1,
+                "type": "string",
+            },
+        },
+        "required": ["Prompt", "ImageName"],
+        "type": "object",
+    },
+}
+
 
 class AgyToolError(Exception):
-    """Raised when an AGY tool encounters a validation or execution error."""
+    """Raised when an AGY tool encounters an execution error."""
+
+
+class AgyToolValidationError(AgyToolError):
+    """Raised when an AGY tool encounters a JSON-schema argument validation error."""
+
+
+def json_type_name(value: "object") -> "str":
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
 
 
 def load_official_declarations() -> "typing.Tuple[typing.Tuple[str, ...], typing.Dict[str, JSONDict]]":
@@ -77,7 +129,7 @@ def format_sync_tool_header(
 
 
 class AgyBaseTool(BaseTool):
-    """BaseTool wired to exact agy 1.5.13 description & parametersJsonSchema."""
+    """BaseTool wired to exact agy 1.5.30 description & parametersJsonSchema."""
 
     exec_only = False
     supports_parallel = True
@@ -130,6 +182,7 @@ class AgyToolRegistry(ToolRegistry):
         self.transcript_store = transcript_store
         self._clock = clock
         self._call_step_indices: "typing.Dict[str, int]" = {}
+        self.steps: "typing.List[typing.Dict[str, str]]" = []
 
     def now(self) -> "typing.Optional[datetime]":
         return self._clock() if self._clock is not None else None
@@ -140,9 +193,18 @@ class AgyToolRegistry(ToolRegistry):
         return self.transcript_store.allocate_step_index()
 
     @staticmethod
-    def _format_error_message(raw_msg: "str") -> "str":
-        prefix = "Encountered error in tool execution: "
-        return raw_msg if raw_msg.startswith(prefix) else f"{prefix}{raw_msg}"
+    def _format_error_message(raw_msg: "str", validation: "bool" = False) -> "str":
+        prefix = (
+            "Encountered error in tool validation: "
+            if validation
+            else "Encountered error in tool execution: "
+        )
+        if raw_msg.startswith((
+            "Encountered error in tool execution: ",
+            "Encountered error in tool validation: ",
+        )):
+            return raw_msg
+        return f"{prefix}{raw_msg}"
 
     async def execute(self, call: "ToolCall", context: "ToolContext") -> "ToolResult":
         step_idx = self.transcript_store.allocate_step_index()
@@ -198,7 +260,9 @@ class AgyToolRegistry(ToolRegistry):
                 and isinstance(output_val, str)
                 and call.name != "read_file"
             ):
-                is_sync_run_cmd = call.name == "run_command" and output_val.startswith("Created At: ")
+                is_sync_run_cmd = call.name == "run_command" and output_val.startswith(
+                    "Command exited with code "
+                )
                 output_val = truncate_agy_tool_output(
                     output_val,
                     output_path=self.transcript_store.step_output_path(step_idx),
@@ -228,7 +292,10 @@ class AgyToolRegistry(ToolRegistry):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            err_out = self._format_error_message(str(exc))
+            err_out = self._format_error_message(
+                str(exc),
+                validation=isinstance(exc, AgyToolValidationError),
+            )
             self.transcript_store.append_transcript_step(
                 source="SYSTEM",
                 step_type="TOOL_RESPONSE",
@@ -262,6 +329,7 @@ def build_agy_tool_registry(
     multi_agents: "AgyMultiAgentController",
     compat_config: "typing.Optional[CompatServerConfig]" = None,
     api_model_getter: "typing.Optional[typing.Callable[[], str]]" = None,
+    command_cwd_getter: "typing.Optional[typing.Callable[[], Path]]" = None,
     toolset: "typing.Optional[typing.Sequence[str]]" = None,
     search_handler: "typing.Optional[SearchHandler]" = None,
     runtime_environment: "typing.Optional[AgentRuntimeEnvironment]" = None,
@@ -278,9 +346,11 @@ def build_agy_tool_registry(
     from .file_tools import EditFileTool, ReadFileTool, WriteFileTool
     from .interaction_tools import (
         AskQuestionPlaceholderTool,
+        GenerateImagePlaceholderTool,
         RunWorkflowPlaceholderTool,
         SearchWebTool,
         SwarmPlaceholderTool,
+        UpdateStepsTool,
     )
 
     official_order, by_name = load_official_declarations()
@@ -291,8 +361,14 @@ def build_agy_tool_registry(
     )
     all_tools: "typing.Dict[str, AgyBaseTool]" = {
         "read_file": ReadFileTool(by_name["read_file"], registry),
-        "run_command": RunCommandTool(by_name["run_command"], registry, task_manager),
+        "run_command": RunCommandTool(
+            by_name["run_command"],
+            registry,
+            task_manager,
+            command_cwd_getter=command_cwd_getter,
+        ),
         "manage_task": ManageTaskTool(by_name["manage_task"], registry, task_manager),
+        "update_steps": UpdateStepsTool(by_name["update_steps"], registry),
         "send_message": SendMessageTool(
             by_name["send_message"], registry, conversation_id, multi_agents
         ),
@@ -318,6 +394,9 @@ def build_agy_tool_registry(
         "run_workflow": RunWorkflowPlaceholderTool(by_name["run_workflow"], registry),
         "swarm": SwarmPlaceholderTool(by_name["swarm"], registry),
         "ask_question": AskQuestionPlaceholderTool(by_name["ask_question"], registry),
+        "generate_image": GenerateImagePlaceholderTool(
+            GENERATE_IMAGE_DECLARATION, registry
+        ),
     }
     selected_names = tuple(toolset) if toolset is not None else official_order
     for name in selected_names:

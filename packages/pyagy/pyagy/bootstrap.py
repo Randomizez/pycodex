@@ -94,17 +94,18 @@ def build_agy_session(
     )
 
     restored: "typing.Optional[RestoredConversation]" = None
-    if continue_latest and resume_conversation_id is not None:
-        raise ValueError("cannot specify both --continue and --conversation")
-    if continue_latest:
-        target_conv_id = find_latest_conversation_id(resolved_app_data, cwd=resolved_cwd)
-        restored = AgyTranscriptStore.load_conversation(
-            resolved_app_data, target_conv_id, clock=clock
-        )
-    elif resume_conversation_id is not None:
+    if resume_conversation_id is not None:
         restored = AgyTranscriptStore.load_conversation(
             resolved_app_data, resume_conversation_id, clock=clock
         )
+    elif continue_latest:
+        try:
+            target_conv_id = find_latest_conversation_id(resolved_app_data, cwd=resolved_cwd)
+            restored = AgyTranscriptStore.load_conversation(
+                resolved_app_data, target_conv_id, clock=clock
+            )
+        except FileNotFoundError:
+            restored = None
 
     effective_conv_id = (
         restored.conversation_id

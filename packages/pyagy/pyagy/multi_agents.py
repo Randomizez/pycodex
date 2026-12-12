@@ -71,6 +71,7 @@ from .models import resolve_agy_model, resolve_subagent_model
 from .prompts.system_prompt import (
     build_subagent_system_instruction,
     find_git_repo_root,
+    resolve_sorted_workspaces,
 )
 from .task_manager import AgyTaskManager, build_agy_command_env
 from .tools import (
@@ -598,6 +599,8 @@ class AgySessionNode:
         search_handler: "typing.Optional[SearchHandler]" = None,
         owned_workspace_dir: "typing.Optional[Path]" = None,
         git_worktree_repo: "typing.Optional[Path]" = None,
+        owned_workspaces: "typing.Sequence[typing.Tuple[Path, typing.Optional[Path]]]" = (),
+        command_cwd_override: "typing.Optional[Path]" = None,
         clock: "typing.Optional[typing.Callable[[], datetime]]" = None,
         extra_tools: "typing.Sequence[BaseTool]" = (),
         enable_rollout_recording: "bool" = False,
@@ -618,8 +621,20 @@ class AgySessionNode:
         self.explicit_effort = explicit_effort
         self._owned_workspace_dir = owned_workspace_dir
         self._git_worktree_repo = git_worktree_repo
+        if owned_workspaces:
+            self._owned_workspaces: "typing.Tuple[typing.Tuple[Path, typing.Optional[Path]], ...]" = tuple(
+                owned_workspaces
+            )
+        elif owned_workspace_dir is not None:
+            self._owned_workspaces = ((owned_workspace_dir, git_worktree_repo),)
+        else:
+            self._owned_workspaces = ()
+        self._command_cwd_override = (
+            command_cwd_override.resolve() if command_cwd_override is not None else None
+        )
         self._clock = clock
         self.state = "running"
+        self.last_step_time_utc = format_utc_iso(clock() if clock is not None else None)
         self._user_requests: "typing.List[str]" = list(initial_user_requests)
         self._parent_messages: "typing.List[str]" = list(initial_parent_messages)
         self._spawned_subagents: "typing.List[SpawnedSubagentSummary]" = list(
@@ -657,6 +672,7 @@ class AgySessionNode:
             multi_agents=self.controller,
             compat_config=compat_config,
             api_model_getter=self.current_api_model,
+            command_cwd_getter=self.current_command_cwd,
             toolset=toolset,
             search_handler=search_handler,
             runtime_environment=runtime_env,
@@ -755,6 +771,11 @@ class AgySessionNode:
         )
         return spec.api_model
 
+    def current_command_cwd(self) -> "Path":
+        if self._command_cwd_override is not None:
+            return self._command_cwd_override
+        return resolve_sorted_workspaces(self.cwd, self.additional_workspaces)[0]
+
     def current_auto_compact_threshold(self) -> "typing.Optional[int]":
         return self.context_manager.resolve_auto_compact_token_limit()
 
@@ -766,23 +787,51 @@ class AgySessionNode:
         ]
         self._spawned_subagents.append(summary)
 
+    def remove_spawned_subagents(
+        self,
+        conversation_ids: "typing.Collection[str]",
+    ) -> "bool":
+        if not conversation_ids:
+            return False
+        before = len(self._spawned_subagents)
+        self._spawned_subagents = [
+            existing
+            for existing in self._spawned_subagents
+            if existing.conversation_id not in conversation_ids
+        ]
+        return len(self._spawned_subagents) != before
+
     def _build_compaction_summaries(self, summary_text: "str") -> "typing.Tuple[str, str]":
         now_dt = self._clock() if self._clock is not None else None
         local_iso = format_local_iso(now_dt)
         is_sub = self.parent_conversation_id is not None
+        live_subagents: "typing.List[SpawnedSubagentSummary]" = []
+        for sub in self._spawned_subagents:
+            live_node = self.controller._nodes.get(sub.conversation_id)
+            if live_node is not None and live_node.state == "killed":
+                continue
+            live_subagents.append(
+                replace(
+                    sub,
+                    running=bool(live_node is not None and live_node.state == "running"),
+                )
+            )
+        running_tasks = self.task_manager.running_task_summaries()
         wire_summary = format_wire_context_summary(
             summary_text=summary_text,
             local_iso=local_iso,
             user_requests=self._user_requests,
             parent_messages=self._parent_messages,
-            subagents=self._spawned_subagents,
+            subagents=live_subagents,
+            running_tasks=running_tasks,
             is_subagent=is_sub,
         )
         checkpoint_text = format_checkpoint_transcript_text(
             summary_text=summary_text,
             user_requests=self._user_requests,
             parent_messages=self._parent_messages,
-            subagents=self._spawned_subagents,
+            subagents=live_subagents,
+            running_tasks=running_tasks,
             is_subagent=is_sub,
         )
         return wire_summary, checkpoint_text
@@ -805,6 +854,7 @@ class AgySessionNode:
 
     def _on_agent_cwd_changed(self, new_cwd: "Path") -> "None":
         self.cwd = new_cwd
+        self._command_cwd_override = None
         self.transcript_store.cwd = new_cwd
 
     def _on_agent_resumed(self, resumed_session_id: "str") -> "None":
@@ -873,6 +923,11 @@ class AgySessionNode:
             )
             self.controller.notify_parent_subagent_work(self.parent_conversation_id)
 
+    def _touch_last_step_time(self) -> "None":
+        self.last_step_time_utc = format_utc_iso(
+            self._clock() if self._clock is not None else None
+        )
+
     def _on_runtime_event(self, event: "Event") -> "None":
         if isinstance(event, MessagesAddedEvent):
             for msg in event.messages:
@@ -884,6 +939,7 @@ class AgySessionNode:
                             step_type="SYSTEM_MESSAGE",
                             content=msg.text,
                         )
+                        self._touch_last_step_time()
                     elif msg.name not in (AGY_RAW_USER_NAME, AGY_COMPACTION_PROMPT_NAME):
                         if self.parent_conversation_id is None:
                             self._user_requests.append(msg.text)
@@ -892,6 +948,7 @@ class AgySessionNode:
                             step_type="USER_INPUT",
                             content=msg.text,
                         )
+                        self._touch_last_step_time()
         elif isinstance(event, TokenCountEvent):
             norm = normalize_agy_usage(event.usage if isinstance(event.usage, dict) else None)
             self._usage_totals["input_tokens"] += norm["input_tokens"]
@@ -906,12 +963,14 @@ class AgySessionNode:
                 content=event.checkpoint_text,
                 usage=event.usage,
             )
+            self._touch_last_step_time()
         elif isinstance(event, ModelCompletedEvent):
             self.transcript_store.append_transcript_step(
                 source="MODEL",
                 step_type="PLANNER_RESPONSE",
                 model=self.agent.model_name,
             )
+            self._touch_last_step_time()
         elif isinstance(event, TurnCompletedEvent):
             self._completed_turns += 1
             out_txt = event.output_text or ""
@@ -1088,25 +1147,27 @@ class AgySessionNode:
             await self.runtime.close()
         finally:
             await self.task_manager.close()
-            if delete_workspace and self._owned_workspace_dir is not None:
-                if self._git_worktree_repo is not None:
-                    try:
-                        subprocess.run(
-                            [
-                                "git",
-                                "-C",
-                                str(self._git_worktree_repo),
-                                "worktree",
-                                "remove",
-                                "--force",
-                                str(self._owned_workspace_dir),
-                            ],
-                            timeout=10.0,
-                            **_git_subprocess_kwargs(),
-                        )
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
-                _rmtree_force(self._owned_workspace_dir)
+            if delete_workspace and self._owned_workspaces:
+                for owned_dir, git_repo in self._owned_workspaces:
+                    if git_repo is not None:
+                        try:
+                            subprocess.run(
+                                [
+                                    "git",
+                                    "-C",
+                                    str(git_repo),
+                                    "worktree",
+                                    "remove",
+                                    "--force",
+                                    str(owned_dir),
+                                ],
+                                timeout=10.0,
+                                **_git_subprocess_kwargs(),
+                            )
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    if owned_dir.exists():
+                        _rmtree_force(owned_dir)
 
 
 class AgyMultiAgentController:
@@ -1168,7 +1229,9 @@ class AgyMultiAgentController:
         enable_mcp_tools: "bool" = False,
     ) -> "SubagentBlueprint":
         if name in ("self", "research", "image-generator"):
-            raise ValueError(f"cannot redefine built-in subagent type {name!r}")
+            raise ValueError(
+                f'agent "{name}" is a reserved or built-in name, please use a different name'
+            )
         bp = SubagentBlueprint(
             name=name,
             description=description,
@@ -1194,76 +1257,151 @@ class AgyMultiAgentController:
             curr = node.parent_conversation_id if node is not None else None
         return None
 
-    def _prepare_subagent_workspace(
+    def _prepare_subagent_workspaces(
         self,
+        caller_conversation_id: "str",
         parent_cwd: "Path",
-        sub_conv_id: "str",
+        parent_additional_workspaces: "typing.Sequence[Path]",
+        parent_command_cwd: "Path",
+        role: "str",
+        type_name: "str",
         workspace_mode: "typing.Optional[str]",
-    ) -> "typing.Tuple[Path, typing.Optional[Path], typing.Optional[Path]]":
-        mode = (workspace_mode or "inherit").strip().lower() or "inherit"
+    ) -> "typing.Tuple[Path, typing.Tuple[Path, ...], Path, typing.Tuple[Path, ...], typing.Optional[Path], typing.Optional[Path], typing.Tuple[typing.Tuple[Path, typing.Optional[Path]], ...]]":
+        raw_mode = (workspace_mode or "inherit").strip().lower() or "inherit"
+        mode = raw_mode if raw_mode in ("branch", "share") else "inherit"
+        resolved_parent_cwd = parent_cwd.resolve()
+        resolved_extras = tuple(Path(p).expanduser().resolve() for p in parent_additional_workspaces)
+        resolved_cmd_cwd = parent_command_cwd.resolve()
+        all_parent_ws = resolve_sorted_workspaces(resolved_parent_cwd, resolved_extras)
         if mode == "inherit":
-            return parent_cwd, None, None
-        if mode not in ("branch", "share"):
-            raise ValueError(f"unsupported Workspace mode: {workspace_mode!r}")
+            return (
+                resolved_parent_cwd,
+                resolved_extras,
+                resolved_cmd_cwd,
+                tuple(all_parent_ws),
+                None,
+                None,
+                (),
+            )
+        role_slug = re.sub(r"[^A-Za-z0-9]+", "-", role).strip("-") or "subagent"
+        type_slug = re.sub(r"[^A-Za-z0-9]+", "-", type_name).strip("-") or "agent"
+        batch_hex = uuid.uuid4().hex[:8]
+        worktrees_parent = self.app_data_dir / "worktrees" / caller_conversation_id
+        worktrees_parent.mkdir(parents=True, exist_ok=True)
 
-        target_ws = self.app_data_dir / "brain" / sub_conv_id / "workspace"
-        target_ws.parent.mkdir(parents=True, exist_ok=True)
-        repo_root = find_git_repo_root(parent_cwd)
-        has_git = (repo_root / ".git").exists()
+        mapped_by_parent: "typing.Dict[Path, Path]" = {}
+        repo_by_parent: "typing.Dict[Path, typing.Optional[Path]]" = {}
+        owned_by_parent: "typing.Dict[Path, typing.Optional[Path]]" = {}
+        owned_entries: "typing.List[typing.Tuple[Path, typing.Optional[Path]]]" = []
+        used_names: "typing.Set[str]" = set()
 
-        if mode == "share" and has_git:
-            try:
-                proc = subprocess.run(
-                    ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(target_ws)],
-                    text=True,
-                    timeout=15.0,
-                    **_git_subprocess_kwargs(),
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                proc = None
-            if proc is not None and proc.returncode == 0:
-                rel = parent_cwd.relative_to(repo_root)
-                effective_cwd = (target_ws / rel).resolve()
-                return effective_cwd, target_ws, repo_root
+        multi_ws = len(all_parent_ws) > 1
+        for ws in all_parent_ws:
+            if multi_ws:
+                ws_slug = re.sub(r"[^A-Za-z0-9]+", "-", ws.name).strip("-") or "workspace"
+                cand_name = f"subagent-{role_slug}-{type_slug}-{batch_hex}-{ws_slug}"
+            else:
+                cand_name = f"subagent-{role_slug}-{type_slug}-{batch_hex}"
+            if cand_name in used_names:
+                suffix_n = 2
+                while f"{cand_name}-{suffix_n}" in used_names:
+                    suffix_n += 1
+                cand_name = f"{cand_name}-{suffix_n}"
+            used_names.add(cand_name)
+            target_ws = (worktrees_parent / cand_name).resolve()
 
-        shutil.copytree(
-            parent_cwd,
-            target_ws,
-            symlinks=(os.name != "nt"),
-            ignore=shutil.ignore_patterns(".git") if mode == "branch" and not has_git else None,
+            repo_root = find_git_repo_root(ws)
+            dot_git = repo_root / ".git"
+            has_git = dot_git.is_file() or (dot_git.is_dir() and (dot_git / "HEAD").exists())
+
+            if has_git:
+                try:
+                    proc = subprocess.run(
+                        ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(target_ws)],
+                        text=True,
+                        timeout=15.0,
+                        **_git_subprocess_kwargs(),
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    proc = None
+                if proc is not None and proc.returncode == 0:
+                    mapped_by_parent[ws] = target_ws
+                    repo_by_parent[ws] = repo_root
+                    owned_by_parent[ws] = target_ws
+                    owned_entries.append((target_ws, repo_root))
+                    continue
+                if mode == "share":
+                    mapped_by_parent[ws] = ws
+                    repo_by_parent[ws] = None
+                    owned_by_parent[ws] = None
+                    continue
+
+            if mode == "share":
+                mapped_by_parent[ws] = ws
+                repo_by_parent[ws] = None
+                owned_by_parent[ws] = None
+                continue
+
+            # mode == "branch" on non-git workspace (or git worktree fallback)
+            shutil.copytree(
+                ws,
+                target_ws,
+                symlinks=(os.name != "nt"),
+                ignore=shutil.ignore_patterns(".git") if not has_git else None,
+            )
+            mapped_by_parent[ws] = target_ws
+            repo_by_parent[ws] = None
+            owned_by_parent[ws] = target_ws
+            owned_entries.append((target_ws, None))
+
+        mapped_list = tuple(mapped_by_parent[ws] for ws in all_parent_ws)
+        sub_cwd = mapped_by_parent[resolved_parent_cwd]
+        sub_cmd_cwd = mapped_by_parent.get(resolved_cmd_cwd, mapped_list[0])
+        sub_extras = tuple(
+            mapped_by_parent[ws] for ws in all_parent_ws if ws != resolved_parent_cwd
         )
-        return target_ws.resolve(), target_ws.resolve(), None
+        return (
+            sub_cwd,
+            sub_extras,
+            sub_cmd_cwd,
+            mapped_list,
+            owned_by_parent[resolved_parent_cwd],
+            repo_by_parent[resolved_parent_cwd],
+            tuple(owned_entries),
+        )
 
     def _resolve_subagent_prompt_and_tools(
         self,
         caller_conversation_id: "str",
         type_name: "str",
-    ) -> "typing.Tuple[typing.Optional[str], typing.Optional[typing.Sequence[str]]]":
+    ) -> "typing.Tuple[typing.Optional[str], typing.Optional[typing.Sequence[str]], bool]":
         if type_name == "self":
-            return None, None
+            return None, None, False
         if type_name == "research":
-            return None, RESEARCH_SUBAGENT_TOOLS
+            return None, RESEARCH_SUBAGENT_TOOLS, False
         if type_name == "image-generator":
-            return None, IMAGE_GENERATOR_SUBAGENT_TOOLS
+            return None, IMAGE_GENERATOR_SUBAGENT_TOOLS, False
 
         bp = self._resolve_blueprint(caller_conversation_id, type_name)
         if bp is None:
-            raise ValueError(f"unknown subagent type: {type_name!r}")
+            raise ValueError(
+                f'subagent "{type_name}" not found or not allowed to be invoked'
+            )
 
-        allowed: "typing.Set[str]" = {
+        ordered: "typing.List[str]" = [
+            "send_message",
             "read_file",
             "search_web",
-            "send_message",
             "schedule",
-            "manage_task",
-        }
+            "generate_image",
+        ]
         if bp.enable_write_tools:
-            allowed.update({"write_file", "edit_file", "run_command"})
+            ordered.extend(["write_file", "edit_file", "run_command", "manage_task"])
         if bp.enable_subagent_tools:
-            allowed.update({"invoke_subagent", "define_subagent", "manage_subagents"})
-        official_order, _ = load_official_declarations()
-        ordered_tools = tuple(name for name in official_order if name in allowed)
-        return bp.system_prompt, ordered_tools
+            ordered.extend(["define_subagent", "invoke_subagent", "manage_subagents"])
+        if "manage_task" not in ordered:
+            ordered.append("manage_task")
+        return bp.system_prompt, tuple(ordered), bool(bp.enable_subagent_tools)
 
     async def invoke_subagent(
         self,
@@ -1275,19 +1413,35 @@ class AgyMultiAgentController:
         workspace_mode: "typing.Optional[str]" = None,
     ) -> "str":
         parent = self.get_node(caller_conversation_id)
-        bp_prompt, toolset = self._resolve_subagent_prompt_and_tools(
+        bp_prompt, toolset, enable_subagent_tools = self._resolve_subagent_prompt_and_tools(
             caller_conversation_id=caller_conversation_id,
             type_name=type_name,
         )
-        resolved_model = resolve_subagent_model(model_tier, parent.agent.model_name)
+        if type_name == "image-generator":
+            resolved_model = "gemini-3.8-flash-medium"
+            sub_explicit_effort = None
+        else:
+            is_inherit_tier = (model_tier or "inherit").strip().lower() in ("", "inherit")
+            resolved_model = resolve_subagent_model(model_tier, parent.agent.model_name)
+            sub_explicit_effort = parent.explicit_effort if is_inherit_tier else None
         sub_conv_id = str(uuid.uuid4())
-        norm_ws_mode = (workspace_mode or "inherit").strip().lower() or "inherit"
-        sub_cwd, owned_ws, git_repo = self._prepare_subagent_workspace(
+        (
+            sub_cwd,
+            sub_additional_ws,
+            sub_cmd_cwd,
+            mapped_ws_list,
+            owned_ws,
+            git_repo,
+            owned_ws_entries,
+        ) = self._prepare_subagent_workspaces(
+            caller_conversation_id=caller_conversation_id,
             parent_cwd=parent.cwd,
-            sub_conv_id=sub_conv_id,
+            parent_additional_workspaces=parent.additional_workspaces,
+            parent_command_cwd=parent.current_command_cwd(),
+            role=role,
+            type_name=type_name,
             workspace_mode=workspace_mode,
         )
-        sub_additional_ws = parent.additional_workspaces if norm_ws_mode == "inherit" else ()
         caller_name = "parent" if parent.parent_conversation_id is None else parent.role
         sub_system_prompt = build_subagent_system_instruction(
             type_name=type_name,
@@ -1299,15 +1453,15 @@ class AgyMultiAgentController:
             additional_workspaces=sub_additional_ws,
             global_config_dir=self._global_config_dir,
             blueprint_system_prompt=bp_prompt,
-        )
-        sub_explicit_effort = (
-            parent.explicit_effort if (model_tier or "inherit").strip().lower() in ("", "inherit") else None
+            enable_subagent_tools=enable_subagent_tools,
+            command_cwd=sub_cmd_cwd,
         )
         sub_client = self._root_model_client.with_overrides(
             model=resolved_model,
             reasoning_effort=sub_explicit_effort,
             session_id=sub_conv_id,
         )
+        sub_client.explicit_effort = sub_explicit_effort
         sub_context_config = replace(
             self._context_config,
             model_auto_compact_token_limit=None,
@@ -1343,20 +1497,22 @@ class AgyMultiAgentController:
             search_handler=self._search_handler,
             owned_workspace_dir=owned_ws,
             git_worktree_repo=git_repo,
+            owned_workspaces=owned_ws_entries,
+            command_cwd_override=sub_cmd_cwd,
             clock=self._clock,
             agents_manager=self._agents_manager,
             agent_path=sub_agent_path,
         )
         sub_node.transcript_store.ensure_dirs()
         log_uri = f"file://{sub_node.transcript_store.transcript_path}"
-        ws_uri = f"file://{sub_cwd}"
+        ws_uris = tuple(f"file://{ws}" for ws in mapped_ws_list)
         parent.record_spawned_subagent(
             SpawnedSubagentSummary(
                 type_name=type_name,
                 role=role,
                 conversation_id=sub_conv_id,
                 log_absolute_uri=log_uri,
-                workspace_uris=(ws_uri,),
+                workspace_uris=ws_uris,
             )
         )
         self.register_node(sub_node)
@@ -1371,13 +1527,14 @@ class AgyMultiAgentController:
             wake_if_idle=True,
             visible="Parent",
         )
+        ws_lines = ",\n".join(f"    {json.dumps(u)}" for u in ws_uris)
         return (
             "Created the following subagent:\n"
             "{\n"
-            f'  "conversationId": {json.dumps(sub_conv_id)},\n'
-            f'  "logAbsoluteUri": {json.dumps(log_uri)},\n'
-            '  "workspaceUris": [\n'
-            f'    {json.dumps(ws_uri)}\n'
+            f'  "conversationId":  {json.dumps(sub_conv_id)},\n'
+            f'  "logAbsoluteUri":  {json.dumps(log_uri)},\n'
+            '  "workspaceUris":  [\n'
+            f"{ws_lines}\n"
             "  ]\n"
             "}\n"
             "The subagent will send you a message when it has completed its task or requires guidance. "
@@ -1471,22 +1628,34 @@ class AgyMultiAgentController:
                     "type": node.type_name,
                     "conversationId": node.conversation_id,
                     "transcript": f"file://{node.transcript_store.transcript_path}",
-                    "state": "running",
+                    "state": node.state,
+                    "lastStepTime": node.last_step_time_utc,
                 }
                 for node in direct_children
-                if node.state == "running"
+                if node.state != "killed"
             ]
-            encoded = json.dumps(active_items, ensure_ascii=False, separators=(",", ":"))
+            encoded = (
+                json.dumps(active_items, ensure_ascii=False, separators=(",", ":"))
+                .replace("&", "\\u0026")
+                .replace("<", "\\u003c")
+                .replace(">", "\\u003e")
+            )
             return f"You have {len(active_items)} active subagent(s):\n{encoded}"
 
+        active_children = [node for node in direct_children if node.state != "killed"]
         if action == "kill_all":
-            targets = [node for node in direct_children if node.state != "killed"]
+            if not active_children:
+                return "No active subagents to kill."
+            targets = active_children
         elif action == "kill":
-            by_id = {node.conversation_id: node for node in direct_children}
+            by_id = {node.conversation_id: node for node in active_children}
             targets = []
             for cid in conversation_ids or ():
                 if cid not in by_id:
-                    raise ValueError(f"direct subagent {cid!r} not found")
+                    raise ValueError(
+                        f'conversation "{cid}" is not an active subagent of this conversation, '
+                        'so nothing was killed; run the "list" action to see the active subagents and their ids'
+                    )
                 targets.append(by_id[cid])
         else:
             raise ValueError(f"unsupported manage_subagents Action: {action!r}")
@@ -1499,13 +1668,21 @@ class AgyMultiAgentController:
                     seen_ids.add(desc.conversation_id)
                     to_kill.append(desc)
 
-        roles: "typing.List[str]" = []
+        direct_roles = [node.role for node in targets]
         affected_parents: "typing.Set[str]" = set()
+        killed_by_parent: "typing.Dict[str, typing.Set[str]]" = {}
         for node in to_kill:
-            if node.state == "running" and node.parent_conversation_id is not None:
-                affected_parents.add(node.parent_conversation_id)
+            if node.parent_conversation_id is not None:
+                killed_by_parent.setdefault(node.parent_conversation_id, set()).add(
+                    node.conversation_id
+                )
+                if node.state == "running":
+                    affected_parents.add(node.parent_conversation_id)
             node.state = "killed"
-            roles.append(node.role)
+        for pid, killed_ids in killed_by_parent.items():
+            pnode = self._nodes.get(pid)
+            if pnode is not None and pnode.remove_spawned_subagents(killed_ids):
+                pnode.save_session_state()
         for pid in affected_parents:
             self.notify_parent_subagent_work(pid)
         await asyncio.gather(
@@ -1515,11 +1692,11 @@ class AgyMultiAgentController:
         parent = self._nodes.get(caller_conversation_id)
         if parent is not None:
             parent._signal_activity()
-        if not roles:
+        if not direct_roles:
             return "Successfully killed 0 subagent(s) and their descendants.\nKilled roles: "
         return (
-            f"Successfully killed {len(to_kill)} subagent(s) and their descendants.\n"
-            f"Killed roles: {', '.join(roles)}"
+            f"Successfully killed {len(targets)} subagent(s) and their descendants.\n"
+            f"Killed roles: {', '.join(direct_roles)}"
         )
 
     async def send_agent_message(
@@ -1529,8 +1706,10 @@ class AgyMultiAgentController:
         content: "str",
     ) -> "None":
         target = self._nodes.get(recipient_conversation_id)
-        if target is None or target.state == "killed":
-            raise ValueError(f"recipient agent {recipient_conversation_id!r} not found or terminated")
+        if target is None:
+            raise ValueError(f'recipient "{recipient_conversation_id}" not found')
+        if target.state == "killed":
+            raise ValueError(f'subagent "{recipient_conversation_id}" is killed')
         sender_node = self._nodes.get(sender_conversation_id)
         is_child_to_parent = (
             sender_node is not None

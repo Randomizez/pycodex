@@ -1,11 +1,12 @@
 """AGY command & scheduling tools: run_command, manage_task, schedule."""
 
+from pathlib import Path
 import typing
 
 from pycodex.protocol import JSONDict, JSONValue
 from pycodex.tools.base_tool import ToolContext
 
-from . import AgyBaseTool, AgyToolError, AgyToolRegistry, format_sync_tool_header
+from . import AgyBaseTool, AgyToolError, AgyToolRegistry
 
 if typing.TYPE_CHECKING:
     from ..task_manager import AgyTaskManager
@@ -19,12 +20,13 @@ class RunCommandTool(AgyBaseTool):
         declaration: "JSONDict",
         registry: "AgyToolRegistry",
         task_manager: "AgyTaskManager",
+        command_cwd_getter: "typing.Optional[typing.Callable[[], Path]]" = None,
     ) -> "None":
         super().__init__(declaration, registry)
         self._task_manager = task_manager
+        self._command_cwd_getter = command_cwd_getter
 
     async def run(self, context: "ToolContext", args: "JSONValue") -> "str":
-        created_at = self.now_local_iso()
         params = self.require_dict_args(args)
         command_line = params.get("CommandLine")
         tool_summary = params.get("toolSummary")
@@ -35,20 +37,29 @@ class RunCommandTool(AgyBaseTool):
             raise AgyToolError("toolSummary must be a non-empty string")
         if isinstance(wait_ms, bool) or not isinstance(wait_ms, int):
             raise AgyToolError("WaitMsBeforeAsync must be an integer")
+        notif_timeout = params.get("NotificationTimeoutSeconds")
+        if notif_timeout is not None:
+            if isinstance(notif_timeout, bool) or not isinstance(notif_timeout, int):
+                raise AgyToolError("NotificationTimeoutSeconds must be an integer")
+            if notif_timeout <= 0:
+                notif_timeout = None
         is_daemon = bool(params.get("IsDaemon", False))
         step_idx = self.step_index_for_call(context)
+        effective_cwd = (
+            self._command_cwd_getter()
+            if self._command_cwd_getter is not None
+            else context.cwd
+        )
 
-        completed_sync, body = await self._task_manager.run_command(
+        _completed_sync, body = await self._task_manager.run_command(
             command_line=command_line,
             tool_summary=tool_summary,
             wait_ms=wait_ms,
             is_daemon=is_daemon,
-            cwd=context.cwd,
+            cwd=effective_cwd,
             step_index=step_idx,
+            notification_timeout_seconds=notif_timeout,
         )
-        if completed_sync:
-            completed_at = self.now_local_iso()
-            return f"{format_sync_tool_header(created_at, completed_at)}{body}"
         return body
 
 
@@ -65,7 +76,6 @@ class ManageTaskTool(AgyBaseTool):
         self._task_manager = task_manager
 
     async def run(self, context: "ToolContext", args: "JSONValue") -> "str":
-        created_at = self.now_local_iso()
         params = self.require_dict_args(args)
         action = params.get("Action")
         if action not in ("list", "kill", "status", "send_input"):
@@ -73,30 +83,24 @@ class ManageTaskTool(AgyBaseTool):
 
         try:
             if action == "list":
-                body = self._task_manager.list_tasks()
-                completed_at = self.now_local_iso()
-                return f"{format_sync_tool_header(created_at, completed_at)}{body}"
+                return self._task_manager.list_tasks()
 
             task_id = params.get("TaskId")
             if not isinstance(task_id, str) or not task_id.strip():
-                raise AgyToolError(f"TaskId is required for Action={action!r}")
+                raise AgyToolError(
+                    'TaskId is required for this action; run the "list" action to get the ids of the running tasks'
+                )
 
             if action == "status":
-                body = self._task_manager.status(task_id)
-                completed_at = self.now_local_iso()
-                return f"{format_sync_tool_header(created_at, completed_at)}{body}"
+                return self._task_manager.status(task_id)
 
             if action == "send_input":
                 input_data = params.get("Input")
-                if not isinstance(input_data, str):
-                    raise AgyToolError("Input is required for Action='send_input'")
-                body = self._task_manager.send_input(task_id, input_data)
-                completed_at = self.now_local_iso()
-                return f"{format_sync_tool_header(created_at, completed_at)}{body}"
+                if input_data is not None and not isinstance(input_data, str):
+                    raise AgyToolError('Input is required for the "send_input" action')
+                return self._task_manager.send_input(task_id, input_data)
 
-            summary = self._task_manager.kill(task_id)
-            completed_at = self.now_local_iso()
-            return f"{format_sync_tool_header(created_at, completed_at)}{summary}"
+            return self._task_manager.kill(task_id)
         except ValueError as exc:
             raise AgyToolError(str(exc)) from exc
 

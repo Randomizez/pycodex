@@ -199,9 +199,14 @@ def test_models_efforts_and_subagent_tiers() -> "None":
 
     assert resolve_subagent_model(None, "gemini-4-neon-xhigh") == "gemini-4-neon-xhigh"
     assert resolve_subagent_model("inherit", "gemini-3.1-pro-low") == "gemini-3.1-pro-low"
-    assert resolve_subagent_model("flash_lite", "gemini-4-carbon-high") == "gemini-3.6-flash-low"
-    assert resolve_subagent_model("flash", "gemini-4-carbon-high") == "gemini-3.8-flash-high"
-    assert resolve_subagent_model("pro", "gemini-3.6-flash-low") == "gemini-4-carbon-high"
+    assert resolve_subagent_model("flash_lite", "gemini-4-carbon-high") == "gemini-3.1-flash-lite"
+    assert resolve_subagent_model("flash", "gemini-4-carbon-high") == "gemini-3.8-flash-medium"
+    assert resolve_subagent_model("pro", "gemini-3.6-flash-low") == "gemini-4-argon-high"
+    lite_spec = resolve_agy_model("gemini-3.1-flash-lite")
+    assert lite_spec.generation_config() == {
+        "maxOutputTokens": 65536,
+        "thinkingConfig": {"includeThoughts": True, "thinkingBudget": -1},
+    }
     with pytest.raises(ValueError, match="unsupported subagent Model tier"):
         resolve_subagent_model("ultra", "gemini-4-carbon-high")
 
@@ -261,8 +266,9 @@ async def test_file_tools_and_placeholders(tmp_path: "Path", monkeypatch: "pytes
         conv_id = session.root_node.conversation_id
         official_order, _ = load_official_declarations()
         assert "ask_question" in official_order
+        assert "update_steps" in official_order
         assert [s.name for s in reg.model_visible_specs()] == list(official_order)
-        assert len(official_order) == 14
+        assert len(official_order) == 15
 
         async def _exec(name: "str", args: "typing.Dict[str, object]", cid: "str") -> "typing.Tuple[bool, str]":
             res = await reg.execute(
@@ -299,7 +305,7 @@ async def test_file_tools_and_placeholders(tmp_path: "Path", monkeypatch: "pytes
             {"Path": str(target), "Content": "x", "Overwrite": True, "Append": True},
             "w_both",
         )
-        assert err and "cannot set both" in out
+        assert err and "Overwrite and Append cannot both be true" in out
 
         err, _ = await _exec(
             "write_file",
@@ -339,7 +345,97 @@ async def test_file_tools_and_placeholders(tmp_path: "Path", monkeypatch: "pytes
             {"Path": str(target), "Target": "nonexistent", "Replacement": "z"},
             "e_miss",
         )
-        assert err and "target string not found" in out
+        assert err and "target content not found in the file" in out
+
+        # edit_file: multi-edit Edits (atomic multi-spot, mutual exclusion, overlap & missing errors)
+        multi_file = ws / "multi_edit.txt"
+        multi_file.write_text("alpha\nbeta\ngamma\ndelta\n", encoding="utf-8")
+        err, out = await _exec(
+            "edit_file",
+            {
+                "Path": str(multi_file),
+                "Target": "alpha",
+                "Replacement": "A",
+                "Edits": [{"Target": "beta", "Replacement": "B"}],
+            },
+            "e_both_modes",
+        )
+        assert err and "set either Edits or Target and Replacement, not both" in out
+
+        err, out = await _exec(
+            "edit_file",
+            {
+                "Path": str(multi_file),
+                "Edits": [
+                    {"Target": "beta\ngamma", "Replacement": "BG"},
+                    {"Target": "gamma\ndelta", "Replacement": "GD"},
+                ],
+            },
+            "e_overlap",
+        )
+        assert err and "- edits 1 and 2 overlap at line 3; combine them into one edit" in out
+        assert multi_file.read_text(encoding="utf-8") == "alpha\nbeta\ngamma\ndelta\n"
+
+        err, out = await _exec(
+            "edit_file",
+            {
+                "Path": str(multi_file),
+                "Edits": [
+                    {"Target": "alpha", "Replacement": "ALPHA"},
+                    {"Target": "missing_tok", "Replacement": "X"},
+                ],
+            },
+            "e_partial_fail",
+        )
+        assert err and "no edits were applied" in out and "- edit 2:" in out
+        assert multi_file.read_text(encoding="utf-8") == "alpha\nbeta\ngamma\ndelta\n"
+
+        err, out = await _exec(
+            "edit_file",
+            {
+                "Path": str(multi_file),
+                "Edits": [
+                    {"Target": "alpha", "Replacement": "ALPHA"},
+                    {"Target": "delta", "Replacement": "DELTA\nEPSILON"},
+                ],
+            },
+            "e_multi_ok",
+        )
+        assert not err
+        assert out == f"Applied 2 edits (2 replacements) in {multi_file} (+3/-2 lines)."
+        assert multi_file.read_text(encoding="utf-8") == "ALPHA\nbeta\ngamma\nDELTA\nEPSILON\n"
+
+        # update_steps: valid checklist & validation errors
+        err, out = await _exec(
+            "update_steps",
+            {
+                "steps": [
+                    {"title": "Inspect wire format", "status": "done"},
+                    {"title": "Implement tool updates", "status": "in_progress"},
+                    {"title": "Run parity suite", "status": "pending"},
+                ]
+            },
+            "u_ok",
+        )
+        assert not err and out == "OK"
+        assert len(reg.steps) == 3 and reg.steps[1]["status"] == "in_progress"
+
+        err, out = await _exec("update_steps", {"steps": []}, "u_empty")
+        assert err and "steps must not be empty" in out
+
+        err, out = await _exec(
+            "update_steps",
+            {"steps": [{"title": f"s{i}", "status": "pending"} for i in range(13)]},
+            "u_13",
+        )
+        assert err and out.startswith("Encountered error in tool validation: invalid arguments:\n- at '/steps': maxItems: got 13, want 12")
+
+        err, out = await _exec(
+            "update_steps",
+            {"steps": [{"title": "   ", "status": "pending"}]},
+            "u_blank_title",
+        )
+        assert err and out == "Encountered error in tool execution: step 1 has an empty title"
 
         # read_file: StartLine/EndLine, ByteOffset, directory error, >800 lines, >46KB single line
         err, out = await _exec(
@@ -356,10 +452,13 @@ async def test_file_tools_and_placeholders(tmp_path: "Path", monkeypatch: "pytes
             "r_byte",
         )
         assert not err
-        assert "(byte offset 3)\nb!\nc!" in out
+        assert (
+            out
+            == "Partial read (lines 1-3 of 5). Showing bytes 3-17 of 17 in this line range.\na!\n2: b!\n3: c!"
+        )
 
         err, out = await _exec("read_file", {"Path": str(ws)}, "r_dir")
-        assert err and "is a directory" in out
+        assert err and "path is a directory, not a file" in out
 
         big_lines = ws / "many.txt"
         big_lines.write_text("".join(f"line-{i}\n" for i in range(1, 951)), encoding="utf-8")
@@ -369,7 +468,12 @@ async def test_file_tools_and_placeholders(tmp_path: "Path", monkeypatch: "pytes
         huge_single = ws / "huge.txt"
         huge_single.write_text("X" * 60000, encoding="utf-8")
         err, out = await _exec("read_file", {"Path": str(huge_single)}, "r_huge")
-        assert not err and "Showing lines 1-1 of 1\n1: " in out
+        assert (
+            not err
+            and "Partial read (lines 1-1 of 1). Showing bytes 0-46080 of 60003 in this line range, truncated at the 46080-byte limit."
+            in out
+        )
+        assert "ByteOffset=46080.\n1: " in out
         assert len(out.encode("utf-8")) < 47000
     finally:
         await session.close()
@@ -462,6 +566,16 @@ async def test_command_schedule_and_subagent_lifecycle(
                 "mt_kill",
             )
             assert not err and f'Task "{bg_task_id}" cancelled.' in kill_out
+            err, kill_again = await _exec(
+                "manage_task",
+                {"Action": "kill", "TaskId": bg_task_id},
+                "mt_kill_again",
+            )
+            assert (
+                not err
+                and kill_again
+                == f'Task "{bg_task_id}" is not running (status: CANCELED); nothing to kill.'
+            )
             assert env.background_work_count(False) == 0
             assert env.background_work_snapshot() == []
 
@@ -524,7 +638,7 @@ async def test_command_schedule_and_subagent_lifecycle(
             assert "log_path" not in env.background_work_snapshot()[0]
             session.root_node.deliver_system_message("peer ping", sender="peer-1", wake_if_idle=False)
             timer = session.root_node.task_manager._tasks[cond_tid]
-            assert timer.status == "CANCELLED"
+            assert timer.status == "DONE"
             assert not timer.log_path.with_suffix(".schedule.json").exists()
             assert env.background_work_count(True) == 0
             assert env.background_work_snapshot() == []
@@ -570,7 +684,7 @@ async def test_command_schedule_and_subagent_lifecycle(
                 {"Name": "research", "Description": "d", "SystemPrompt": "s"},
                 "def_bad",
             )
-            assert err and "cannot redefine built-in subagent type" in builtin_err
+            assert err and 'agent "research" is a reserved or built-in name' in builtin_err
 
             err, def_out = await _exec(
                 "define_subagent",
@@ -776,8 +890,9 @@ async def test_search_web_grounding_and_fallback(
                 _make_tool_context(tmp_path, cid, "sw1"),
             )
             assert not r1.is_error
-            assert "Python 3.13 released." in str(r1.output)
-            assert "- [Python Docs](https://docs.python.org/3/)" in str(r1.output)
+            assert 'The search for "python release" returned the following summary:\nPython 3.13 released.' in str(r1.output)
+            assert "[1] [Python Docs](https://docs.python.org/3/)" in str(r1.output)
+            assert "Note: Source URLs are HTTP redirects" in str(r1.output)
 
             r2 = await reg.execute(
                 ToolCall(call_id="sw2", name="search_web", arguments={"query": "fallback test"}),
@@ -926,31 +1041,33 @@ def test_compaction_thresholds_formatting_and_repl(
     carbon = resolve_agy_model("gemini-4-carbon-high")
     assert carbon.compaction_generation_config()["maxOutputTokens"] == 32768
     assert carbon.resolve_auto_compact_threshold() == 512000
-    assert carbon.resolve_auto_compact_threshold("50%") == 512000
-    assert carbon.resolve_auto_compact_threshold("80%") == 819200
+    assert carbon.resolve_auto_compact_threshold("50%") == 524288
+    assert carbon.resolve_auto_compact_threshold("80%") == 838860
+    assert carbon.resolve_auto_compact_threshold("10%") == 104857
     assert carbon.resolve_auto_compact_threshold("12345") == 12345
-
-    flash38 = resolve_agy_model("gemini-3.8-flash-medium")
-    assert flash38.compaction_generation_config()["maxOutputTokens"] == 32768
-    assert flash38.resolve_auto_compact_threshold() == 256000
+    assert carbon.resolve_auto_compact_threshold("800K") == 800000
+    assert carbon.resolve_auto_compact_threshold("0.5M") == 500000
+    assert carbon.resolve_auto_compact_threshold("1.5k") == 1500
 
     for slug_16k in (
+        "gemini-4-argon-high",
         "gemini-4-hydrogen-high",
+        "gemini-3.8-flash-medium",
         "gemini-3.7-flash-low",
         "gemini-3.6-flash-low",
         "gemini-3.1-pro-low",
     ):
         spec_16k = resolve_agy_model(slug_16k)
         assert spec_16k.compaction_generation_config()["maxOutputTokens"] == 16384
-        assert spec_16k.resolve_auto_compact_threshold() == 256000
-        assert spec_16k.resolve_auto_compact_threshold("50%") == 256000
+        assert spec_16k.resolve_auto_compact_threshold() == 512000
+        assert spec_16k.resolve_auto_compact_threshold("50%") == 524288
 
     custom = resolve_agy_model("custom-exp-model")
     assert custom.compaction_generation_config()["maxOutputTokens"] == 32768
     assert custom.resolve_auto_compact_threshold() is None
     assert custom.resolve_auto_compact_threshold("50%") == 500000
 
-    for bad_override in ("0", "0%", "101%", "-5", "abc", "50.5%"):
+    for bad_override in ("0", "0%", "101%", "-5", "abc", "50.5%", "0K", "-2M", "1.2345K"):
         with pytest.raises(ValueError, match="invalid AGY_CLI_AUTO_COMPACT_OVERRIDE"):
             carbon.resolve_auto_compact_threshold(bad_override)
 
@@ -984,7 +1101,8 @@ def test_compaction_thresholds_formatting_and_repl(
     assert "# Subagents (2 total)\n" in wire_sum
     assert "communicate with them.\n\n{\n" in wire_sum
     assert wire_sum.index("00001111-") < wire_sum.index("ffff0000-")
-    assert '"typeName": "research"' in wire_sum
+    assert '"typeName":  "research"' in wire_sum
+    assert '"running":  false' in wire_sum
 
     sub_ckpt = format_checkpoint_transcript_text(
         summary_text="<summary>sub</summary>",
@@ -2295,3 +2413,151 @@ async def test_claude_opus_models_wire_and_background_task(
         httpd.shutdown()
         httpd.server_close()
         th.join(timeout=5.0)
+
+
+def test_resume_cli_aliases_override_fallback_and_daemon_notification(
+    tmp_path: "Path",
+    monkeypatch: "pytest.MonkeyPatch",
+) -> "None":
+    monkeypatch.setenv("PYAGY_UNIT_API_KEY", "dummy")
+    # Invalid AGY_CLI_AUTO_COMPACT_OVERRIDE in environment falls back to model default
+    monkeypatch.setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "bogus_not_a_number")
+
+    def _responder(
+        _path: "str", _body: "typing.Dict[str, object]"
+    ) -> "typing.Tuple[int, bytes, bool]":
+        return 200, _sse_bytes([{"text": "Resume OK.", "thoughtSignature": "c2ln"}]), False
+
+    with _LocalGeminiResponder(_responder) as srv:
+        cfg = _write_codex_gemini_config(tmp_path, srv.base_url, stream_max_retries=0)
+        app_data = tmp_path / "resume_appdata"
+
+        # Missing conversation ID returns non-zero exit code 1 with exact error text
+        miss_out = io.StringIO()
+        miss_err = io.StringIO()
+        rc_miss = pyagy_main(
+            [
+                "--config",
+                str(cfg),
+                "--app-data-dir",
+                str(app_data),
+                "-c",
+                "-r",
+                "missing-conv-999",
+                "-p",
+                "hi",
+            ],
+            stdin=io.StringIO(""),
+            stdout=miss_out,
+            stderr=miss_err,
+            cwd=tmp_path,
+        )
+        assert rc_miss == 1
+        assert 'conversation "missing-conv-999" not found' in miss_err.getvalue()
+
+        # Seed two conversations, then verify `-c --resume <first_id>` resumes first_id (-r wins over -c)
+        j1_out = io.StringIO()
+        assert (
+            pyagy_main(
+                [
+                    "--config",
+                    str(cfg),
+                    "--app-data-dir",
+                    str(app_data),
+                    "--output-format",
+                    "json",
+                    "-p",
+                    "seed 1",
+                ],
+                stdin=io.StringIO(""),
+                stdout=j1_out,
+                stderr=io.StringIO(),
+                cwd=tmp_path,
+            )
+            == 0
+        )
+        conv1_id = json.loads(j1_out.getvalue())["conversation_id"]
+
+        j2_out = io.StringIO()
+        assert (
+            pyagy_main(
+                [
+                    "--config",
+                    str(cfg),
+                    "--app-data-dir",
+                    str(app_data),
+                    "--output-format",
+                    "json",
+                    "-p",
+                    "seed 2",
+                ],
+                stdin=io.StringIO(""),
+                stdout=j2_out,
+                stderr=io.StringIO(),
+                cwd=tmp_path,
+            )
+            == 0
+        )
+        conv2_id = json.loads(j2_out.getvalue())["conversation_id"]
+        assert conv1_id != conv2_id
+
+        j_res_out = io.StringIO()
+        assert (
+            pyagy_main(
+                [
+                    "--config",
+                    str(cfg),
+                    "--app-data-dir",
+                    str(app_data),
+                    "--output-format",
+                    "json",
+                    "-c",
+                    "--resume",
+                    conv1_id,
+                    "-p",
+                    "resumed turn",
+                ],
+                stdin=io.StringIO(""),
+                stdout=j_res_out,
+                stderr=io.StringIO(),
+                cwd=tmp_path,
+            )
+            == 0
+        )
+        assert json.loads(j_res_out.getvalue())["conversation_id"] == conv1_id
+
+        # Daemon run_command with NotificationTimeoutSeconds still emits notification
+        async def _check_daemon_notification() -> "None":
+            session = build_agy_session(config_path=cfg, cwd=tmp_path, app_data_dir=app_data)
+            try:
+                assert session.root_node.current_auto_compact_threshold() == 512000
+                await session.root_node.start()
+                notified = asyncio.Event()
+                session.root_node.add_event_listener(
+                    lambda ev: notified.set() if ev.kind == "turn_completed" else None
+                )
+                res = await session.root_node.tool_registry.execute(
+                    ToolCall(
+                        call_id="d_notif",
+                        name="run_command",
+                        arguments={
+                            "CommandLine": "sleep 10",
+                            "WaitMsBeforeAsync": 500,
+                            "IsDaemon": True,
+                            "NotificationTimeoutSeconds": 1,
+                            "toolSummary": "Daemon with timeout",
+                        },
+                    ),
+                    _make_tool_context(tmp_path, session.root_node.conversation_id, "d_notif"),
+                )
+                assert not res.is_error
+                await asyncio.wait_for(notified.wait(), timeout=5.0)
+                assert any(
+                    "Background command is still running after 1s: sleep 10" in it.text
+                    for it in session.root_node.agent.history
+                    if isinstance(it, UserMessage)
+                )
+            finally:
+                await session.close()
+
+        asyncio.run(_check_daemon_notification())

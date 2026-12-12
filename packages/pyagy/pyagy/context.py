@@ -120,12 +120,25 @@ SERVER_RESTART_NOTICE_CONTENT = (
 
 
 @dataclass(frozen=True)
+class RunningBackgroundTaskSummary:
+    task_id: "str"
+    tool_name: "str"
+    tool_summary: "str"
+    description: "str"
+    start_time_utc: "str"
+    step_index: "int"
+    log_uri: "str"
+    is_daemon: "bool" = False
+
+
+@dataclass(frozen=True)
 class SpawnedSubagentSummary:
     type_name: "str"
     role: "str"
     conversation_id: "str"
     log_absolute_uri: "str"
     workspace_uris: "typing.Tuple[str, ...]"
+    running: "bool" = False
 
     def to_dict(self) -> "typing.Dict[str, object]":
         return {
@@ -150,6 +163,7 @@ class SpawnedSubagentSummary:
             conversation_id=str(data.get("conversation_id", "")),
             log_absolute_uri=str(data.get("log_absolute_uri", "")),
             workspace_uris=ws_tuple,
+            running=bool(data.get("running", False)),
         )
 
 
@@ -190,6 +204,33 @@ def normalize_agy_usage(
     }
 
 
+def format_running_tasks_section(
+    running_tasks: "typing.Sequence[RunningBackgroundTaskSummary]",
+) -> "str":
+    ordered = sorted(running_tasks, key=lambda item: item.step_index)
+    blocks: "typing.List[str]" = []
+    for task in ordered:
+        daemon_tail = ',\n  "isDaemon":  true\n' if task.is_daemon else "\n"
+        blocks.append(
+            "{\n"
+            f'  "taskId":  {json.dumps(task.task_id, ensure_ascii=False)},\n'
+            f'  "toolName":  {json.dumps(task.tool_name, ensure_ascii=False)},\n'
+            f'  "toolSummary":  {json.dumps(task.tool_summary, ensure_ascii=False)},\n'
+            f'  "description":  {json.dumps(task.description, ensure_ascii=False)},\n'
+            f'  "startTime":  {json.dumps(task.start_time_utc, ensure_ascii=False)},\n'
+            f'  "stepIndex":  {int(task.step_index)},\n'
+            f'  "logUri":  {json.dumps(task.log_uri, ensure_ascii=False)}'
+            f"{daemon_tail}"
+            "}"
+        )
+    return (
+        "# Running Background Tasks\n"
+        "The following background tasks were running at the time this checkpoint was created.\n"
+        "Use the manage_task tool to interact with them (e.g. to kill them or check their status).\n\n"
+        + "\n".join(blocks)
+    )
+
+
 def format_subagents_section(
     subagents: "typing.Sequence[SpawnedSubagentSummary]",
 ) -> "str":
@@ -203,22 +244,24 @@ def format_subagents_section(
             f"      {json.dumps(uri, ensure_ascii=False)}" for uri in sub.workspace_uris
         )
         ws_block = f"[\n{ws_lines}\n    ]" if ws_lines else "[]"
+        running_str = "true" if sub.running else "false"
         blocks.append(
             "{\n"
-            '  "spec": {\n'
-            f'    "typeName": {json.dumps(sub.type_name, ensure_ascii=False)},\n'
-            f'    "role": {json.dumps(sub.role, ensure_ascii=False)}\n'
+            '  "spec":  {\n'
+            f'    "typeName":  {json.dumps(sub.type_name, ensure_ascii=False)},\n'
+            f'    "role":  {json.dumps(sub.role, ensure_ascii=False)}\n'
             "  },\n"
-            '  "result": {\n'
-            f'    "conversationId": {json.dumps(sub.conversation_id, ensure_ascii=False)},\n'
-            f'    "logAbsoluteUri": {json.dumps(sub.log_absolute_uri, ensure_ascii=False)},\n'
-            f'    "workspaceUris": {ws_block}\n'
-            "  }\n"
+            '  "result":  {\n'
+            f'    "conversationId":  {json.dumps(sub.conversation_id, ensure_ascii=False)},\n'
+            f'    "logAbsoluteUri":  {json.dumps(sub.log_absolute_uri, ensure_ascii=False)},\n'
+            f'    "workspaceUris":  {ws_block}\n'
+            "  },\n"
+            f'  "running":  {running_str}\n'
             "}"
         )
     return (
         f"# Subagents ({len(ordered)} total)\n"
-        "The following subagents were spawned during this conversation.\n"
+        'The following subagents were spawned during this conversation. "running" shows whether each subagent was still working when this checkpoint was created.\n'
         "View the conversation log to see the full conversation with the subagent "
         "and use send_message with the conversation_id to communicate with them.\n\n"
         + "\n".join(blocks)
@@ -231,6 +274,7 @@ def format_wire_context_summary(
     user_requests: "typing.Sequence[str]" = (),
     parent_messages: "typing.Sequence[str]" = (),
     subagents: "typing.Sequence[SpawnedSubagentSummary]" = (),
+    running_tasks: "typing.Sequence[RunningBackgroundTaskSummary]" = (),
     is_subagent: "bool" = False,
 ) -> "str":
     sections: "typing.List[str]" = [
@@ -257,6 +301,8 @@ def format_wire_context_summary(
             )
 
     sections.append(f"# Previous Session Summary:\n{summary_text.strip()}")
+    if running_tasks:
+        sections.append(format_running_tasks_section(running_tasks))
     if subagents:
         sections.append(format_subagents_section(subagents))
     sections.append(CONVERSATION_LOGS_SECTION)
@@ -268,6 +314,7 @@ def format_checkpoint_transcript_text(
     user_requests: "typing.Sequence[str]" = (),
     parent_messages: "typing.Sequence[str]" = (),
     subagents: "typing.Sequence[SpawnedSubagentSummary]" = (),
+    running_tasks: "typing.Sequence[RunningBackgroundTaskSummary]" = (),
     is_subagent: "bool" = False,
 ) -> "str":
     sections: "typing.List[str]" = [
@@ -299,6 +346,8 @@ def format_checkpoint_transcript_text(
     cleaned_summary = summary_text.strip()
     if cleaned_summary:
         sections.append(cleaned_summary)
+    if running_tasks:
+        sections.append(format_running_tasks_section(running_tasks))
     if subagents:
         sections.append(format_subagents_section(subagents))
     sections.append(CONVERSATION_LOGS_SECTION)
@@ -457,12 +506,16 @@ class AgyContextManager(ContextManager):
         )
 
     def resolve_auto_compact_token_limit(self) -> "typing.Optional[int]":
+        spec = self._resolve_model_spec()
         env_raw = os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE")
         if env_raw is not None and env_raw.strip():
-            return self._resolve_model_spec().resolve_auto_compact_threshold(env_raw)
+            try:
+                return spec.resolve_auto_compact_threshold(env_raw)
+            except ValueError:
+                pass
         if self.config.model_auto_compact_token_limit is not None:
             return self.config.model_auto_compact_token_limit
-        return self._resolve_model_spec().resolve_auto_compact_threshold()
+        return spec.auto_compact_threshold
 
     def resolve_model_max_context_window(self) -> "typing.Optional[int]":
         spec = self._resolve_model_spec()

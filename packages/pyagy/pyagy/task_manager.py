@@ -1,4 +1,4 @@
-"""Background command and schedule task manager matching agy 1.5.14."""
+"""Background command and schedule task manager matching agy 1.5.30."""
 
 import asyncio
 from dataclasses import asdict, dataclass
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import random
+import re
 import selectors
 import shutil
 import signal
@@ -25,7 +26,7 @@ else:
     pty = None  # type: ignore[assignment]
 
 from .context import format_utc_iso
-from .transcript import truncate_agy_tool_output
+from .transcript import _utf8_suffix_bytes, truncate_agy_tool_output
 
 if typing.TYPE_CHECKING:
     from .transcript import AgyTranscriptStore
@@ -262,29 +263,88 @@ def format_cron_summary(expr: "str") -> "str":
     return f"cron ({cleaned})"
 
 
+def _format_progress_ago_label(elapsed_seconds: "float") -> "str":
+    total_secs = max(0, int(elapsed_seconds))
+    hours, rem = divmod(total_secs, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{mins}m{secs}s"
+    if mins:
+        return f"{mins}m{secs}s"
+    return f"{secs}s"
+
+
+def format_command_duration_label(elapsed_seconds: "float") -> "str":
+    clamped = max(0.0, float(elapsed_seconds))
+    if clamped < 1.0:
+        ms = int(clamped * 10.0 + 0.5) * 100
+        if ms >= 1000:
+            return "1s"
+        if ms <= 0:
+            return "0s"
+        return f"{ms}ms"
+    total_secs = int(clamped + 0.5)
+    hours, rem = divmod(total_secs, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{mins}m{secs}s"
+    if mins:
+        return f"{mins}m{secs}s"
+    return f"{secs}s"
+
+
+TASK_LOG_PREVIEW_MAX_BYTES = 1024
+
+
+def format_task_log_preview(
+    text: "str",
+    max_bytes: "int" = TASK_LOG_PREVIEW_MAX_BYTES,
+) -> "str":
+    if not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    lines = text.splitlines(keepends=True)
+    kept: "typing.List[str]" = []
+    kept_bytes = 0
+    for line in reversed(lines):
+        lb = len(line.encode("utf-8"))
+        if kept_bytes + lb > max_bytes:
+            break
+        kept.append(line)
+        kept_bytes += lb
+    if kept:
+        kept.reverse()
+        dropped = len(lines) - len(kept)
+        return f"<truncated {dropped} lines>\n" + "".join(kept)
+    tail_str = _utf8_suffix_bytes(raw, max_bytes)
+    return f"<truncated {len(lines)} lines>\n{tail_str}"
+
+
 def format_background_task_started(
     task_id: "str",
     log_path: "Path",
     api_model: "str",
+    initial_output: "str" = "",
 ) -> "str":
     base = (
         f"Tool is running as a background task with task id: {task_id}\n"
         f"Task logs are available at: file://{log_path}"
     )
-    if api_model == "gemini-3.1-pro-preview" or "claude" in api_model.lower():
+    if initial_output:
+        preview = format_task_log_preview(initial_output)
+        base += f"\nLog output:\n{preview}"
+    base_api_model = api_model.partition(":")[0].lower()
+    if not base_api_model.startswith("gemini-4-carbon"):
         return base
-    action_guidance = (
-        "\nYOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS: A) either proceed to other "
-        "relevant work (if any) or, B) simply update the user with a short message "
-        "(that you have launched the command and will wait for it to finish) and end the turn.\n"
-        " DO NOTHING ELSE."
-    )
-    if api_model.startswith("gemini-3."):
-        return base + action_guidance
     return (
         base
-        + action_guidance
-        + "\n When updating the user, always respond in the language of the user "
+        + "\nYOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS: A) either proceed to other "
+        "relevant work (if any) or, B) simply update the user with a short message "
+        "(that you have launched the command and will wait for it to finish) and end the turn.\n"
+        " DO NOTHING ELSE.\n"
+        " When updating the user, always respond in the language of the user "
         "(defaulting to English). Never mix two or more languages in the same response."
     )
 
@@ -305,6 +365,7 @@ class _CommandProcessHandle:
         self._lock = threading.Lock()
         self._buffer = bytearray()
         self._output_seq = 0
+        self._last_progress_mono = monotonic()
         self._finished = False
         self._stdin_closed = False
         self._log_path: "typing.Optional[Path]" = None
@@ -315,6 +376,11 @@ class _CommandProcessHandle:
     def output_seq(self) -> "int":
         with self._lock:
             return self._output_seq
+
+    @property
+    def last_progress_mono(self) -> "float":
+        with self._lock:
+            return self._last_progress_mono
 
     def attach_log_file(self, log_path: "Path") -> "None":
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -330,6 +396,7 @@ class _CommandProcessHandle:
                 return
             self._buffer.extend(data)
             self._output_seq += 1
+            self._last_progress_mono = monotonic()
             if self._log_path is not None:
                 with self._log_path.open("ab") as fh:
                     fh.write(data)
@@ -448,8 +515,8 @@ class AgyTaskRecord:
     command_handle: "typing.Optional[_CommandProcessHandle]" = None
     async_task: "typing.Optional[asyncio.Task[None]]" = None
 
-    def to_list_item(self) -> "typing.Dict[str, str]":
-        return {
+    def to_list_item(self) -> "typing.Dict[str, object]":
+        item: "typing.Dict[str, object]" = {
             "taskId": self.task_id,
             "toolName": self.tool_name,
             "toolSummary": self.tool_summary,
@@ -457,6 +524,9 @@ class AgyTaskRecord:
             "startTime": self.start_time_utc,
             "logUri": f"file://{self.log_path}",
         }
+        if self.is_daemon:
+            item["isDaemon"] = True
+        return item
 
 
 @dataclass
@@ -593,7 +663,7 @@ class AgyTaskManager:
         had_tasks = bool(self._tasks)
         for rec in list(self._tasks.values()):
             if rec.status == "RUNNING":
-                rec.status = "CANCELLED"
+                rec.status = "DONE" if rec.tool_name == "schedule" else "CANCELED"
                 if rec.command_handle is not None:
                     rec.command_handle.terminate_group()
             if rec.async_task is not None and not rec.async_task.done():
@@ -810,12 +880,14 @@ class AgyTaskManager:
         is_daemon: "bool",
         cwd: "Path",
         step_index: "int",
+        notification_timeout_seconds: "typing.Optional[int]" = None,
     ) -> "typing.Tuple[bool, str]":
         """Run `command_line`. Returns `(completed_synchronously, formatted_body)`."""
         if self._closed:
             raise RuntimeError("task manager is closed")
         clamped_ms = max(500, min(10000, int(wait_ms)))
         loop = asyncio.get_running_loop()
+        started_mono = monotonic()
         handle = self._spawn_shell_process(command_line=command_line, cwd=cwd, loop=loop)
 
         try:
@@ -832,6 +904,7 @@ class AgyTaskManager:
         task_id = f"{self.conversation_id}/task-{step_index}"
         log_path = self.tasks_dir / f"task-{step_index}.log"
         handle.attach_log_file(log_path)
+        initial_output = handle.output_text()
         record = AgyTaskRecord(
             task_id=task_id,
             step_index=step_index,
@@ -847,12 +920,40 @@ class AgyTaskManager:
 
         async def _watch_completion() -> "None":
             try:
-                await handle.done_event.wait()
+                if (
+                    notification_timeout_seconds is not None
+                    and notification_timeout_seconds > 0
+                ):
+                    try:
+                        await asyncio.wait_for(
+                            handle.done_event.wait(),
+                            timeout=float(notification_timeout_seconds),
+                        )
+                    except asyncio.TimeoutError:
+                        if not self._closed and record.status == "RUNNING":
+                            still_running_msg = (
+                                f"Background command is still running after "
+                                f"{int(notification_timeout_seconds)}s: {command_line}"
+                            )
+                            self._notify_callback(
+                                still_running_msg,
+                                task_id,
+                                "MESSAGE_PRIORITY_HIGH",
+                                True,
+                                "System",
+                            )
+                        await handle.done_event.wait()
+                else:
+                    await handle.done_event.wait()
                 if self._closed or record.status != "RUNNING":
                     return
                 record.status = "DONE"
+                elapsed_label = format_command_duration_label(monotonic() - started_mono)
                 code = 0 if handle.exit_code is None else int(handle.exit_code)
-                raw_result_body = format_command_result_body(code, handle.output_text())
+                raw_result_body = (
+                    f"Duration: {elapsed_label}\n"
+                    f"{format_command_result_body(code, handle.output_text())}"
+                )
                 try:
                     result_body = truncate_agy_tool_output(
                         raw_result_body,
@@ -883,6 +984,7 @@ class AgyTaskManager:
             task_id=task_id,
             log_path=log_path,
             api_model=self._api_model_getter(),
+            initial_output=initial_output,
         )
 
     async def schedule(
@@ -896,11 +998,14 @@ class AgyTaskManager:
         max_iterations: "typing.Optional[int]" = None,
         timer_condition: "typing.Optional[str]" = None,
     ) -> "str":
-        has_duration = duration_seconds is not None
+        has_nonzero_duration = duration_seconds is not None and int(duration_seconds) != 0
+        has_positive_duration = duration_seconds is not None and int(duration_seconds) > 0
         has_cron = cron_expression is not None and bool(cron_expression.strip())
-        if has_duration == has_cron:
+        if has_nonzero_duration and has_cron:
+            raise ValueError("DurationSeconds and CronExpression are mutually exclusive")
+        if not has_positive_duration and not has_cron:
             raise ValueError(
-                "exactly one of DurationSeconds or CronExpression must be provided"
+                "exactly one of DurationSeconds (a positive integer) or CronExpression is required"
             )
         if self._closed:
             raise RuntimeError("task manager is closed")
@@ -909,19 +1014,16 @@ class AgyTaskManager:
         log_path = self.tasks_dir / f"task-{step_index}.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if has_duration:
+        if has_positive_duration:
             assert duration_seconds is not None
             if max_iterations is not None:
                 raise ValueError("MaxIterations cannot be used with DurationSeconds")
-            if int(duration_seconds) <= 0:
-                raise ValueError("DurationSeconds must be a positive integer")
             secs = int(duration_seconds)
             cond = (timer_condition or "never").strip() or "never"
             schedule = _Schedule(
                 step_index, prompt, format_utc_iso(self._now()), time() + secs,
                 duration_seconds=secs, timer_condition=cond,
             )
-            log_line = f"Scheduled one-shot timer for {secs}s (condition={cond})."
         else:
             assert cron_expression is not None
             if timer_condition is not None and timer_condition.strip():
@@ -935,9 +1037,8 @@ class AgyTaskManager:
                 cron_expression=cron_expression.strip(), exact_timing=exact_timing,
                 is_daemon=is_daemon, max_iterations=max_iterations,
             )
-            log_line = f"Scheduled cron {cron_expression!r} (max_iterations={max_iterations}, daemon={is_daemon})."
 
-        log_path.write_text(log_line + "\n", encoding="utf-8")
+        log_path.write_text("", encoding="utf-8")
         schedule.save(log_path.with_suffix(".schedule.json"))
         self._arm_schedule(schedule)
         self._signal_state_change()
@@ -1008,6 +1109,27 @@ class AgyTaskManager:
                 fh.write(f"{event} at {format_utc_iso(self._now())}: {schedule.prompt}\n")
             self._signal_state_change()
 
+    def running_task_summaries(self):
+        from .context import RunningBackgroundTaskSummary
+
+        running_records = sorted(
+            (rec for rec in self._tasks.values() if rec.status == "RUNNING"),
+            key=lambda r: r.step_index,
+        )
+        return [
+            RunningBackgroundTaskSummary(
+                task_id=rec.task_id,
+                tool_name=rec.tool_name,
+                tool_summary=rec.tool_summary,
+                description=rec.description,
+                start_time_utc=rec.start_time_utc,
+                step_index=rec.step_index,
+                log_uri=f"file://{rec.log_path}",
+                is_daemon=rec.is_daemon,
+            )
+            for rec in running_records
+        ]
+
     def list_tasks(self) -> "str":
         running_records = sorted(
             (rec for rec in self._tasks.values() if rec.status == "RUNNING"),
@@ -1016,54 +1138,95 @@ class AgyTaskManager:
         running = [rec.to_list_item() for rec in running_records]
         if not running:
             return "No background tasks are currently running."
-        encoded = json.dumps(running, ensure_ascii=False, separators=(",", ":"))
+        encoded = (
+            json.dumps(running, ensure_ascii=False, separators=(",", ":"))
+            .replace("&", "\\u0026")
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+        )
         return f"You have {len(running)} background task(s) currently running:\n{encoded}"
 
-    def status(self, task_id: "str") -> "str":
+    def _resolve_task_record(self, task_id: "str") -> "typing.Optional[AgyTaskRecord]":
+        match = re.fullmatch(r"([^/]+)/task-(\d+)", task_id)
+        if match is None:
+            raise ValueError(f'invalid task ID format: "{task_id}"')
+        conv_part = match.group(1)
+        step_part = int(match.group(2))
+        if conv_part != self.conversation_id:
+            raise ValueError(f'task "{task_id}" belongs to a different conversation')
         rec = self._tasks.get(task_id)
         if rec is None:
-            raise ValueError(f"task {task_id!r} not found")
-        tail = ""
-        if rec.command_handle is not None:
-            tail = rec.command_handle.output_text()[-4096:]
-        elif rec.log_path.is_file():
-            tail = rec.log_path.read_text(encoding="utf-8", errors="replace")[-4096:]
-        return (
+            total_steps = (
+                self.transcript_store.step_index
+                if self.transcript_store is not None
+                else 0
+            )
+            if step_part >= total_steps:
+                raise ValueError(
+                    f'task "{task_id}" refers to a non-existent step index {step_part} '
+                    f"(total steps: {total_steps})"
+                )
+            return None
+        return rec
+
+    def status(self, task_id: "str") -> "str":
+        rec = self._resolve_task_record(task_id)
+        if rec is None:
+            return f"Task: {task_id}\nStatus: DONE\n"
+        header = (
             f"Task: {task_id}\n"
             f"Status: {rec.status}\n"
             f"Log: file://{rec.log_path}\n"
-            f"{tail}"
         )
+        if rec.command_handle is not None:
+            raw_output = rec.command_handle.output_text()
+            if raw_output:
+                preview = format_task_log_preview(raw_output)
+                ago = _format_progress_ago_label(
+                    monotonic() - rec.command_handle.last_progress_mono
+                )
+                return f"{header}Log output:\n{preview}\nLast progress: {ago} ago\n"
+        return header
 
-    def send_input(self, task_id: "str", data: "str") -> "str":
-        rec = self._tasks.get(task_id)
+    def send_input(self, task_id: "str", data: "typing.Optional[str]") -> "str":
+        rec = self._resolve_task_record(task_id)
         if rec is None:
-            raise ValueError(f"task {task_id!r} not found")
+            raise ValueError(
+                f'cannot send_input task "{task_id}": task is not running (status: DONE)'
+            )
         if rec.status != "RUNNING":
-            raise ValueError(f"task {task_id!r} is not running (status={rec.status})")
-        if rec.command_handle is None:
-            raise ValueError(f"task {task_id!r} does not accept stdin")
-        rec.command_handle.write_input(data)
+            raise ValueError(
+                f'cannot send_input task "{task_id}": task is not running (status: {rec.status})'
+            )
+        if data is None or not isinstance(data, str):
+            raise ValueError('Input is required for the "send_input" action')
+        if rec.command_handle is not None:
+            rec.command_handle.write_input(data)
         return f'Input sent to task "{task_id}".'
 
     def kill(self, task_id: "str") -> "str":
-        rec = self._tasks.get(task_id)
+        rec = self._resolve_task_record(task_id)
         if rec is None:
-            raise ValueError(f"task {task_id!r} not found")
+            raise ValueError(
+                f'cannot kill task "{task_id}": task is not running (status: DONE)'
+            )
         was_running = rec.status == "RUNNING"
-        if was_running:
-            if rec.tool_name == "schedule":
-                try:
-                    rec.log_path.with_suffix(".schedule.json").unlink()
-                except FileNotFoundError:
-                    pass  # A timer created before schedule persistence has only a log.
-            rec.status = "CANCELLED"
-            if rec.command_handle is not None:
-                rec.command_handle.terminate_group()
-            if rec.async_task is not None and not rec.async_task.done():
-                rec.async_task.cancel()
-            self._signal_state_change()
-        if was_running and rec.tool_name == "run_command":
+        if not was_running:
+            return f'Task "{task_id}" is not running (status: {rec.status}); nothing to kill.'
+        if rec.tool_name == "schedule":
+            try:
+                rec.log_path.with_suffix(".schedule.json").unlink()
+            except FileNotFoundError:
+                pass  # A timer created before schedule persistence has only a log.
+            rec.status = "DONE"
+        else:
+            rec.status = "CANCELED"
+        if rec.command_handle is not None:
+            rec.command_handle.terminate_group()
+        if rec.async_task is not None and not rec.async_task.done():
+            rec.async_task.cancel()
+        self._signal_state_change()
+        if rec.tool_name == "run_command":
             cancel_content = (
                 f'Task id "{task_id}" was canceled with result:\n'
                 "Tool execution was canceled\n"
@@ -1084,7 +1247,7 @@ class AgyTaskManager:
         pending_tasks: "typing.List[asyncio.Task[None]]" = []
         for rec in self._tasks.values():
             if rec.status == "RUNNING":
-                rec.status = "CANCELLED"
+                rec.status = "DONE" if rec.tool_name == "schedule" else "CANCELED"
                 had_running = True
                 if rec.command_handle is not None:
                     rec.command_handle.terminate_group()

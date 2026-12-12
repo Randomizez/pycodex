@@ -314,14 +314,13 @@ def build_agy_gemini_request(
                 combined_text = "".join(text_chunks)
                 if fc_parts:
                     merged_fc_sig = bytes(thought_sig_bytes) + bytes(text_sig_bytes)
-                    if combined_thought and len(thought_sig_bytes) > 0:
+                    if combined_thought and len(merged_fc_sig) > 0:
                         parts.append({"text": combined_thought, "thought": True})
                     if combined_text:
                         txt_entry: "typing.Dict[str, object]" = {"text": combined_text}
-                        sig_for_txt = merged_fc_sig if is_claude else bytes(text_sig_bytes)
-                        if sig_for_txt:
+                        if merged_fc_sig:
                             txt_entry["thoughtSignature"] = base64.b64encode(
-                                sig_for_txt
+                                merged_fc_sig
                             ).decode("ascii")
                         parts.append(txt_entry)
                     elif merged_fc_sig and "thoughtSignature" not in fc_parts[0]:
@@ -330,16 +329,14 @@ def build_agy_gemini_request(
                         fc_parts[0]["thoughtSignature"] = base64.b64encode(
                             merged_fc_sig
                         ).decode("ascii")
-                    has_any_sig = len(merged_fc_sig) > 0 or any(
-                        "thoughtSignature" in fp for fp in fc_parts
-                    )
-                    if not has_any_sig and not is_claude:
+                    has_fc_sig = any("thoughtSignature" in fp for fp in fc_parts)
+                    if not has_fc_sig and not is_claude:
                         fc_parts[0]["thoughtSignature"] = SKIP_THOUGHT_SIGNATURE_VALIDATOR
                     parts.extend(fc_parts)
                 else:
-                    if combined_thought and (not is_claude or len(thought_sig_bytes) > 0):
-                        parts.append({"text": combined_thought, "thought": True})
                     merged_sig = bytes(thought_sig_bytes) + bytes(text_sig_bytes)
+                    if combined_thought and (not is_claude or len(merged_sig) > 0):
+                        parts.append({"text": combined_thought, "thought": True})
                     if combined_text or merged_sig:
                         txt_entry = {}
                         if combined_text:
@@ -473,7 +470,7 @@ def build_agy_gemini_request(
 
 
 class AgyOutcommingTransport(OutcommingTransport):
-    """Gemini SSE transport reproducing exact agy 1.5.13 headers, URL and body."""
+    """Gemini SSE transport reproducing exact agy 1.5.30 headers, URL and body."""
 
     def _build_agy_stream_headers(
         self, gzip_request: "bool" = False

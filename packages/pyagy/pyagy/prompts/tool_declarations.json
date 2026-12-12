@@ -30,7 +30,7 @@
     }
   },
   {
-    "description": "Execute a command in the workspace. Operating System: linux. Shell: bash. Each command runs in a new session (working directory changes and environment variables do not persist across calls). Commands that do not finish within the specified wait time continue running in the background as tasks; the system will notify you when they finish, so do not poll their status or set timers to check on them.",
+    "description": "Execute a command in the workspace. Operating System: linux. Shell: bash. Each command runs in a new session (working directory changes and environment variables do not persist across calls). Commands that do not finish within the specified wait time continue running in the background as tasks; the system will notify you when they finish, so do not poll their status or set timers to check on them. Instead, set NotificationTimeoutSeconds to be notified if a command is still running after that long.",
     "name": "run_command",
     "parametersJsonSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -43,6 +43,10 @@
         "IsDaemon": {
           "description": "Set to true for long-running support processes that are meant to keep running in the background indefinitely and are not expected to finish on their own (e.g., dev servers, file watchers, tunnels). Leave false (the default) for normal commands that are expected to terminate.",
           "type": "boolean"
+        },
+        "NotificationTimeoutSeconds": {
+          "description": "Optional. If the command runs for longer than this duration (in seconds) after the wait time (WaitMsBeforeAsync), the system will notify you that it is still running. Use this instead of setting a manual timer for checking status of commands. Highly recommended if the command is expected to terminate at all. Do not set this for daemon commands, which are expected to run indefinitely.",
+          "type": "integer"
         },
         "WaitMsBeforeAsync": {
           "description": "Milliseconds to wait for the command to finish before backgrounding it (500 to 10000). Set to a larger value (e.g. 5000-10000) for commands expected to finish synchronously; set to 500 for commands intended to run in the background.",
@@ -94,7 +98,51 @@
     }
   },
   {
-    "description": "Send a message to another agent, such as a subagent or a peer. Not a channel to the user.",
+    "description": "Shows the user a live checklist of the steps you are carrying out.\n\nWhen to use:\n- Call it once you have committed to an ordered list of 3 to 12 distinct steps for the current request, whatever their source: an approved plan, a list the user gave you, a skill's procedure, or steps you worked out yourself.\n- Skip it for requests that take 1-2 steps, pure questions, and open-ended exploration where you cannot name the steps yet. Never invent steps just to fill the list.\n\nHow to use:\n- Always send the full list. Each call replaces the previous one, so to re-plan, send the new list. Keep steps in the order you do them: when you split or add a step, put it where it happens, not at the end.\n- Mark the step you are working on \"in_progress\"; the rest are \"pending\", \"done\", \"skipped\" or \"failed\". When you work on several steps at once (for example, parallel subagents), mark each of them \"in_progress\".\n- Call it in parallel with the first tool call of a step, so it adds no extra turn: once at the start (first step in_progress), then each time you move on (mark the finished step done and the next one in_progress in the same call).\n- When the last step is finished, call it once more with every step done before writing your final reply.\n- Each time you mark a step done, tell the user in one or two sentences what you did and what comes next, in your message alongside that call.\n\nTitles:\n- Short and imperative (2-6 words), in plain words the user would use, e.g. \"Merge branch into main\".\n- No numbers, IDs or labels from your plan (\"0.1\", \"Step 2:\", \"P0\"), and no code identifiers unless the user named them.\n- Aim for 3 to 8 steps; group small tasks into one step rather than listing each.",
+    "name": "update_steps",
+    "parametersJsonSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "steps": {
+          "description": "The full ordered list of steps (at most 12). Replaces any previous list.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "description": "Current status of the step.",
+                "enum": [
+                  "pending",
+                  "in_progress",
+                  "done",
+                  "skipped",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              "title": {
+                "description": "Short imperative title of the step (2-6 words), e.g. 'Merge branch into main'.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "status"
+            ],
+            "type": "object"
+          },
+          "maxItems": 12,
+          "type": "array"
+        }
+      },
+      "required": [
+        "steps"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Send a message to another agent (parent, subagent, or peer). Not a channel to the user.",
     "name": "send_message",
     "parametersJsonSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -161,7 +209,7 @@
     }
   },
   {
-    "description": "Launch a subagent. It runs in the background with its own prompt and sends you a message when it completes or needs guidance; there is no need to poll.\n\nGuidelines:\n* The subagent is identified by the conversationId returned; message it with the send_message tool.\n* Multiple subagents may share a type name; each still gets a unique conversationId.\n* If a task continues an existing subagent's work, message that subagent instead of launching a new one.",
+    "description": "Launch a subagent in the background; it sends you a message when done or blocked, so do not poll.\n\nGuidelines:\n* Message a subagent via send_message using its returned conversationId (multiple subagents may share a TypeName; each gets a unique conversationId).\n* If a task continues an existing subagent's work, message that subagent instead of launching a new one.",
     "name": "invoke_subagent",
     "parametersJsonSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -178,11 +226,11 @@
           "type": "string"
         },
         "Prompt": {
-          "description": "A clear, actionable task description for the subagent. Be specific about what the subagent should do and what information it should return.",
+          "description": "Clear task description for the subagent, including what to return.",
           "type": "string"
         },
         "Role": {
-          "description": "A 2-5 word description of the subagent's role. Should read similar to a job title, e.g. 'Codebase Researcher', 'Database Debugger', etc. Should also be detailed enough to distinguish between different subagents who might share similar purposes.",
+          "description": "A distinct 2-5 word job-title role (e.g., 'Codebase Researcher', 'Database Debugger') that differentiates sibling subagents.",
           "type": "string"
         },
         "TypeName": {
@@ -190,7 +238,7 @@
           "type": "string"
         },
         "Workspace": {
-          "description": "Workspace mode for the subagent. 'inherit' (default) uses the same workspace as the parent. 'branch' creates a new isolated workspace branched or cloned from the parent. 'share' creates a new workspace sharing the parent's underlying repository directory (similar to a git worktree or Mercurial 'hg share'), allowing independent branching without duplicating storage. If omitted, defaults to 'inherit'.",
+          "description": "Workspace mode (default 'inherit'). 'inherit' uses the parent's workspace. 'branch' creates an isolated workspace branched or cloned from the parent. 'share' creates an isolated workspace sharing the parent's repo storage (where supported).",
           "type": "string"
         }
       },
@@ -246,7 +294,7 @@
     }
   },
   {
-    "description": "Manage the direct subagents of this conversation. 'list' reports each one's conversationId (the id used to kill or message it) and live state. Killing a subagent also kills its descendants and deletes their branched workspaces; logs and artifacts are preserved.",
+    "description": "Manage direct subagents ('list' reports each one's conversationId and live state). Killing a subagent also kills its descendants and deletes their shared/branched workspaces (integrate edits first); logs and artifacts are preserved.",
     "name": "manage_subagents",
     "parametersJsonSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -332,7 +380,7 @@
     }
   },
   {
-    "description": "Use this tool to edit an existing file. Follow these rules:\n1. Use this tool for a single contiguous block of edits. To edit multiple non-adjacent regions, make separate calls.\n2. Target must exactly match existing file text, including whitespace. Replacement must be a complete drop-in replacement for the Target.\n3. If Target appears multiple times in the file, every occurrence is replaced.",
+    "description": "Use this tool to edit an existing file. Follow these rules:\n1. For one change, set Target and Replacement. To change several separate places in the same file, set Edits to a list of {Target, Replacement} pairs instead and make them all in one call.\n2. Target must exactly match existing file text, including whitespace. Replacement must be a complete drop-in replacement for the Target. No line numbers are needed.\n3. If a Target appears multiple times in the file, every occurrence is replaced. To change only one, include enough surrounding lines to make the Target unique.\n4. Every Target in Edits is located in the file as it is before the call, so edits must not overlap or build on each other; to change neighboring text, put it in one edit. If any edit fails, no edits are applied and every failing edit is reported.",
     "name": "edit_file",
     "parametersJsonSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -362,25 +410,45 @@
           ],
           "type": "object"
         },
+        "Edits": {
+          "description": "Several edits to make in this file in one call, instead of Target and Replacement. Every Target is located in the file as it is before this call, so edits must not overlap. If any edit fails, none are applied and every failing edit is reported.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "Replacement": {
+                "description": "The content to replace this Target with. Use an empty string to delete it.",
+                "type": "string"
+              },
+              "Target": {
+                "description": "The exact string to be replaced, including whitespace. Every occurrence in the file is replaced.",
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "Target",
+              "Replacement"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
         "Path": {
           "description": "The absolute path of the file to modify.",
           "minLength": 1,
           "type": "string"
         },
         "Replacement": {
-          "description": "The content to replace the target with. Leave empty to delete the target.",
+          "description": "The content to replace the Target with. Use an empty string to delete the Target. Required unless Edits is set.",
           "type": "string"
         },
         "Target": {
-          "description": "The exact string to be replaced. This must be the exact character-sequence to be replaced, including whitespace. Be very careful to include any leading whitespace otherwise this will not work at all. If the string appears multiple times in the file, every occurrence is replaced.",
-          "minLength": 1,
+          "description": "The exact string to be replaced, including whitespace. If it appears multiple times in the file, every occurrence is replaced. Required unless Edits is set.",
           "type": "string"
         }
       },
       "required": [
-        "Path",
-        "Target",
-        "Replacement"
+        "Path"
       ],
       "type": "object"
     }

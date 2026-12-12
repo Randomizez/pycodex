@@ -1,6 +1,7 @@
-"""Antigravity (agy 1.5.13) model catalog and generationConfig resolution."""
+"""Antigravity (agy 1.5.30) model catalog and generationConfig resolution."""
 
 from dataclasses import dataclass
+from decimal import Decimal
 import os
 import re
 from types import MappingProxyType
@@ -8,8 +9,9 @@ import typing
 
 
 AGY_USER_AGENT = (
-    "google-genai-sdk/1.79.1 gl-go/go1.28-20261102-RC01 "
-    "cl/1012564305 +298f53e483 X:fieldtrack,boringcrypto,nogolistexportnewformat"
+    "google-genai-sdk/1.82.0 gl-go/go1.28-20261207-RC00 "
+    "cl/1038649476 +747bcf6f41 "
+    "X:fieldtrack,boringcrypto,nogolistexportnewformat,noruntimecgopurego"
 )
 
 _LEVEL_DISPLAY = MappingProxyType(
@@ -35,17 +37,18 @@ _EFFORT_NORMALIZATION = MappingProxyType(
 
 _KNOWN_BASES = MappingProxyType(
     {
-        "gemini-4-neon": ("gemini-4-neon", "Gemini 4 Neon", 65536, "level", 32768, 512000),
-        "gemini-4-carbon": ("gemini-4-carbon", "Gemini 4 Carbon", 65536, "level", 32768, 512000),
-        "gemini-4-hydrogen": ("gemini-4-hydrogen", "Gemini 4 Hydrogen", 65536, "level", 16384, 256000),
-        "gemini-4-argon": ("gemini-4-argon", "Gemini 4 Argon", 65536, "level", 32768, 512000),
-        "gemini-3.8-flash": ("gemini-3.8-flash", "Gemini 3.8 Flash", 65536, "level", 32768, 256000),
-        "gemini-3.7-flash": ("gemini-3.7-flash", "Gemini 3.7 Flash", 65536, "level", 16384, 256000),
-        "gemini-3.6-flash": ("gemini-3.6-flash", "Gemini 3.6 Flash", 65536, "level", 16384, 256000),
-        "gemini-3.1-pro": ("gemini-3.1-pro-preview", "Gemini 3.1 Pro", 65535, "budget", 16384, 256000),
-        "gemini-3.1-pro-preview": ("gemini-3.1-pro-preview", "Gemini 3.1 Pro", 65535, "budget", 16384, 256000),
-        "claude-opus-5-5": ("claude-opus-5-5", "Claude Opus 5.5", 128000, "tiered_level", 32768, 500000),
-        "claude-sonnet-5-5": ("claude-sonnet-5-5", "Claude Sonnet 5.5", 128000, "tiered_level", 32768, 500000),
+        "gemini-4-neon": ("gemini-4-neon", "Gemini 4 Neon", 65536, "level", 32768, 512000, 1048576),
+        "gemini-4-carbon": ("gemini-4-carbon", "Gemini 4 Carbon", 65536, "level", 32768, 512000, 1048576),
+        "gemini-4-hydrogen": ("gemini-4-hydrogen", "Gemini 4 Hydrogen", 65536, "level", 16384, 512000, 1048576),
+        "gemini-4-argon": ("gemini-4-argon", "Gemini 4 Argon", 65536, "level", 16384, 512000, 1048576),
+        "gemini-3.8-flash": ("gemini-3.8-flash", "Gemini 3.8 Flash", 65536, "level", 16384, 512000, 1048576),
+        "gemini-3.7-flash": ("gemini-3.7-flash", "Gemini 3.7 Flash", 65536, "level", 16384, 512000, 1048576),
+        "gemini-3.6-flash": ("gemini-3.6-flash", "Gemini 3.6 Flash", 65536, "level", 16384, 512000, 1048576),
+        "gemini-3.1-flash-lite": ("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite", 65536, "budget_unlimited", 16384, 512000, 1048576),
+        "gemini-3.1-pro": ("gemini-3.1-pro-preview", "Gemini 3.1 Pro", 65535, "budget", 16384, 512000, 1048576),
+        "gemini-3.1-pro-preview": ("gemini-3.1-pro-preview", "Gemini 3.1 Pro", 65535, "budget", 16384, 512000, 1048576),
+        "claude-opus-5-5": ("claude-opus-5-5", "Claude Opus 5.5", 128000, "tiered_level", 32768, 500000, 1000000),
+        "claude-sonnet-5-5": ("claude-sonnet-5-5", "Claude Sonnet 5.5", 128000, "tiered_level", 32768, 500000, 1000000),
     }
 )
 
@@ -109,6 +112,7 @@ class AgyModelSpec:
     thinking_config: "typing.Dict[str, object]"
     compaction_max_output_tokens: "int" = 32768
     auto_compact_threshold: "typing.Optional[int]" = None
+    context_window: "int" = 1000000
 
     def generation_config(self) -> "typing.Dict[str, object]":
         return {
@@ -141,12 +145,17 @@ class AgyModelSpec:
             pct = int(num_text)
             if pct < 1 or pct > 100:
                 raise ValueError(f"invalid AGY_CLI_AUTO_COMPACT_OVERRIDE: {raw!r}")
-            window = (
-                self.auto_compact_threshold * 2
-                if self.auto_compact_threshold is not None
-                else 1000000
-            )
-            return (pct * (window >> 1)) // 50
+            return (pct * self.context_window) // 100
+        if spec[-1] in ("k", "K", "m", "M"):
+            mult = 1000 if spec[-1] in ("k", "K") else 1000000
+            num_str = spec[:-1].strip()
+            if not re.fullmatch(r"\d+(?:\.\d+)?", num_str):
+                raise ValueError(f"invalid AGY_CLI_AUTO_COMPACT_OVERRIDE: {raw!r}")
+            product = Decimal(num_str) * mult
+            val = int(product)
+            if product != val or val <= 0 or val > 0xFFFFFFFF:
+                raise ValueError(f"invalid AGY_CLI_AUTO_COMPACT_OVERRIDE: {raw!r}")
+            return val
         if not spec.isdigit():
             raise ValueError(f"invalid AGY_CLI_AUTO_COMPACT_OVERRIDE: {raw!r}")
         val = int(spec)
@@ -206,6 +215,7 @@ def resolve_agy_model(
             mode,
             compaction_max_tokens,
             auto_compact_threshold,
+            context_window,
         ) = _KNOWN_BASES[base]
         if explicit_effort is not None:
             level = normalize_effort_level(explicit_effort)
@@ -213,6 +223,24 @@ def resolve_agy_model(
             level = suffix_level
         else:
             level = normalize_effort_level(config_effort, default="high")
+
+        if mode == "budget_unlimited":
+            effective_api_model = (
+                f"{api_model}:{route_suffix}" if route_sep and route_suffix else api_model
+            )
+            return AgyModelSpec(
+                requested_model=raw_model,
+                api_model=effective_api_model,
+                display_name=display_base,
+                max_output_tokens=max_tokens,
+                thinking_config={
+                    "includeThoughts": True,
+                    "thinkingBudget": -1,
+                },
+                compaction_max_output_tokens=compaction_max_tokens,
+                auto_compact_threshold=auto_compact_threshold,
+                context_window=context_window,
+            )
 
         if mode == "budget":
             effective_api_model = (
@@ -232,6 +260,7 @@ def resolve_agy_model(
                 },
                 compaction_max_output_tokens=compaction_max_tokens,
                 auto_compact_threshold=auto_compact_threshold,
+                context_window=context_window,
             )
 
         if level == "xhigh" and base not in _XHIGH_BASES:
@@ -252,6 +281,7 @@ def resolve_agy_model(
             },
             compaction_max_output_tokens=compaction_max_tokens,
             auto_compact_threshold=auto_compact_threshold,
+            context_window=context_window,
         )
 
     effective_level = normalize_effort_level(
@@ -280,9 +310,9 @@ def resolve_subagent_model(
     if normalized in ("", "inherit"):
         return parent_model
     if normalized == "flash_lite":
-        return "gemini-3.6-flash-low"
+        return "gemini-3.1-flash-lite"
     if normalized == "flash":
-        return "gemini-3.8-flash-high"
+        return "gemini-3.8-flash-medium"
     if normalized == "pro":
-        return "gemini-4-carbon-high"
+        return "gemini-4-argon-high"
     raise ValueError(f"unsupported subagent Model tier: {tier!r}")

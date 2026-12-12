@@ -1,6 +1,6 @@
 # pyagy
 
-Antigravity CLI (`agy 1.5.14`) wire-compatible CLI harness built on top of `pycodex` and `responses_server`.
+Antigravity CLI (`agy 1.5.30`) wire-compatible CLI harness built on top of `pycodex` and `responses_server`.
 
 ## Quick Start
 
@@ -27,10 +27,10 @@ env -u VIRTUAL_ENV PYTHONPATH=.:packages/pyagy \
 
 ## Compaction & Multi-Agent Messaging
 
-- **Context Compaction & Tool Output Truncation (`agy 1.5.14` / `1.5.21` wire parity)**:
-  - Pre-invocation auto-compaction triggers when estimated context tokens reach the model's threshold (`512000` for Gemini 4 Neon/Carbon/Argon, `500000` for Claude Opus 5.5 / Sonnet 5.5, `256000` for Gemini 4 Hydrogen / 3.8 / 3.7 / 3.6 Flash / 3.1 Pro, or `AGY_CLI_AUTO_COMPACT_OVERRIDE` integer / `1..100%`), with automatic overflow fallback on `ContextLengthExceeded`.
+- **Context Compaction & Tool Output Truncation (`agy 1.5.30` wire parity)**:
+  - Pre-invocation auto-compaction triggers when estimated context tokens reach the model's threshold (`512000` across all official Gemini 4 / 3.8 / 3.7 / 3.6 / 3.1 Pro models, `500000` for Claude Opus 5.5 / Sonnet 5.5, or `AGY_CLI_AUTO_COMPACT_OVERRIDE` integer, `K`/`M` shorthand such as `800K` / `0.5M`, or `1..100%`), with automatic overflow fallback on `ContextLengthExceeded`.
   - Sync and background `run_command` outputs (as well as other non-`read_file` plain-text tool outputs exceeding `10,240` UTF-8 bytes) apply exact middle truncation and persist full output under `.system_generated/steps/<step_index>/output.txt`.
-  - Manual `/compact` and `/compact <follow-up>` emit the on-demand compaction prompt (`maxOutputTokens` `32768` / `16384`), replace conversation history with `<CONTEXT_SUMMARY>`, and persist `CHECKPOINT` transcript steps across `--continue` / `--conversation`.
+  - Manual `/compact` and `/compact <follow-up>` emit the on-demand compaction prompt (`maxOutputTokens` `32768` for Gemini 4 Neon/Carbon & Claude 5.5, `16384` for Gemini 4 Hydrogen/Argon, 3.8/3.7/3.6 Flash & 3.1 Pro), replace conversation history with `<CONTEXT_SUMMARY>` (including `# Running Background Tasks` when tasks are active and `"running"` flags on `# Subagents`), and persist `CHECKPOINT` transcript steps across `--continue` / `-r` / `--resume` / `--conversation`.
 - **Subagent -> Root Messaging**:
   - Subagents spawned via `invoke_subagent` receive the caller's `conversation_id` and can proactively send progress or questions back to root (or any live peer) via `send_message(Recipient=<root_id>, Message=...)`, in addition to automatic idle reporting.
 
@@ -42,12 +42,12 @@ Add `harness = "pyagy"` (default is `harness = "pycodex"`) to any Gemini profile
 - **Disabled `ask_question` Runtime**: `ask_question` retains its official declaration in `tools` for 100% wire parity, and immediately returns `Encountered error in tool execution: ask_question is disabled` when called (without prompting).
 - **Web UI Features**: Supports `/compact`, `/model`, `/effort`, `/cd`, live subagent tree (`/api/sessions/<id>/agents`), background task & subagent tracking (`idle: sleeping` status and `/api/sessions/<id>/background-work`), rollout tab persistence, and in-place Reload PyCodex.
 - An idle session shows `idle: sleeping` while a background command or schedule can wake it, including daemon jobs. Print mode can exit with daemons still pending.
-- Pending one-shot timers and cron jobs store their next deadline, prompt and progress under the conversation’s `.system_generated/tasks/`. Web rollout restore, `--continue` and `--conversation` rearm them. An overdue timer fires on resume. A cron delivers one overdue notification, then continues on its calendar with its remaining iteration budget. Timers created by older versions with only a task log need to be scheduled again. Shell processes end when the session closes.
+- Pending one-shot timers and cron jobs store their next deadline, prompt and progress under the conversation’s `.system_generated/tasks/`. Web rollout restore, `--continue` and `-r` / `--resume` / `--conversation` rearm them. An overdue timer fires on resume. A cron delivers one overdue notification, then continues on its calendar with its remaining iteration budget. Timers created by older versions with only a task log need to be scheduled again. Shell processes end when the session closes.
 - The workspace enables `preview_reasoning` for pyagy Web views and Feishu cards. Root and subagent previews show the full current reasoning text or summary, including paragraph breaks. The next assistant delta replaces it with the accumulated reply text. Recorded items retain their original roles for Gemini replay.
 
 ## Verification
 
-See [ALIGNMENT.md](ALIGNMENT.md) for the detailed alignment status (unaligned/placeholder items vs verified wire-compatible contracts) against official `agy 1.5.14`.
+See [ALIGNMENT.md](ALIGNMENT.md) for the detailed alignment status (unaligned/placeholder items vs verified wire-compatible contracts) against official `agy 1.5.30`.
 
 ```bash
 env -u VIRTUAL_ENV PYTHONPATH=.:packages/pyagy \

@@ -676,7 +676,9 @@ def test_pyagy_harness_profile_web_end_to_end_and_optional_context(tmp_path, mon
             assert (tmp_path / "board-on.html").read_text(encoding="utf-8") == "<h1>Live Board</h1>"
             req_on = captured_requests[0]
             # Ensure no duplicate/legacy user-agent overwrite.
-            assert "1.79.1" in req_on["headers"]["user-agent"]
+            from pyagy.models import AGY_USER_AGENT
+
+            assert req_on["headers"]["user-agent"] == AGY_USER_AGENT
             sys_parts_on = "\n".join(
                 p.get("text", "") for p in req_on["body"]["systemInstruction"]["parts"]
             )
