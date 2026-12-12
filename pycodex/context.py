@@ -242,6 +242,8 @@ class ContextManager:
         self._fork_local_context: "typing.Tuple[ContextMessage, ...]" = ()
         self._budget_turn_id: "typing.Union[str, None]" = None
         self._budget_start: "typing.Union[datetime, None]" = None
+        self._last_budget = None
+        self._last_time_reminder = None
 
     def start_turn(self, turn_id: "str") -> "None":
         if self._budget_turn_id != turn_id:
@@ -308,17 +310,16 @@ class ContextManager:
         turn_metadata = self.get_turn_metadata(turn_id) if turn_id is not None else None
         multi_agent = self._build_multi_agent_context(tools, reasoning_effort)
         persistent = self._persistent_instructions(reasoning_effort)
+        previous = self._fork_context or self._last_context
+        updates = _persistent_mode_update(
+            previous.persistent_instructions if previous else None, persistent,
+        )
         if self._fork_context is None:
-            initial = self._build_initial_context(multi_agent)
-            initial += _persistent_mode_update(None, persistent)
-            if persistent and self.agent_path in (None, "/root") and turn_id is not None:
-                initial += self._persistent_turn_budget(turn_id)
-            messages = ((0, initial),)
+            messages = ((0, self._build_initial_context(multi_agent)),)
+            if previous and len(previous.messages) > 1:
+                messages += self._anchored_messages(previous, history)[1:]
         else:
-            messages = self._fork_context_messages(history)
-            updates = _persistent_mode_update(
-                self._fork_context.persistent_instructions, persistent,
-            )
+            messages = self._anchored_messages(previous, history)
             if capture_context:
                 current_context = self._build_initial_context(multi_agent)
                 updates = tuple(
@@ -330,15 +331,10 @@ class ContextManager:
                     )
                 ) + updates
                 self._fork_local_context = current_context
-            if updates:
-                # Keep inherited blocks intact when the child's cwd, model,
-                # effort or instructions change after the fork.
-                messages += ((len(history), updates),)
-                if capture_context:
-                    self._fork_context = ForkContext(
-                        tuple(history), messages, self.resolve_base_instructions(),
-                        multi_agent, persistent,
-                    )
+        if turn_id is not None and (persistent or self._last_time_reminder or self._last_budget):
+            updates += self._persistent_time_updates(turn_id, persistent, capture_context)
+        if updates:
+            messages += ((len(history), updates),)
         input_items: "typing.List[ConversationItem]" = []
         position = 0
         for offset, block in messages:
@@ -352,6 +348,8 @@ class ContextManager:
             self._last_context = ForkContext(
                 tuple(history), messages, base_instructions, multi_agent, persistent,
             )
+            if self._fork_context is not None:
+                self._fork_context = self._last_context
         return Prompt(
             input=input_items,
             tools=tools,
@@ -418,9 +416,10 @@ class ContextManager:
         self._fork_context = None
         self._last_context = None
         self._fork_local_context = ()
+        self._last_budget = None
+        self._last_time_reminder = None
 
-    def _fork_context_messages(self, history):
-        context = self._fork_context
+    def _anchored_messages(self, context, history):
         messages = []
         original_position = 0
         position = 0
@@ -595,24 +594,49 @@ class ContextManager:
             return self._model_message("persistent_instructions")
         return None
 
-    def _persistent_turn_budget(self, turn_id):
-        budget = self._model_message("persistent_turn_budget")
-        if budget is None:
-            return ()
-        # Standalone callers can build prompts without an Agent opening the turn.
-        self.start_turn(turn_id)
+    def _persistent_time_updates(self, turn_id, persistent, capture):
         now = datetime.now(timezone.utc)
+        texts = []
+        if self.agent_path in (None, "/root"):
+            budget = self._model_message("persistent_turn_budget") if persistent else None
+            update = self._deadline_update(budget, turn_id, now, capture)
+            if update:
+                texts.append(update)
+        if persistent and (self._last_time_reminder is None or
+                           (now - self._last_time_reminder).total_seconds() >= 1):
+            texts.append("<current_time_reminder>It is {}.</current_time_reminder>".format(
+                now.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            ))
+            if capture:
+                self._last_time_reminder = now
+        elif not persistent and capture:
+            self._last_time_reminder = None
+        return tuple(ContextMessage(role="developer", text=text) for text in texts)
+
+    def _deadline_update(self, budget, turn_id, now, capture):
+        previous = self._last_budget
+        if budget is None:
+            if capture:
+                self._last_budget = None
+            return "The previous reasoning budget and deadline no longer apply." if previous else None
+        start = self._budget_start if turn_id == self._budget_turn_id else now
         refresh = budget.get("refresh_interval_seconds")
-        if refresh and (now - self._budget_start).total_seconds() >= refresh:
-            self._budget_start = now
-        deadline = self._budget_start + timedelta(seconds=budget["budget_seconds"])
-        deadline_text = budget["deadline_template"].replace(
+        if refresh and (now - start).total_seconds() >= refresh:
+            start = now
+        deadline = start + timedelta(seconds=budget["budget_seconds"])
+        current = (turn_id, deadline)
+        if capture:
+            self._budget_turn_id = turn_id
+            self._budget_start = start
+            self._last_budget = current
+        if current == previous:
+            return None
+        text = budget["deadline_template"].replace(
             "{{ deadline }}", deadline.strftime("%Y-%m-%d %H:%M:%S UTC"),
         )
-        text = "<developer_instructions>{}</developer_instructions>\n\n{}".format(
-            budget["instructions"], deadline_text,
-        )
-        return (ContextMessage(role="developer", text=text),)
+        if previous and previous[0] == turn_id:
+            return "<developer_instructions>{} This replaces the previous task deadline.</developer_instructions>".format(text)
+        return "<developer_instructions>{}</developer_instructions>\n\n{}".format(budget["instructions"], text)
 
     def _build_multi_agent_messages(self, tools, reasoning_effort):
         return [

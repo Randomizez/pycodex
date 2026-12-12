@@ -1069,9 +1069,11 @@ def test_gpt63_astra_responses_effort_for_deployment_alias(selected, wire):
 
 
 def test_gpt63_astra_retains_audio_in_responses_input_and_tool_output():
-    audio = {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,YWJj"}
+    from tests.fakes import wav_audio_part
+
+    audio = wav_audio_part()
     prompt = Prompt(input=[
-        ContextMessage(role="user", content_items=(audio,)),
+        UserMessage.from_content([audio]),
         ToolResult("call-1", "exec", "", content_items=(audio,), tool_type="custom"),
     ], tools=[])
     provider = ResponsesProviderConfig(

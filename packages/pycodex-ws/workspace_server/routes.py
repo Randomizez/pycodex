@@ -29,6 +29,7 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from pycodex.model import normalize_single_token
+from pycodex.protocol import UserMessage
 from pycodex.utils.compat import importlib_metadata
 from pycodex.utils.skill_catalog import list_skills
 from pycodex_router.client import peer_http_request, peer_list_nodes
@@ -878,6 +879,17 @@ def _trigger_flag(payload):
     return trigger
 
 
+def _parse_prompt(prompt, name):
+    if isinstance(prompt, str):
+        return prompt
+    if isinstance(prompt, list):
+        try:
+            return UserMessage.from_content(prompt, name)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+    raise HTTPException(status_code=422, detail="prompt must be a string or a content array")
+
+
 def _parse_message_payload(payload, allowed=_MESSAGE_FIELDS):
     unknown = sorted(set(payload) - allowed)
     if "prompt" not in payload:
@@ -892,12 +904,10 @@ def _parse_message_payload(payload, allowed=_MESSAGE_FIELDS):
             status_code=422,
             detail="unexpected field(s): " + ", ".join(unknown),
         )
-    prompt = payload["prompt"]
-    if not isinstance(prompt, str):
-        raise HTTPException(status_code=422, detail="prompt must be a string")
     session_id = _optional_string(payload, "session_id", "")
     sender = _optional_string(payload, "sender", "web") or "web"
     name = _user_message_name(payload)
+    prompt = _parse_prompt(payload["prompt"], name)
     trigger = _trigger_flag(payload)
     return session_id, prompt, sender, name, trigger
 
@@ -940,8 +950,9 @@ async def _new_session_response(
     profile = payload.get("profile")
     name = _user_message_name(payload)
     trigger = _trigger_flag(payload)
-    if not isinstance(title, str) or not isinstance(prompt, str):
-        raise HTTPException(status_code=422, detail="title and prompt must be strings")
+    if not isinstance(title, str):
+        raise HTTPException(status_code=422, detail="title must be a string")
+    prompt = _parse_prompt(prompt, name)
     try:
         title.encode("utf-8")
     except UnicodeEncodeError:

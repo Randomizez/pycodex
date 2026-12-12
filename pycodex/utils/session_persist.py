@@ -7,6 +7,7 @@ import typing
 from collections import deque
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -285,6 +286,7 @@ def load_resumed_session_path(
     session_id = thread_id
     history: "typing.List[ConversationItem]" = []
     saw_input = False
+    structured_user = None
     tool_names_by_call_id: "typing.Dict[str, str]" = {}
 
     # A rollout is append-only, and a compacted entry replaces everything
@@ -309,6 +311,7 @@ def load_resumed_session_path(
             continue
 
         if item_type == "compacted" and isinstance(payload, dict):
+            structured_user = None
             replacement_history = payload.get("replacement_history")
             if isinstance(replacement_history, list):
                 history = _deserialize_compacted_history(
@@ -327,12 +330,18 @@ def load_resumed_session_path(
 
         if item_type == "event_msg" and isinstance(payload, dict):
             if payload.get("type") == "user_message":
-                history.append(_user_message_from_event(payload, entry))
+                message = _user_message_from_event(payload, entry)
+                if structured_user and structured_user.get("message_id") == message.message_id:
+                    message = replace(message, content_items=tuple(structured_user["content"]))
+                structured_user = None
+                history.append(message)
                 saw_input = True
             continue
 
         if item_type != "response_item" or not isinstance(payload, dict):
             continue
+        if payload.get("role") == "user":
+            structured_user = payload if _structured_user_content(payload) else None
         if payload.get("type") == "agent_message":
             saw_input = True
         if not saw_input:
@@ -436,9 +445,24 @@ def load_display_history(
 
 
 def _user_message_from_event(payload, entry):
-    return restore_message_metadata(UserMessage(
+    item = UserMessage(
         text=str(payload.get("message", "")), name=payload.get("name", "user"),
-    ), payload, entry["_record_offset"], entry.get("timestamp"))
+    )
+    inline = [{"audio_url": url} for url in payload.get("audio") or []]
+    references = payload.get("audio_references") or []
+    if inline or references:
+        order = payload.get("audio_order") or []
+        if (order and len(order) == len(inline) + len(references)
+                and order.count("inline") == len(inline) and order.count("file") == len(references)
+                and all("file_id" in ref for ref in references)):
+            sources = {"inline": iter(inline), "file": iter(references)}
+            references = [next(sources[kind]) for kind in order]
+        elif not references:
+            references = inline
+        content = [{"type": "input_text", "text": item.text}] if item.text else []
+        content.extend(dict(ref, type="input_audio") for ref in references)
+        item = replace(item, text=item.text or "[Audio]", content_items=tuple(content))
+    return restore_message_metadata(item, payload, entry["_record_offset"], entry.get("timestamp"))
 
 
 def _iter_display_items(rollout_path, reverse=False):
@@ -663,12 +687,14 @@ def _iter_rollout_entries_reverse(rollout_path):
         raise ValueError("no rollout entries found in {0}".format(rollout_path))
 
 
-def _extract_response_message_text(payload: "typing.Dict[str, object]") -> "str":
-    text_parts: "typing.List[str]" = []
-    for item in payload.get("content") or []:
-        if isinstance(item, dict) and item.get("type") in {"input_text", "output_text"}:
-            text_parts.append(str(item.get("text", "")))
-    return "".join(text_parts)
+def _structured_user_content(payload):
+    content = payload.get("content")
+    if isinstance(content, list) and content and all(isinstance(part, dict) for part in content):
+        if any(part.get("type") == "input_audio" for part in content) or (
+            len(content) > 1 and all(part.get("type") == "input_text" for part in content)
+        ):
+            return tuple(content)
+    return None
 
 
 def _compacted_payload(
@@ -734,11 +760,19 @@ def _append_deserialized_response_item(
             ))
             return
         if include_user_messages and role == "user":
+            preview = []
+            for part in payload.get("content") or []:
+                if isinstance(part, dict):
+                    if part.get("type") in ("input_text", "output_text"):
+                        preview.append(str(part.get("text", "")))
+                    elif part.get("type") == "input_audio":
+                        preview.append("[Audio]")
+            item = UserMessage(
+                text="".join(preview), id=payload.get("id"), name=payload.get("name", "user"),
+                content_items=_structured_user_content(payload),
+            )
             history.append(
-                restore_message_metadata(UserMessage(
-                    text=_extract_response_message_text(payload), id=payload.get("id"),
-                    name=payload.get("name", "user"),
-                ), payload, record_id, timestamp)
+                restore_message_metadata(item, payload, record_id, timestamp)
             )
         return
 

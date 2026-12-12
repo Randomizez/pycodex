@@ -1,5 +1,8 @@
 import asyncio
+import base64
+import io
 import typing
+import wave
 from typing import Awaitable, Callable, Iterable
 
 from pycodex import Agent, AgentRuntime, AgentsManager, ContextConfig
@@ -12,6 +15,15 @@ from pycodex.utils import uuid7_string
 ResponseFactory = Callable[
     [Prompt, int], typing.Union[ModelResponse, Awaitable[ModelResponse]]
 ]
+
+
+def wav_audio_part(seconds=1):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setparams((1, 2, 8000, 0, "NONE", ""))
+        wav.writeframes(bytes(int(16000 * seconds)))
+    return {"type": "input_audio", "audio_url": "data:audio/wav;base64," +
+            base64.b64encode(buf.getvalue()).decode("ascii")}
 
 
 class ScriptedModelClient:

@@ -24,6 +24,7 @@ from pycodex.events import (
     TurnStartedEvent,
 )
 from pycodex.multi_agents import AgentsManager
+from pycodex.protocol import UserMessage
 from pycodex.tools import get_tools
 from pycodex.utils import uuid7_string
 from pycodex.utils.event_helpers import shorten_title
@@ -284,7 +285,7 @@ class WorkspaceInteractiveSession:
         self.view.close()
 
     async def submit(
-        self, prompt: str, sender: str = "web", name: str = "user", trigger: bool = True,
+        self, prompt: typing.Union[str, UserMessage], sender: str = "web", name: str = "user", trigger: bool = True,
     ) -> "typing.Dict[str, object]":
         try:
             receipt = await self.runtime.submit_input(
@@ -514,7 +515,7 @@ class DegradedWorkspaceSession:
         return promoted
 
     async def submit(
-        self, prompt: str, sender: str = "web", name: str = "user", trigger: bool = True,
+        self, prompt: typing.Union[str, UserMessage], sender: str = "web", name: str = "user", trigger: bool = True,
     ) -> "typing.Dict[str, object]":
         promoted = await self._try_promote()
         if promoted is not None:
@@ -760,7 +761,7 @@ class ThreadedWorkspaceInteractiveSession:
         )
 
     async def submit(
-        self, prompt: str, sender: str = "web", name: str = "user", trigger: bool = True,
+        self, prompt: typing.Union[str, UserMessage], sender: str = "web", name: str = "user", trigger: bool = True,
     ) -> "typing.Dict[str, object]":
         if not self._worker_loop.is_running():
             return {"ok": False, "error": "agent is shutting down", "snapshot": self.snapshot()}

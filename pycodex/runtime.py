@@ -470,11 +470,20 @@ class AgentRuntime:
     async def submit_input(
         self, text, sender="user", wait_for_command=True, name="user", trigger=True,
     ):
-        """Route frontend text to a pending answer, slash command or steer input."""
+        """Route frontend text, or deliver structured user content as a literal message."""
         if not isinstance(trigger, bool):
             raise ValueError("trigger must be a boolean")
         if not self.agent.accepts_input:
             raise RuntimeError("agent is shutting down")
+        if isinstance(text, (list, tuple)):
+            text = UserMessage.from_content(text, name)
+        if isinstance(text, UserMessage):
+            if not trigger:
+                self.message(text)
+                return _completed_submission("message")
+            if self._input_request is not None:
+                raise ValueError("answer the pending input request with text before submitting structured content")
+            return self._submit_turn(text, "steer", sender)
         if not trigger:
             text = text.strip()
             if text:
@@ -487,11 +496,11 @@ class AgentRuntime:
         if not text:
             return _completed_submission("empty")
         if command is None:
-            return self._submit_turn(text, "steer", sender, name)
+            return self._submit_turn(UserMessage(text, name=name), "steer", sender)
         if command == "/queue":
             if not argument.strip():
                 raise ValueError("Usage: /queue <message>")
-            return self._submit_turn(argument.strip(), "enqueue", sender, name)
+            return self._submit_turn(UserMessage(argument.strip(), name=name), "enqueue", sender)
         submission_id = uuid7_string()
         future = asyncio.get_running_loop().create_future()
         future.add_done_callback(self._observe_completion)
@@ -631,9 +640,8 @@ class AgentRuntime:
             raise ValueError("Unknown command: /{0}".format(command))
         return await handler(argument)
 
-    def _submit_turn(self, text, queue, sender, name):
+    def _submit_turn(self, message, queue, sender):
         busy = self.is_busy
-        message = UserMessage(text, name=name)
         if queue == "enqueue":
             submission_id, future = self.enqueue(message)
         else:

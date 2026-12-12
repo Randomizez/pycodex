@@ -85,6 +85,9 @@ Messages 的输入用量包含普通输入、缓存写入和缓存读取 token�
 - function / custom tool follow-up history 重建
 - 原生 `agent_message` 明文输入转换成 user 消息，保留发送者与接收者标签
 - 结构化 `input_image` content items：canonical 消息保留工具文本和图片的归属；Chat/Messages 边界将图片放到连续工具结果之后的独立 `user` 消息，Gemini 边界将图片放入所属 `functionResponse.parts`。user message 里的图片按各后端原生格式转换。
+- Chat Completions 兼容层接受用户与工具的内联 `input_audio`。WAV 和 MP3 的音频字节直接传给下游，
+  M4A、WebM、Ogg 通过 `imageio-ffmpeg` 转成 MP3。用户消息保留文字和音频顺序，
+  工具音频放在连续工具结果之后的 `user` 消息里。只有原生 Responses 能解析上传得到的音频 `file_id`。
 
 ## 统一配置入口
 

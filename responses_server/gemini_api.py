@@ -144,6 +144,10 @@ def _content_parts(content):
     for part in content:
         if part["type"] == "text":
             parts.append({"text": part["text"]})
+        elif part["type"] == "input_audio":
+            audio = part["input_audio"]
+            mime = {"mp3": "audio/mpeg", "wav": "audio/wav"}[audio["format"]]
+            parts.append({"inlineData": {"mimeType": mime, "data": audio["data"]}})
         elif part["type"] == "image_url":
             url = part["image_url"]["url"]
             if url.startswith("data:"):

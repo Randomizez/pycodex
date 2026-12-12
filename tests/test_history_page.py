@@ -4,6 +4,7 @@ from pycodex.protocol import AssistantMessage, ContextMessage, ToolCall, ToolRes
 from pycodex.utils.session_persist import (
     SessionRolloutRecorder, load_resumed_session_path, read_rollout_history_page,
 )
+from tests.fakes import wav_audio_part
 
 
 def test_legacy_user_message_defaults_name_without_rewriting_rollout(tmp_path):
@@ -18,6 +19,30 @@ def test_legacy_user_message_defaults_name_without_rewriting_rollout(tmp_path):
     assert read_rollout_history_page(path)["items"][0]["payload"]["name"] == "user"
     assert load_resumed_session_path(path)["history"][0].name == "user"
     assert path.read_text(encoding="utf-8") == original
+
+
+def test_native_user_event_preserves_order_of_file_and_inline_audio(tmp_path):
+    path = tmp_path / "audio.jsonl"
+    url = "data:audio/mpeg;base64,YWJj"
+    payload = {"type": "user_message", "message": "compare", "audio": [url],
+               "audio_references": [{"file_id": "clip"}], "audio_order": ["file", "inline"]}
+    path.write_text(json.dumps({"type": "event_msg", "payload": payload}), encoding="utf-8")
+    message = load_resumed_session_path(path)["history"][0]
+    assert message.serialize()["content"] == [
+        {"type": "input_text", "text": "compare"}, {"type": "input_audio", "file_id": "clip"},
+        {"type": "input_audio", "audio_url": url},
+    ]
+
+
+def test_audio_content_survives_resume_and_compaction(tmp_path):
+    path = tmp_path / "audio.jsonl"
+    recorder = SessionRolloutRecorder.create(tmp_path, "test-session", tmp_path, "test", None, "", path)
+    content = [{"type": "input_text", "text": "listen"}, wav_audio_part()]
+    recorder.append_history_items([UserMessage.from_content(content)])
+    history = load_resumed_session_path(path)["history"]
+    assert history[0].serialize()["content"] == content
+    recorder.append_compacted_history(history)
+    assert load_resumed_session_path(path)["history"][0].serialize()["content"] == content
 
 
 def test_rollout_pagination_keeps_tools_and_pre_compaction_history(tmp_path):

@@ -32,6 +32,7 @@ from .events import (
 )
 from .utils.event_helpers import reasoning_item_text
 from .utils.model_metadata import load_models_by_slug, model_metadata
+from .utils.audio import read_audio_url
 from .protocol import (
     AssistantMessage,
     JSONDict,
@@ -378,19 +379,29 @@ def _strip_image_detail_from_content_items(items: "typing.Iterable[object]") -> 
 
 
 def _filter_audio_inputs(items, metadata):
-    if metadata is None or "audio" in metadata.get("input_modalities", ()):
-        return
+    supported = metadata is None or "audio" in metadata.get("input_modalities", ())
     for item in items:
         for key in ("content", "output"):
             content = item.get(key)
             if not isinstance(content, list):
                 continue
             for index, part in enumerate(content):
-                if part.get("type") == "input_audio":
-                    content[index] = {
-                        "type": "input_text",
-                        "text": "audio content omitted because you do not support audio input",
-                    }
+                if part.get("type") != "input_audio":
+                    continue
+                if supported:
+                    if "file_id" in part:
+                        continue
+                    url = part.get("audio_url")
+                    try:
+                        url, _, _ = read_audio_url(url)
+                    except ValueError as exc:
+                        reason = str(exc)
+                    else:
+                        content[index] = {"type": "input_audio", "audio_url": url}
+                        continue
+                else:
+                    reason = "audio content omitted because you do not support audio input"
+                content[index] = {"type": "input_text", "text": reason}
 
 
 class ResponsesApiError(RuntimeError):

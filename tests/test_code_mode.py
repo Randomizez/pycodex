@@ -1,7 +1,9 @@
 """In-process exec behavior and ownership on a shared host event loop."""
 
 import asyncio
+import base64
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,7 +13,7 @@ from pycodex import AgentsManager, AssistantMessage, ContextConfig, ModelRespons
 from pycodex.events import EventScope
 from pycodex.protocol import ToolCall
 from pycodex.tools import BaseTool, CodeModeManager, ExecTool, ToolContext, ToolRegistry
-from tests.fakes import ScriptedModelClient
+from tests.fakes import ScriptedModelClient, wav_audio_part
 
 
 def make_manager(tmp_path):
@@ -426,6 +428,57 @@ audio("data:audio/mpeg;base64,YWJj")
         assert result.content_items[3]["type"] == "input_audio"
     finally:
         await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_exec_audio_budget_and_formats(tmp_path):
+    from pycodex.protocol import ToolResult
+    from pycodex.utils.truncation import truncate_tool_result_for_history
+
+    manager, _, context = make_manager(tmp_path)
+    clip = wav_audio_part(seconds=2)
+    try:
+        for limit, kind in [(5, "input_text"), (20, "input_audio")]:
+            result = await manager.exec(
+                '# @exec: {"max_output_tokens": %d}\naudio(%r)' % (limit, clip["audio_url"]), context,
+            )
+            assert result.content_items[-1]["type"] == kind
+            if kind == "input_text":
+                assert "omitted" in result.content_items[-1]["text"]
+            else:
+                assert result.content_items[-1] == clip
+        flac = {"type": "input_audio", "audio_url": "data:audio/flac;base64,ZkxhQw=="}
+        result = await manager.exec("audio(%r)" % flac["audio_url"], context)
+        assert "format is not supported" in result.content_items[-1]["text"]
+        tool = ToolResult("clip", "record", "", content_items=(flac,))
+        assert "format is not supported" in truncate_tool_result_for_history(tool).content_items[0]["text"]
+    finally:
+        await manager.close()
+
+
+@pytest.mark.parametrize("extension,mime,codec", [
+    ("mp3", "mpeg", "libmp3lame"), ("m4a", "mp4", "aac"),
+    ("ogg", "ogg", "libopus"), ("webm", "webm", "libopus"),
+])
+def test_compressed_tool_audio_budget_and_chat_encoding(tmp_path, extension, mime, codec):
+    from imageio_ffmpeg import get_ffmpeg_exe
+    from pycodex.utils.audio import chat_audio, tool_audio
+
+    clip = tmp_path / ("clip." + extension)
+    subprocess.run([
+        get_ffmpeg_exe(), "-v", "error", "-f", "s16le", "-ar", "48000", "-ac", "1",
+        "-i", "pipe:0", "-c:a", codec, str(clip),
+    ], input=bytes(2 * 48000 * 2), check=True)
+    encoded = base64.b64encode(clip.read_bytes()).decode("ascii")
+    part = {"type": "input_audio", "audio_url": "data:audio/{};base64,{}".format(mime, encoded)}
+    assert tool_audio(part, 19)[0]["type"] == "input_text"
+    assert tool_audio(part, 20) == (part, 20)
+    converted = chat_audio(part["audio_url"])["input_audio"]
+    assert converted["format"] == "mp3"
+    if extension == "mp3":
+        assert converted["data"] == encoded
+    else:
+        assert base64.b64decode(converted["data"]).startswith(b"ID3")
 
 
 @pytest.mark.asyncio

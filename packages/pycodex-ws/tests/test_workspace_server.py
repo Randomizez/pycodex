@@ -2102,6 +2102,7 @@ async def test_web_view_projects_context_tool_and_stream_events():
     )
     view.handle_event(SessionStateEvent("attach", runtime.snapshot()))
     view.handle_event(TokenCountEvent({"total_tokens": 56000}, "turn"))
+    view.handle_event(TokenCountEvent(None, "turn"))
     view.handle_event(TurnStartedEvent("turn", (UserMessage("hello", turn_id="turn"),)))
     view.handle_event(AssistantDeltaEvent("part", "turn"))
     assert view.snapshot()["context_remaining_percent"] == 30

@@ -5,6 +5,7 @@ import typing
 from dataclasses import replace
 
 from ..protocol import JSONValue, ToolResult
+from .audio import tool_audio
 
 DEFAULT_MAX_OUTPUT_TOKENS = 10_000
 TRUNCATION_SERIALIZATION_BUDGET_MULTIPLIER = 1.2
@@ -77,6 +78,11 @@ def _truncate_content_items(
     omitted_text_items = 0
 
     for item in content_items:
+        if item.get("type") == "input_audio":
+            item, cost = tool_audio(item, remaining_budget)
+            output.append(item)
+            remaining_budget -= cost
+            continue
         if item.get("type") != "input_text":
             output.append(dict(item))
             continue

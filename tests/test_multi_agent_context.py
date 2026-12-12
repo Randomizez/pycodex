@@ -278,7 +278,8 @@ def test_fork_retires_inherited_persistent_mode_and_preserves_parent_deadline(tm
     assert "no longer apply" in next(text for text in texts if "<persistent_mode>" in text)
     texts = child_texts("persistent")
     assert sum("<persistent_mode>" in text for text in texts) == 2
-    assert "## Persistence" in texts[-1]
+    assert "## Persistence" in texts[-2]
+    assert texts[-1].startswith("<current_time_reminder>")
     assert not any("The task deadline is " in text for text in texts)
     assert "no longer apply" in child_texts("low", capture=False)[-1]
     assert child_texts("persistent") == texts

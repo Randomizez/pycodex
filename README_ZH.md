@@ -27,7 +27,7 @@ pycodex-ws
 - **无痛继承 Codex 生态** — 共用 `~/.codex` 配置、`AGENTS.md`、skills 与会话历史；支持运行中直接
   steer 纠偏、`/queue` 排队、多子 Agent 协作与自动压缩。
   设置 `model = "gpt-6.3-astra"` 可启用音频输入和七档推理，包括 `ultra` 和
-  `persistent`。[模型配置](docs/CONTEXT.md#gpt-63-astra)
+  `persistent`。Workspace API 可通过 HTTP 或 WebSocket 提交 `input_audio`。[模型配置](docs/CONTEXT.md#gpt-63-astra)
 - **多模型协议与多运行时** — 支持 OpenAI Responses、Chat Completions（StepFun、vLLM、各类网关）、
   Claude Messages 和 Gemini API，并内置 [`pyagy`](packages/pyagy/README.md)（Antigravity CLI 协议兼容）
   运行时；浏览器内新建会话时可随时切换 profile，改配置无需重启。

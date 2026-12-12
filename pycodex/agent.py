@@ -512,7 +512,11 @@ class Agent:
         )
         EventScope.emit(ToolStartedEvent(turn.turn_id, call))
         result = await self.tool_registry.execute(call, context)
-        self._append_history([truncate_tool_result_for_history(result)])
+        if any(part.get("type") == "input_audio" for part in result.content_items or ()):
+            retained = await asyncio.to_thread(truncate_tool_result_for_history, result)
+        else:
+            retained = truncate_tool_result_for_history(result)
+        self._append_history([retained])
         turn.assistant_text = ""
         self._save_environment_state()
         EventScope.emit(ToolCompletedEvent(turn.turn_id, call, result))

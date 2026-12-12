@@ -134,22 +134,34 @@ def test_astra_persistent_deadline_tracks_root_turn_and_renews(monkeypatch, tmp_
     manager.start_turn("first")  # A steer can reopen the same logical turn.
     first = developer_texts()
     assert sum("<persistent_mode>" in text for text in first) == 1
-    assert first[-1].endswith("The task deadline is 2026-12-02 01:02:03 UTC.")
+    assert first[-2].endswith("The task deadline is 2026-12-02 01:02:03 UTC.")
+    assert first[-1] == "<current_time_reminder>It is 2026-12-01 02:02:03 UTC.</current_time_reminder>"
     assert developer_texts() == first
+    first_input = manager.build_prompt(history, [], False, "first", "persistent").input
+    history.append(AssistantMessage("working"))
     now += timedelta(hours=11)
-    assert developer_texts()[-1].endswith("The task deadline is 2026-12-02 13:02:03 UTC.")
+    preview = manager.build_prompt(history, [], False, "first", "persistent", capture_context=False).input
+    renewed = manager.build_prompt(history, [], False, "first", "persistent").input
+    assert renewed == preview
+    assert renewed[:len(first_input)] == first_input
+    assert "2026-12-02 13:02:03 UTC. This replaces the previous task deadline." in renewed[-2].text
+    assert "2026-12-01 13:02:03 UTC." in renewed[-1].text
     now += timedelta(days=3, minutes=1)
-    assert developer_texts()[-1].endswith("The task deadline is 2026-12-05 13:03:03 UTC.")
+    assert "The task deadline is 2026-12-05 13:03:03 UTC." in developer_texts()[-2]
     now += timedelta(seconds=20)
-    assert developer_texts("second")[-1].endswith("The task deadline is 2026-12-05 13:03:23 UTC.")
-    assert not any("task deadline" in text for text in developer_texts("second", "high"))
+    history.append(UserMessage("follow-up"))
+    second = manager.build_prompt(history, [], False, "second", "persistent").input
+    assert second[:len(renewed)] == renewed
+    assert second[-2].text.endswith("The task deadline is 2026-12-05 13:03:23 UTC.")
+    assert developer_texts("second", "high")[-1] == "The previous reasoning budget and deadline no longer apply."
+    manager.reset_history_context()
     manager.agent_path = "/root/child"
     child = developer_texts("child")
     assert any("<persistent_mode>" in text for text in child)
     assert not any("The task deadline is " in text for text in child)
     manager.set_model("gpt-6.2-astra")
-    assert not any("<persistent_mode>" in text for text in developer_texts())
-    assert history == [UserMessage("task")]
+    assert "no longer apply" in developer_texts()[-1]
+    assert history == [UserMessage("task"), AssistantMessage("working"), UserMessage("follow-up")]
 
 
 @pytest.mark.parametrize(

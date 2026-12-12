@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from loguru import logger
 
 from ..protocol import JSONDict, JSONValue, ToolCall, ToolResult
+from ..utils.audio import tool_audio
 from ..utils.truncation import DEFAULT_MAX_OUTPUT_TOKENS
 from .base_tool import StructuredToolOutput, ToolContext, ToolRegistry
 from .exec_runtime import ExecRuntime
@@ -342,8 +343,11 @@ class CodeModeManager:
                 "Output:\n"
             ),
         }
-        content_items = [header] + new_items
-        content_items = self._truncate_content_items(content_items, max_tokens)
+        if any(item.get("type") == "input_audio" for item in new_items):
+            new_items = await asyncio.to_thread(self._truncate_content_items, new_items, max_tokens)
+            content_items = [header] + new_items
+        else:
+            content_items = self._truncate_content_items([header] + new_items, max_tokens)
         output_text = "\n".join(
             item.get("text", "")
             for item in content_items
@@ -371,6 +375,11 @@ class CodeModeManager:
         total_chars = 0
         truncated: "typing.List[JSONDict]" = []
         for item in items:
+            if item.get("type") == "input_audio":
+                item, cost = tool_audio(item, (max_chars - total_chars) // CHARS_PER_TOKEN)
+                truncated.append(item)
+                total_chars += cost * CHARS_PER_TOKEN
+                continue
             if item.get("type") != "input_text":
                 truncated.append(item)
                 continue

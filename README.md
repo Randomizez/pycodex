@@ -30,7 +30,8 @@ in the browser.
 - **Drop-in Codex compatibility** — shares `~/.codex` config, `AGENTS.md`, skills, and
   saved sessions; supports mid-turn steering, `/queue`, sub-agents, and auto-compaction.
   Set `model = "gpt-6.3-astra"` for audio input and seven reasoning levels,
-  including `ultra` and `persistent`. [Model settings](docs/CONTEXT.md#gpt-63-astra)
+  including `ultra` and `persistent`. The Workspace API accepts `input_audio` in HTTP and WebSocket messages.
+  [Model settings](docs/CONTEXT.md#gpt-63-astra)
 - **Multi-provider & multi-harness** — works with OpenAI Responses, Chat Completions
   (StepFun, vLLM, gateways), Claude Messages, and Gemini API, plus the
   [`pyagy`](packages/pyagy/README.md) (Antigravity CLI wire-compatible) harness;

@@ -10,13 +10,14 @@ from typing import Iterator
 
 import uvicorn
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from .config import CompatServerConfig
-from .request_translation import UnsupportedIncommingFeature
+from .request_translation import InvalidAudioInput, UnsupportedIncommingFeature
 from .server import PreparedResponse, ResponseServer
 from .transport import OutcommingChatError
 
@@ -168,7 +169,9 @@ class ManagedResponseServer:
                 str(key).lower(): str(value) for key, value in request.headers.items()
             }
             try:
-                prepared = response_server.prepare_response(request_body)
+                prepared = await run_in_threadpool(response_server.prepare_response, request_body)
+            except InvalidAudioInput as exc:
+                return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
             except UnsupportedIncommingFeature as exc:
                 return JSONResponse(
                     {"error": {"message": str(exc)}},

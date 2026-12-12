@@ -112,8 +112,9 @@ profile-selected sessions with `POST api/sessions`, mark replies read with
 `POST api/sessions/{session_id}/read`, and close non-last tabs with
 `DELETE api/sessions/{session_id}`.
 
-`POST api/sessions` accepts `{title?, prompt?, profile?, name?, trigger?, model?, reasoning_effort?, extra_contextual_user_messages?}`. Title and
-prompt are strings and default to empty. Profile is a string name (local profile name, or
+`POST api/sessions` accepts `{title?, prompt?, profile?, name?, trigger?, model?, reasoning_effort?, extra_contextual_user_messages?}`.
+Title is a string. The initial prompt accepts the same text or content array as
+`POST api/session/message`. Both default to an empty string. Profile is a string name (local profile name, or
 `peer:<node_id>`, `peer:<node_id>@base` or `peer:<node_id>:<profile>` for an online router peer, where `<node_id>` may be the full 52-character identity or an unambiguous 5-character short ID);
 omission or `null` uses the current server default, and peer profiles resolve and pin the
 canonical 52-character peer ID and active profile (`peer:<full_node_id>:<profile>` or `peer:<full_node_id>@base`) at creation time. An
@@ -312,8 +313,19 @@ direct local HTTP), keeping passwords, cookies and router keys out of
 {"session_id":"<target>","prompt":"Review this change","name":"reviewer","trigger":false}
 ```
 
+For audio-capable Codex sessions, send recording bytes as a base64 data URL.
+`prompt` can contain any ordered combination of `input_text` and `input_audio`.
+The same payload works as the initial prompt and in a WebSocket `send`.
+
+```json
+{"session_id":"<target>","prompt":[{"type":"input_text","text":"Describe this recording"},{"type":"input_audio","audio_url":"data:audio/wav;base64,<encoded bytes>"}]}
+```
+
+Each inline recording can be up to 50 MiB. Native Responses also accepts an uploaded
+`file_id` in place of `audio_url`. Content arrays are delivered literally, including text beginning with `/`.
+
 Unless answering a pending input request (`request_id`, with optional `answer`,
-`session_id` and `name`), `prompt` is a required string field; omitting `prompt`,
+`session_id` and `name`), `prompt` must be a string or a nonempty content array. Omitting `prompt`,
 passing invalid field types, or supplying unexpected fields (such as `message`)
 returns HTTP 422 with an explicit error instead of submitting an empty message.
 `name` is a string and defaults to `"user"` when omitted. Strings are preserved

@@ -5,14 +5,13 @@ import base64
 import builtins
 from copy import deepcopy
 import inspect
-import io
 import json
 import sys
 import traceback
 from types import SimpleNamespace
-import wave
 
 from ..utils.compat import compile_async_cell, copy_context
+from ..utils.audio import read_audio_url
 from .python_tool_schema import python_tool_signature
 
 _BLOCKED_MODULES = frozenset(("ctypes", "_ctypes", "cffi"))
@@ -160,16 +159,11 @@ class ExecRuntime:
         self.content(output)
 
     def audio(self, value):
-        url, _item = self._media_url(value, "audio")
-        mime_type, encoded = url[5:].split(";base64,", 1)
-        if mime_type in ("audio/wav", "audio/x-wav"):
-            with wave.open(io.BytesIO(base64.b64decode(encoded)), "rb") as clip:
-                if clip.getnframes() / clip.getframerate() < 0.025:
-                    self.text(
-                        "Audio output omitted because the clip is shorter than "
-                        "25 ms; use a longer clip."
-                    )
-                    return
+        try:
+            url, _item = self._media_url(value, "audio")
+        except ValueError as exc:
+            self.text(str(exc))
+            return
         self.content({"type": "input_audio", "audio_url": url})
 
     def generated_image(self, result):
@@ -191,6 +185,9 @@ class ExecRuntime:
                 url = value[kind + "_url"]
         else:
             raise TypeError(kind + " expects a data URL or an individual media object")
+        if kind == "audio":
+            url, _, _ = read_audio_url(url)
+            return url, item
         if not isinstance(url, str) or not url.startswith("data:" + kind + "/"):
             raise ValueError(kind + " expects a base64 data URL")
         _header, encoded = url.split(";base64,", 1)

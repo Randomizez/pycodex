@@ -20,6 +20,7 @@ from responses_server.tools.custom_adapter import (
     APPLY_PATCH_CHAT_INPUT_DESCRIPTION,
 )
 from tests.responses_server.fake_chat_completions_server import CaptureStore
+from tests.fakes import wav_audio_part
 from tests.responses_server.fake_chat_completions_server import (
     build_messages_server as build_fake_messages_server,
 )
@@ -124,6 +125,46 @@ def test_responses_server_streams_text_from_chat_backend(tmp_path) -> "None":
         {"role": "system", "content": "Be concise."},
         {"role": "user", "content": "hi"},
     ]
+
+
+def test_chat_gateway_forwards_user_and_tool_wav(tmp_path):
+    audio = wav_audio_part()
+    caption = {"type": "input_text", "text": "Listen"}
+    capture = tmp_path / "capture"
+    backend = build_fake_chat_server(CaptureStore(capture), build_text_chunks("ok"))
+    backend.start()
+    try:
+        app = ManagedResponseServer.build_app(CompatServerConfig(
+            outcomming_base_url="http://127.0.0.1:{}/v1".format(backend.server_port),
+        ))
+        with TestClient(app) as client:
+            response = client.post("/v1/responses", json={"model": "gpt-6.3-astra", "input": [
+                {"type": "message", "role": "user", "content": [audio, caption]},
+                {"type": "function_call", "name": "record", "arguments": "{}", "call_id": "clip"},
+                {"type": "function_call_output", "call_id": "clip", "output": [audio]},
+            ]})
+        assert response.status_code == 200
+        request = json.loads(next(capture.glob("*_POST_*.json")).read_text())
+        messages = request["body"]["messages"]
+        expected = {"type": "input_audio", "input_audio": {
+            "format": "wav", "data": audio["audio_url"].split(",")[1],
+        }}
+        assert messages[0]["content"] == [expected, {"type": "text", "text": "Listen"}]
+        assert messages[-2] == {"role": "tool", "tool_call_id": "clip", "content": ""}
+        assert messages[-1] == {"role": "user", "content": [expected]}
+    finally:
+        backend.stop()
+
+
+@pytest.mark.parametrize("audio", [{"file_id": "file-123"}, {"audio_url": "data:audio/wav;base64,!"}])
+def test_chat_gateway_rejects_unreadable_audio_as_invalid_input(audio):
+    app = ManagedResponseServer.build_app(CompatServerConfig())
+    with TestClient(app) as client:
+        response = client.post("/v1/responses", json={"model": "gpt-6.3-astra", "input": [
+            {"type": "message", "role": "user", "content": [dict(audio, type="input_audio")]},
+        ]})
+    assert response.status_code == 400
+    assert response.json()["error"]["message"]
 
 
 @pytest.mark.parametrize("outcomming_api", ["chat_completions", "messages"])

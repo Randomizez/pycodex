@@ -4,6 +4,8 @@ import json
 import typing
 from copy import deepcopy
 
+from pycodex.utils.audio import chat_audio
+
 from .tools import WebSearchTool
 from .tools.custom_adapter import CustomToolAdapterError
 from .tools.custom_adapter import build_tool_call as build_custom_tool_call
@@ -12,6 +14,10 @@ from .tools.web_search import build_tool_definition
 
 
 class UnsupportedIncommingFeature(ValueError):
+    pass
+
+
+class InvalidAudioInput(ValueError):
     pass
 
 
@@ -149,27 +155,27 @@ def inline_history_instructions(
 def split_tool_images(
     messages: "typing.List[typing.Dict[str, object]]",
 ) -> "typing.List[typing.Dict[str, object]]":
-    """Move tool images after their result group for Chat/Messages backends."""
+    """Move tool media after their result group for Chat/Messages backends."""
     result = []
-    pending_images = []
+    pending_media = []
     for message in messages:
-        if message.get("role") != "tool" and pending_images:
-            result.append({"role": "user", "content": pending_images})
-            pending_images = []
+        if message.get("role") != "tool" and pending_media:
+            result.append({"role": "user", "content": pending_media})
+            pending_media = []
         content = message.get("content")
         if message.get("role") == "tool" and isinstance(content, list):
             text_parts = []
             for part in content:
                 if part["type"] == "text":
                     text_parts.append(part["text"])
-                elif part["type"] == "image_url":
-                    pending_images.append(part)
+                elif part["type"] in ("image_url", "input_audio"):
+                    pending_media.append(part)
                 else:
                     raise ValueError("unsupported tool content part: {!r}".format(part["type"]))
             message = dict(message, content="".join(text_parts))
         result.append(message)
-    if pending_images:
-        result.append({"role": "user", "content": pending_images})
+    if pending_media:
+        result.append({"role": "user", "content": pending_media})
     return result
 
 
@@ -212,8 +218,8 @@ def _responses_input_to_chat_messages(
                 raise UnsupportedIncommingFeature(
                     "agent_message requires string `author` and `recipient`"
                 )
-            text, image_parts = _split_content_parts(raw_item.get("content"))
-            if image_parts:
+            text = _chat_content(raw_item.get("content"))
+            if not isinstance(text, str):
                 raise UnsupportedIncommingFeature(
                     "agent_message content must contain only input_text parts"
                 )
@@ -233,26 +239,20 @@ def _responses_input_to_chat_messages(
                 raise UnsupportedIncommingFeature(
                     f"unsupported incomming message role: {role or '<empty>'}"
                 )
-            text, image_parts = _split_content_parts(raw_item.get("content"))
+            content = _chat_content(raw_item.get("content"))
             if role == "assistant":
-                if image_parts:
+                if not isinstance(content, str):
                     raise UnsupportedIncommingFeature(
-                        "assistant messages cannot carry `input_image` content parts"
+                        "assistant messages cannot carry input media"
                     )
                 if pending_assistant is None:
                     pending_assistant = {"role": "assistant"}
-                if text:
+                if content:
                     pending_assistant["content"] = (
-                        str(pending_assistant.get("content", "")) + text
+                        str(pending_assistant.get("content", "")) + content
                     )
                 continue
             flush_pending_assistant()
-            if image_parts:
-                content: "object" = (
-                    [{"type": "text", "text": text}] if text else []
-                ) + image_parts
-            else:
-                content = text
             messages.append({"role": role, "content": content})
             continue
 
@@ -294,13 +294,9 @@ def _responses_input_to_chat_messages(
 
         if item_type in {"function_call_output", "custom_tool_call_output"}:
             flush_pending_assistant()
-            text, image_parts = _split_tool_output_parts(
-                raw_item.get("output")
-            )
-            if image_parts:
-                content = ([{"type": "text", "text": text}] if text else []) + image_parts
-            else:
-                content = text
+            output = raw_item.get("output")
+            content = (_chat_content(output) if isinstance(output, (str, list))
+                       else json.dumps(output, ensure_ascii=False))
             messages.append(
                 {
                     "role": "tool",
@@ -344,20 +340,17 @@ def _coerce_positive_int(raw_value: "object") -> "typing.Union[int, None]":
     return None
 
 
-def _split_content_parts(
-    raw_content: "object",
-) -> "typing.Tuple[str, typing.List[typing.Dict[str, object]]]":
+def _chat_content(raw_content):
     if raw_content is None:
-        return "", []
+        return ""
     if isinstance(raw_content, str):
-        return raw_content, []
+        return raw_content
     if not isinstance(raw_content, list):
         raise UnsupportedIncommingFeature(
             "message `content` must be a list or string"
         )
 
-    text_parts: "typing.List[str]" = []
-    image_parts: "typing.List[typing.Dict[str, object]]" = []
+    parts = []
     for part in raw_content:
         if not isinstance(part, dict):
             raise UnsupportedIncommingFeature(
@@ -365,15 +358,25 @@ def _split_content_parts(
             )
         part_type = part.get("type")
         if part_type in {"input_text", "output_text"}:
-            text_parts.append(str(part.get("text", "")))
+            parts.append({"type": "text", "text": str(part.get("text", ""))})
             continue
         if part_type == "input_image":
-            image_parts.append(_build_chat_image_part(part))
+            parts.append(_build_chat_image_part(part))
+            continue
+        if part_type == "input_audio":
+            if "file_id" in part:
+                raise InvalidAudioInput("Chat Completions requires an inline audio_url for a recording")
+            try:
+                parts.append(chat_audio(part.get("audio_url")))
+            except ValueError as exc:
+                raise InvalidAudioInput(str(exc)) from exc
             continue
         raise UnsupportedIncommingFeature(
             f"content part type `{part_type}` is not yet supported by the chat backend"
         )
-    return "".join(text_parts), image_parts
+    if all(part["type"] == "text" for part in parts):
+        return "".join(part["text"] for part in parts)
+    return parts
 
 
 def _build_chat_image_part(
@@ -389,16 +392,6 @@ def _build_chat_image_part(
     if isinstance(detail, str) and detail in {"auto", "low", "high"}:
         image_payload["detail"] = detail
     return {"type": "image_url", "image_url": image_payload}
-
-
-def _split_tool_output_parts(
-    raw_output: "object",
-) -> "typing.Tuple[str, typing.List[typing.Dict[str, object]]]":
-    if isinstance(raw_output, str):
-        return raw_output, []
-    if isinstance(raw_output, list):
-        return _split_content_parts(raw_output)
-    return json.dumps(raw_output, ensure_ascii=False), []
 
 
 def coalesce_reasoning_text(raw_item: "typing.Dict[str, object]") -> "str":

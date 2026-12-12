@@ -363,7 +363,8 @@ class WebSessionView:
             turn["sender"] = event.sender
             return
         if isinstance(event, TokenCountEvent):
-            self._usage_tokens = int(event.usage["total_tokens"])
+            if event.usage is not None:
+                self._usage_tokens = int(event.usage["total_tokens"])
             return
         if isinstance(event, (AutoCompactCompletedEvent, CompactCompletedEvent)):
             self._usage_tokens = None

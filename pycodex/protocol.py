@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .utils.compat import Literal, TypeAlias
+from .utils.audio import read_audio_url
 from .utils.random_ids import uuid7_string
 
 JSONValue: "TypeAlias" = Any
@@ -104,12 +105,39 @@ class UserMessage:
     message_id: "str" = field(default_factory=uuid7_string, compare=False)
     created_at: "typing.Union[str, None]" = field(default_factory=message_timestamp, compare=False)
     turn_id: "typing.Union[str, None]" = field(default=None, compare=False)
+    content_items: "typing.Union[typing.Tuple[JSONDict, ...], None]" = None
+
+    @classmethod
+    def from_content(cls, parts, name="user"):
+        if not isinstance(parts, (list, tuple)) or not parts:
+            raise ValueError("prompt content must be a non-empty array")
+        content = []
+        preview = []
+        for part in parts:
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind == "input_text" and isinstance(part.get("text"), str):
+                content.append({"type": kind, "text": part["text"]})
+                preview.append(part["text"])
+            elif kind == "input_audio":
+                file_id = part.get("file_id")
+                if set(part) == {"type", "file_id"} and isinstance(file_id, str) and file_id.strip():
+                    content.append(dict(part))
+                elif set(part) == {"type", "audio_url"}:
+                    url, _, _ = read_audio_url(part["audio_url"])
+                    content.append({"type": kind, "audio_url": url})
+                else:
+                    raise ValueError("input_audio requires an audio_url or a non-empty file_id")
+                preview.append("[Audio]")
+            else:
+                raise ValueError("prompt content must contain input_text or input_audio parts")
+        return cls(text="".join(preview), name=name, content_items=tuple(content))
 
     def serialize(self) -> "JSONDict":
         payload = {
             "type": "message",
             "role": self.role,
-            "content": [{"type": "input_text", "text": self.text}],
+            "content": (deepcopy(list(self.content_items)) if self.content_items is not None
+                        else [{"type": "input_text", "text": self.text}]),
         }
         if self.id is not None:
             payload["id"] = self.id

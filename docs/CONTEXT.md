@@ -74,11 +74,17 @@ AGY 工具名与 `thinkingBudget: -1`（会破坏 pycodex 工具执行或丢掉 
 默认窗口为 272,000 tokens，有效窗口为 258,400，模型目录标注的最大窗口为 872,000。
 显式 `model_context_window` 沿用本地窗口覆盖规则。[上游模型目录](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/models-manager/models.json)
 
+Workspace HTTP、WebSocket 和 `AgentRuntime.submit_input` 均接收按顺序排列的
+`input_text` 和 `input_audio` 数组。支持 WAV、MP3、M4A、WebM、Ogg，单个文件上限 50 MiB。
+工具录音按每秒 10 tokens 向上取整，计入工具输出预算，超出预算时以文字提示替代。
+
 默认推理档位为 `low`。`low`、`medium`、`high`、`xhigh`、`max` 原样发给 Responses。
 `ultra` 启用主动委派并发送 `xhigh`。`persistent` 发送 `disabled`，同时注入模型的
 持续工作指令。会话仍显示用户所选档位。根 Agent 的 `persistent` 回合从开始算起有
 24 小时预算，满 12 小时后的下一次采样会从当前时间续算 24 小时。
-完整 fork 可看到父回合的历史截止时间，子 Agent 不另设预算。
+首次截止时间、续期和后续回合的新截止时间都在当前历史末尾追加，保留之前请求的前缀。
+`persistent` 在新上下文窗口首次采样前追加 UTC 时间提醒，后续采样距上次提醒至少
+1 秒时再次追加。完整 fork 可看到父回合的历史截止时间，子 Agent 不另设预算。
 本地提示词使用 Python `datetime` 查询 UTC 时间，并省去工作区未提供的 `update_up_next` 指令。
 
 ## 配置读取与 profile

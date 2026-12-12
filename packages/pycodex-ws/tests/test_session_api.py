@@ -8,7 +8,7 @@ from starlette.testclient import TestClient
 from pycodex import AgentsManager, AssistantMessage, ContextConfig, ModelResponse, ToolRegistry, UserMessage
 from pycodex.events import AssistantDeltaEvent
 from pycodex.tools import ClockManager
-from tests.fakes import ScriptedModelClient, wait_for_runtime_idle
+from tests.fakes import ScriptedModelClient, wait_for_runtime_idle, wav_audio_part
 from workspace_server import (
     ThreadedWorkspaceInteractiveSession, WorkspaceInteractiveSession,
     WebSessionView, WorkspaceDefinition,
@@ -109,6 +109,35 @@ def test_user_message_names_in_http_websocket_and_initial_prompt(api_setup):
         created_base = prefix + "/api/sessions/" + created["session_id"]
         wait_submission(client, created_base, created["submission_id"])
         assert client.get(created_base + "/history").json()["items"][0]["payload"]["name"] == "owner"
+
+
+def test_audio_message_reaches_model_from_http_and_websocket(api_setup):
+    models = []
+    app, prefix = api_setup(lambda session: models.append(session.runtime.agent.model_client))
+    content = [{"type": "input_text", "text": "listen"}, wav_audio_part()]
+    with TestClient(app) as client:
+        created = client.post(prefix + "/api/sessions", json={"prompt": content}).json()
+        base = prefix + "/api/sessions/" + created["session_id"]
+        assert wait_submission(client, base, created["submission_id"])["status"] == "completed"
+        model = models[-1]
+        assert model.prompts[-1].input[-1].serialize()["content"] == content
+        posted = client.post(prefix + "/api/session/message", json={
+            "session_id": created["session_id"], "prompt": content[::-1],
+        })
+        assert posted.status_code == 200
+        assert wait_submission(client, base, posted.json()["submission_id"])["status"] == "completed"
+        assert model.prompts[-1].input[-1].serialize()["content"] == content[::-1]
+        with client.websocket_connect(prefix + "/ws/session?session_id=" + created["session_id"]) as ws:
+            ws.receive_json()
+            ws.send_json({"type": "send", "session_id": created["session_id"], "prompt": content[1:]})
+            while True:
+                reply = ws.receive_json()
+                if reply["type"] == "send_result":
+                    break
+            assert wait_submission(client, base, reply["result"]["submission_id"])["status"] == "completed"
+        assert model.prompts[-1].input[-1].serialize()["content"] == content[1:]
+        invalid = {"prompt": [{"type": "input_audio", "audio_url": "/etc/passwd"}]}
+        assert client.post(prefix + "/api/session/message", json=invalid).status_code == 422
 
 
 def test_user_message_names_reject_invalid_types_without_admitting_input(api_setup):
