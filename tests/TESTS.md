@@ -548,6 +548,8 @@ env -u VIRTUAL_ENV uv run --dev python -m tests.compare_context_requests \
   - 预期：`override > config.base_instructions > model_instructions_file > 默认 prompt`。
 - `ContextManager` 的 model instructions 解析：
   - 预期：能从 vendored `models.json` 按 `model + personality` 解析出与上游一致的 base instructions。
+  - Step 仅在启用 Code Mode 时加入专用指引。测试从 StepFun 的 system 消息取出 Python 示例，
+    用真实工具并行读文件、验证回传内容的换行与缩进，并应用补丁检查文件结果。
 - `ContextManager` 的 prompt 拼接：
   - 预期：developer 上下文单独作为一条 `developer` message，且内部保留多个 `content` item；
   - 预期：`AGENTS.md` 指令和 `<environment_context>` 合并为一条 contextual user message，且内部保留两个 `content` item；

@@ -1,3 +1,4 @@
+import re
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -9,14 +10,19 @@ from pycodex import (
     ContextManager,
     ContextMessage,
     ModelResponse,
+    ResponsesModelClient,
+    ResponsesProviderConfig,
     ToolCall,
     ToolRegistry,
     ToolResult,
     UserMessage,
 )
 from pycodex.context import DEFAULT_MODEL_SLUG
+from pycodex.tools import ToolContext
 from pycodex.utils.model_metadata import load_models_by_slug, model_metadata
-from tests.fakes import ScriptedModelClient, make_agent
+from responses_server.payload_processors import post_process_outcomming_request
+from responses_server.request_translation import build_outcomming_request
+from tests.fakes import ScriptedModelClient, make_agent, make_tools
 
 
 @pytest.mark.parametrize("tool_type", ["function", "custom"])
@@ -46,28 +52,14 @@ def test_prompt_filters_orphan_outputs_without_changing_history(tool_type):
 def test_context_manager_resolves_base_instructions_precedence(tmp_path) -> "None":
     instructions_file = tmp_path / "instructions.md"
     instructions_file.write_text("from model file\n")
-
-    manager = ContextManager(
-        config=ContextConfig(
-            base_instructions="from config",
-            model_instructions_file=instructions_file,
-            base_instructions_override="from override",
-        ),
+    config = ContextConfig(
+        model="step-5", code_mode_only=True, model_instructions_file=instructions_file,
     )
-    assert manager.resolve_base_instructions() == "from override"
-
-    manager = ContextManager(
-        config=ContextConfig(
-            base_instructions="from config",
-            model_instructions_file=instructions_file,
-        )
-    )
-    assert manager.resolve_base_instructions() == "from config"
-
-    manager = ContextManager(
-        config=ContextConfig(model_instructions_file=instructions_file)
-    )
-    assert manager.resolve_base_instructions() == "from model file"
+    assert ContextManager(config).resolve_base_instructions() == "from model file"
+    config = replace(config, base_instructions="from config")
+    assert ContextManager(config).resolve_base_instructions() == "from config"
+    config = replace(config, base_instructions_override="from override")
+    assert ContextManager(config).resolve_base_instructions() == "from override"
 
 
 def test_context_manager_resolves_model_instructions_from_models_json() -> "None":
@@ -326,7 +318,7 @@ def test_context_manager_accepts_explicit_cwd(tmp_path, monkeypatch) -> "None":
 
 @pytest.mark.parametrize(
     "model",
-    ["step-3.5-flash", "step-3.5-flash-2603", "step-3.7-flash", "step-5"],
+    ["step-3.5-flash", "step-3.5-flash-2603", "step-3.7-flash", "step-5-preview", "step-5"],
 )
 def test_context_manager_resolves_model_instructions_from_step_models_json_entry(
     model,
@@ -340,6 +332,70 @@ def test_context_manager_resolves_model_instructions_from_step_models_json_entry
     assert "You are a deeply pragmatic, effective software engineer." in instructions
     assert "Always use apply_patch for manual code edits." in instructions
     assert "multi_tool_use.parallel" not in instructions
+
+    direct = ContextManager(replace(manager.config, code_mode_only=False))
+    code = ContextManager(replace(manager.config, code_mode_only=True))
+    assert direct.resolve_base_instructions() == instructions
+    assert "Python Code Mode" not in instructions
+    assert code.resolve_base_instructions().startswith(
+        instructions.rstrip() + "\n\n# Python Code Mode"
+    )
+
+
+def test_step_code_mode_follows_selected_metadata():
+    config = ContextConfig(model="deployment", model_slug="step-5", code_mode_only=True)
+    step = ContextManager(config).resolve_base_instructions()
+    assert step == ContextManager(
+        ContextConfig(model="vendor/step-5:local", code_mode_only=True)
+    ).resolve_base_instructions()
+    assert step.count("# Python Code Mode") == 1
+
+    manager = ContextManager(replace(config, model_slug=None))
+    assert "# Python Code Mode" not in manager.resolve_base_instructions()
+    manager.set_model("step-5")
+    assert manager.resolve_base_instructions() == step
+    manager.set_model("gpt-6.3-astra")
+    assert "# Python Code Mode" not in manager.resolve_base_instructions()
+
+
+@pytest.mark.asyncio
+async def test_step_code_mode_examples_preserve_source_lines_and_apply_patch(tmp_path):
+    context = ContextManager(ContextConfig(
+        model="step-5", code_mode_only=True, cwd=tmp_path, codex_home=tmp_path,
+    ))
+    client = ResponsesModelClient(ResponsesProviderConfig(
+        "step-5", "stepfun", "https://example.invalid/v1", None,
+    ))
+    registry = make_tools()
+    specs = registry.model_visible_specs(context.resolve_code_mode_only())
+
+    def messages(history):
+        prompt = context.build_prompt(history, specs, True)
+        request = build_outcomming_request(client._build_payload(prompt))
+        return post_process_outcomming_request(request, "stepfun")["messages"]
+
+    source = 'def greet(name):\n    return "Hi " + name\n'
+    test_source = 'from app import greet\nassert greet("Sam") == "Hello Sam"\n'
+    (tmp_path / "app.py").write_text(source)
+    (tmp_path / "test_app.py").write_text(test_source)
+    history = [UserMessage("Fix the greeting.")]
+    tool_context = ToolContext("test", (), tmp_path)
+    try:
+        system = messages(history)[0]
+        assert system["role"] == "system"
+        guide = system["content"].partition("# Python Code Mode")[2]
+        read, edit = re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
+        assert "await asyncio.gather(" in read
+        for name, example in (("read", read), ("edit", edit)):
+            call = ToolCall(name, "exec", example, tool_type="custom")
+            result = await registry.execute(call, tool_context)
+            assert not result.is_error, result.output
+            history.extend([call, result])
+        output = next(m["content"] for m in messages(history) if m["role"] == "tool")
+        assert source in output and test_source in output
+        assert (tmp_path / "app.py").read_text() == source.replace("Hi", "Hello")
+    finally:
+        await registry.runtime_environment.close()
 
 
 def test_context_manager_unmatched_model_falls_back_to_default_model_slug() -> "None":

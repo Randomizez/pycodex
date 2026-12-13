@@ -513,9 +513,15 @@ class ContextManager:
         return _normalize_int(metadata.get("auto_compact_token_limit"))
 
     def _resolve_model_instructions(self) -> "typing.Union[str, None]":
-        return self._resolve_instructions_for_slug(
+        instructions = self._resolve_instructions_for_slug(
             self.config.model_slug or self.config.model
         )
+        if instructions is not None and self.resolve_code_mode_only():
+            filename = self._model_message("code_mode_instructions_file")
+            if filename:
+                path = DEFAULT_BASE_INSTRUCTIONS_PATH.with_name(filename)
+                return instructions.rstrip() + "\n\n" + path.read_text(encoding="utf-8")
+        return instructions
 
     def _resolve_instructions_for_slug(
         self, model_slug: "typing.Union[str, None]"

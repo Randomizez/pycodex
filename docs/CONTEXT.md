@@ -67,6 +67,19 @@ AGY 工具名与 `thinkingBudget: -1`（会破坏 pycodex 工具执行或丢掉 
 不表示与官方最终请求的完整 system prompt 相同。未匹配到模型条目时 system prompt 回退到默认 slug
 `step-5`（`model_metadata` 自身仍为 `None`）；显式 prompt 配置继续优先。
 
+### Step Code Mode
+
+在 Step profile 顶层设置 `code_mode_only = true`，新会话会通过 `exec` 运行
+Python。内置 Step 模型在 `models.json` 的 `model_messages.code_mode_instructions_file`
+中引用同一份[调用指引](../pycodex/prompts/step_code_mode.md)。ContextManager 仅在
+匹配这些条目且启用 Code Mode 时将指引追加到基础提示词。普通模式沿用原模板。
+显式覆盖基础提示词或仅因模型未匹配而回退到 `step-5` 时不追加。
+
+指引演示顶层 `await`、用 `asyncio.gather` 并行读取独立文件、通过
+`text(result["output"])` 保留命令输出的换行，以及用 `tools.apply_patch`
+提交多行补丁。命令的 `session_id` 交给 `tools.write_stdin`，Python cell 的
+`cell_id` 交给 `wait`。执行语义见 [Python exec cells](RUNTIME.md#python-exec-cells)。
+
 ### GPT-6.3-Astra
 
 使用 `model = "gpt-6.3-astra"`，部署名不同时可设置 `model_slug = "gpt-6.3-astra"`。

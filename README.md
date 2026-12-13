@@ -36,6 +36,8 @@ in the browser.
   (StepFun, vLLM, gateways), Claude Messages, and Gemini API, plus the
   [`pyagy`](packages/pyagy/README.md) (Antigravity CLI wire-compatible) harness;
   switch profiles per session in the browser without restarting.
+  Set `code_mode_only = true` in a Step profile for [Python Code Mode](docs/CONTEXT.md#step-code-mode)
+  with examples for parallel shell commands and file edits.
 - **Live HTML Canvas & code/diff viewers** — agents render interactive HTML reports,
   charts, and dashboards alongside chat; inspect files, Markdown, images, and Git diffs,
   quote code back with **Insert into chat**, or use embedded VS Code (`--password`).
