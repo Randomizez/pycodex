@@ -54,6 +54,7 @@ class ResponseServer:
         outcomming_request = post_process_outcomming_request(
             outcomming_request,
             self.config.model_provider,
+            self.config.normalized_outcomming_api(),
         )
         session_id = (
             request_headers.get("x-client-request-id")

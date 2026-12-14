@@ -3,8 +3,8 @@
 Each downstream chat-completions provider may have its own payload quirks:
 extra fields, removed fields, role normalization, tool-shape tweaks, etc.
 Keep all of those provider-specific rewrites here so request translation produces
-one canonical `outcomming_request`, while `server.py` selects the
-appropriate hook from `CompatServerConfig.model_provider`.
+one canonical `outcomming_request`. The server supplies the provider and the
+outgoing API so Chat-specific fields are applied only to Chat Completions.
 """
 
 import typing
@@ -29,6 +29,7 @@ class OutgoingRequest(TypedDict):
     messages: "typing.List[ChatMessage]"
     stream: "bool"
     chat_template_kwargs: "Optional[typing.Dict[str, object]]"
+    reasoning_effort: "Optional[str]"
     max_tokens: "Optional[int]"
     tools: "Optional[typing.List[typing.Dict[str, object]]]"
     tool_choice: "Optional[object]"
@@ -70,6 +71,16 @@ def _replace_developer_messages(
     return outcomming_request
 
 
+def _promote_stepfun_chat_effort(request: "OutgoingRequest") -> "None":
+    template_kwargs = request.get("chat_template_kwargs")
+    if isinstance(template_kwargs, dict) and "reasoning_effort" in template_kwargs:
+        effort = template_kwargs.pop("reasoning_effort")
+        if isinstance(effort, str) and effort:
+            request.setdefault("reasoning_effort", effort)
+        if not template_kwargs:
+            del request["chat_template_kwargs"]
+
+
 PAYLOAD_POST_PROCESSORS: "typing.Dict[str, PayloadPostProcessor]" = {
     "stepfun": _replace_developer_messages,
     "vllm": _replace_developer_messages,
@@ -80,6 +91,7 @@ PAYLOAD_POST_PROCESSORS: "typing.Dict[str, PayloadPostProcessor]" = {
 def post_process_outcomming_request(
     outcomming_request: "OutgoingRequest",
     model_provider: "typing.Union[str, None]",
+    outcomming_api: "str" = "chat_completions",
 ) -> "OutgoingRequest":
     """Apply the provider-specific payload hook to one outgoing request.
 
@@ -100,4 +112,6 @@ def post_process_outcomming_request(
     processed_request = provider_processor(processed_request)
     if not isinstance(processed_request, dict):
         raise TypeError("payload processor must return a dict outcomming_request")
+    if provider_name == "stepfun" and outcomming_api == "chat_completions":
+        _promote_stepfun_chat_effort(processed_request)
     return processed_request
