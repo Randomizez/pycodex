@@ -7,18 +7,14 @@ import typing
 import urllib.error
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import requests
 from starlette.testclient import TestClient
 
-from responses_server import CompatServerConfig, ManagedResponseServer, ResponseServer
-from responses_server.payload_processors import (
-    PAYLOAD_POST_PROCESSORS,
-    post_process_outcomming_request,
-)
+from responses_server import CompatServerConfig, ManagedResponseServer
 from responses_server.request_translation import build_outcomming_request, inline_history_instructions
+from responses_server.payload_processors import PAYLOAD_POST_PROCESSORS
 from responses_server.tools.custom_adapter import (
     APPLY_PATCH_CHAT_DESCRIPTION,
     APPLY_PATCH_CHAT_INPUT_DESCRIPTION,
@@ -569,69 +565,6 @@ def test_responses_server_forwards_reasoning_effort_to_outcomming_chat() -> "Non
 
     without_reasoning = build_outcomming_request(base_request)
     assert "chat_template_kwargs" not in without_reasoning
-
-
-@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max", None])
-def test_stepfun_chat_serializes_reasoning_effort(effort):
-    server = ResponseServer(CompatServerConfig(model_provider="StepFun"))
-    body = {
-        "model": "step-5",
-        "input": [
-            {"type": "message", "role": "developer", "content": "Be concise."},
-            {"type": "message", "role": "user", "content": "Hello"},
-        ],
-    }
-    if effort is not None:
-        body["reasoning"] = {"effort": effort}
-    prepared = server.prepare_response(body)
-    original = deepcopy(prepared.outcomming_request)
-    with patch.object(
-        server.stream_router.transport, "_read_outcomming_chat_stream", return_value=(),
-    ) as read:
-        list(server.start_response_stream(prepared, {}))
-
-    read.assert_called_once()
-    request, _ = read.call_args[0]
-    assert request.full_url.endswith("/v1/chat/completions")
-    sent = json.loads(request.data)
-    assert sent["model"] == "step-5"
-    assert sent["messages"] == [
-        {"role": "system", "content": "Be concise."},
-        {"role": "user", "content": "Hello"},
-    ]
-    if effort is None:
-        assert "reasoning_effort" not in sent
-    else:
-        assert sent["reasoning_effort"] == effort
-    assert "chat_template_kwargs" not in sent
-    assert prepared.outcomming_request == original
-
-
-@pytest.mark.parametrize("top_level", [{}, {"reasoning_effort": "low"}], ids=["translated", "explicit"])
-def test_stepfun_chat_preserves_other_template_options_and_existing_effort(top_level):
-    request = build_outcomming_request({"model": "step-5", "reasoning": {"effort": "xhigh"}})
-    request["chat_template_kwargs"]["other"] = True
-    request.update(top_level)
-    original = deepcopy(request)
-    result = post_process_outcomming_request(request, "stepfun")
-    assert result["chat_template_kwargs"] == {"other": True}
-    assert result["reasoning_effort"] == top_level.get("reasoning_effort", "xhigh")
-    assert request == original
-
-
-@pytest.mark.parametrize("provider, api", [
-    ("stepfun", "gemini"), ("stepfun", "messages"), ("vllm", "chat_completions"),
-    ("gemini", "chat_completions"), ("other", "chat_completions"), (None, "chat_completions"),
-])
-def test_other_adapters_keep_canonical_reasoning_effort(provider, api):
-    server = ResponseServer(CompatServerConfig(model_provider=provider, outcomming_api=api))
-    prepared = server.prepare_response({"model": "test", "reasoning": {"effort": "xhigh"}})
-    with patch.object(server.stream_router.transport, "open_stream", return_value=()) as send:
-        list(server.start_response_stream(prepared, {}))
-    send.assert_called_once()
-    outgoing = send.call_args[0][0]
-    assert outgoing["chat_template_kwargs"] == {"reasoning_effort": "xhigh"}
-    assert "reasoning_effort" not in outgoing
 
 
 def test_responses_server_vllm_requests_and_returns_usage(tmp_path) -> "None":

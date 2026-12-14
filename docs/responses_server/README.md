@@ -47,10 +47,9 @@ assistant 正文。
 避免适配层暂存工具参数时触发客户端读空闲超时。只有下游实际收到数据才转发保活，
 没有数据的连接仍会超时；参数校验完成前不会发布工具调用。
 
-配置 `model_provider = "stepfun"` 和 `compat_api = "chat_completions"` 时，
-Responses 请求里的 `reasoning.effort` 会原样写入 Chat 请求的顶层 `reasoning_effort`。
-省略档位时，Chat 请求也省略该字段。vLLM 使用 `chat_template_kwargs.reasoning_effort`，
-供其 Responses renderer 渲染 prompt。[StepFun Chat API](https://platform.stepfun.com/docs/zh/api-reference/chat/chat-completion-create.md)
+Responses 请求里的 `reasoning.effort` 会转换为下游 chat 请求的
+`chat_template_kwargs.reasoning_effort`。这与 vLLM Responses renderer 的
+prompt 渲染路径一致，也保留 provider 自定义 effort 值（例如 `max`）。
 
 Messages 的输入用量包含普通输入、缓存写入和缓存读取 token，缓存读取量同时
 映射到 `input_tokens_details.cached_tokens`，并保留原生缓存字段。输入与输出

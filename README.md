@@ -36,7 +36,6 @@ in the browser.
   (StepFun, vLLM, gateways), Claude Messages, and Gemini API, plus the
   [`pyagy`](packages/pyagy/README.md) (Antigravity CLI wire-compatible) harness;
   switch profiles per session in the browser without restarting.
-  StepFun Chat Completions sends the selected reasoning effort in the top-level `reasoning_effort` field.
 - **Live HTML Canvas & code/diff viewers** — agents render interactive HTML reports,
   charts, and dashboards alongside chat; inspect files, Markdown, images, and Git diffs,
   quote code back with **Insert into chat**, or use embedded VS Code (`--password`).
