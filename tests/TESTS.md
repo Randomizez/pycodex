@@ -226,6 +226,11 @@ Markdown 预览的相对目录、裸文件名不自动变成域名、明确 URL 
   对端 `.env` 密钥轮换恢复（不污染全局 `os.environ`）、本机配置损坏时降级选择对端 profile、离线缓存恢复与持久化节点身份，
   以及无密码工作区与隧道路径的 403/1008 鉴权边界。`test_router.py` 还覆盖节点只读 `meta`（`version`/`started_at`/`direct_tls`）注册展示、本地与经 Router 隧道内带 `POST /api/reload` 自动重建 `RouterClient`（不自锁当前请求）、以及受信任 Agent API 按指定 profile 创建/清理协作会话。节点/profile 二级选择弹窗的独立 Node
   测试手动运行：`node packages/pycodex-ws/tests/workspace_peer_dialog.mjs`。
+- `test_peer_delta.py` 覆盖 PXD1 帧、字节级差分、解压与操作数上限、双端 LRU、环境变量解析与禁用及并发访问。
+  `test_peer_profiles.py` 通过真实中继和直连核对原生 JSON、pyagy gzip 和任意 URL 的二进制请求。
+  覆盖 `peer_request`、`forward_peer` 和 loopback 桥的 POST、PUT、PATCH 自动差分、
+  逐字节还原、单次 428 回退、旧端兼容、调用方与目标隔离、环境变量关闭路径及上游控制头过滤。
+  `test_router.py` 另验证隧道调用方身份只取自已认证的打开消息。
 - `test_doctor.py` 验证诊断报告显示顶层默认 selector 选中的 profile。
 - `ResponsesModelClient` 默认 `stream_max_retries = 5`。CLI/REPL 测试若要求
   “先报错，再由下一句 `go on` 继续”，fixture 的 provider 配置必须设

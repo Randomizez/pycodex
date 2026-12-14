@@ -977,7 +977,12 @@ derived from the target's `identity_key` and bound to `cert_sha256`), and
 `node_id` over a standby or newly connected `/tunnel/data` channel with
 `scope["pycodex.peer_access"] = True` and full caller headers preserved,
 restricted by `peer_profile_request` to `GET /api/peer-profiles*` and
-`/api/peer-proxy`). `peer_forward` sends cold requests immediately over
+`/api/peer-proxy`). The router puts the verified caller's full device ID in
+the opening's `peer_caller_id`. The receiving client discards any caller ID
+in the forwarded scope and accepts only a valid ID from a peer opening.
+Direct connections obtain the same ID from the verified ticket. Both paths
+populate `scope["pycodex.peer_caller_id"]` for the provider.
+`peer_forward` sends cold requests immediately over
 `/tunnel/peer` while probing direct candidates over pinned TLS (1.2+,
 negotiating TLS 1.3 when supported) in the
 background (verifying `cert_sha256` before sending HTTP Upgrade / `ticket`,
@@ -1060,6 +1065,90 @@ Profile configuration and credentials stay on the device serving the request.
   in `<codex-home>/peer-profiles-cache/` so saved peer tabs restore history
   while offline, and degraded local or uncached peer tabs promote on demand once
   local config or the router connection becomes available.
+
+#### Delta Proxy v1
+
+The peer tunnel automatically reuses request bytes on `POST`, `PUT` and `PATCH`
+to `/api/peer-proxy`. Both `X-Peer-Target-Url` and `X-Peer-Profile` work with
+`RouterClient.peer_request` (buffered), `RouterClient.forward_peer` (ASGI) and
+their module-level functions `peer_http_request` and `peer_forward`. The
+profile loopback bridge uses the same encoder and cache. This runs above
+direct/relay selection and leaves response streaming intact. A caller that
+explicitly supplies `X-Peer-Delta-Mode` or `X-Peer-Delta-Store` controls the
+wire protocol directly and receives the peer's Ack or error for that request.
+
+The client buffers at most 8 MiB of eligible request data. It skips chunked
+transfers, unknown-length streams, multipart uploads, `Cache-Control: no-store`,
+and unsupported encodings. A single complete ASGI event can qualify without
+a length header. Plaintext must be 16 KiB to 8 MiB inclusive. Gzip decoding is
+bounded and accepts one complete member. Invalid or oversized compressed bodies
+pass through unchanged. The codec never parses or reserializes the JSON.
+
+1. A full upload keeps its original bytes and headers. The client adds
+   `X-Peer-Delta-Store: v1` and `X-Peer-Delta-Plain-Sha256` (lowercase hex).
+   The provider verifies and caches the plaintext if possible. Failure to store
+   never blocks the original upstream request.
+2. A response below 500 with `X-Peer-Delta-Ack: v1:<plaintext sha256>` confirms
+   that exact baseline. Without the matching Ack, including with older peers,
+   a fresh client continues sending full requests.
+3. The client uses `X-Peer-Delta-Mode: v1` only if the patch is strictly smaller
+   than 70% of the original request body on the wire, including any compression.
+   It sends an `application/octet-stream` body without content encoding plus
+   `X-Peer-Delta-Base`, `X-Peer-Delta-Plain-Sha256`, `X-Peer-Delta-Plain-Len`
+   and `X-Peer-Delta-Orig-Content-Type` (empty for an absent content type).
+   The provider checks the recovered length and SHA-256 before calling the
+   upstream. It sends the exact plaintext with the original content type and
+   no gzip header. The same checks cover `X-Peer-Profile` and `X-Peer-Target-Url`.
+4. A missing baseline, malformed patch or hash mismatch produces HTTP 428 with
+   `X-Peer-Delta-Error` set to `miss`, `invalid` or `hash_mismatch` before any
+   upstream call. The client discards that response, evicts just the refused
+   baseline and resends the original full upload once, even if the connection
+   drops after the rejection headers. This replay is independent of the
+   bridge's offline 503 backoff budget. Ordinary disconnects retain the 4 MiB
+   replay limit and the existing committed-request and response-start rules.
+   Automatic callers and the upstream receive no `X-Peer-Delta-*` headers.
+   Upstream 428 responses
+   cannot request a replay.
+
+The binary frame begins with `PXD1`, one flags byte and a big-endian 24-bit
+operation count (at most 4,096). Bit 0 denotes a gzip-compressed operation
+stream. `0x01` carries a baseline offset and copy length. `0x02` carries
+a length followed by that many literal bytes. All offsets and lengths are
+big-endian uint32 values. The decoder rejects unknown flags, truncated or
+trailing data, empty operations and out-of-bounds copies.
+Decompression is capped at the declared output size
+plus nine bytes per operation.
+
+The encoder copies a non-overlapping common prefix and suffix. For target
+middles larger than 32 KiB it looks for 64-byte anchors spaced 4 KiB apart,
+checks aligned local windows first, backs off global resynchronization probes
+exponentially with a bounded miss budget, and extends matches in both
+directions. At the operation limit it emits the remaining bytes as a single
+literal. It tries level-1 gzip on streams over 1 KiB through 512 KiB, sampling
+the head and tail of streams over 8 KiB to skip incompressible data, and keeps
+gzip only if smaller.
+
+Both caches are in-memory LRUs. The provider keys entries by authenticated caller
+ID and digest, with a 64 MiB / 32-entry limit and 900-second expiry from storage.
+Older routers without a caller ID share the `__relay__` namespace, so separate
+caller isolation on relays requires updated routers and receiving clients.
+Each router client keeps up to six confirmed entries per node and selector
+within a shared 32 MiB budget. A profile uses its existing selector. A free
+URL uses a separate SHA-256 key over the exact target URL, peer subpath and
+request query bytes. The cache compares the first 4 KiB fingerprint, then
+the shared prefix.
+Both cache budgets are read from environment variables when the provider or
+router client initializes (non-negative integers; invalid values warn and fall
+back to defaults; `0` disables caching on that side without buffering or
+hashing eligible uploads):
+- `PYCODEX_PEER_DELTA_SERVER_MAX_MB` (default `64`)
+- `PYCODEX_PEER_DELTA_SERVER_MAX_ENTRIES` (default `32`)
+- `PYCODEX_PEER_DELTA_SERVER_TTL_SECONDS` (default `900`)
+- `PYCODEX_PEER_DELTA_CLIENT_MAX_MB` (default `32`)
+- `PYCODEX_PEER_DELTA_CLIENT_MAX_PER_KEY` (default `6`)
+Local statistics count delta selections, full selections, 428 fallbacks,
+eligible plaintext bytes and encoded body bytes including full fallbacks.
+They exclude transport retries, HTTP headers and WebSocket framing.
 
 ### External Call
 

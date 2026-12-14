@@ -45,7 +45,9 @@ from pycodex.utils.http_headers import build_http_headers
 from pycodex.utils.model_metadata import load_models_by_slug
 import pycodex_router.client as _router_client_mod
 from pycodex_router.client import (
-    peer_forward,
+    forward_peer_proxy,
+    forward_peer_wire,
+    peer_delta_cache,
     peer_http_request,
     peer_list_nodes,
     router_client_loop,
@@ -57,6 +59,15 @@ from pycodex_router.protocol import (
 )
 from responses_server.config import CompatServerConfig
 
+from .peer_delta import (
+    DELTA_MAX_PLAIN_BYTES,
+    DELTA_METHODS,
+    DELTA_MIN_PLAIN_BYTES,
+    DELTA_PROTOCOL_VERSION,
+    ServerDeltaCache,
+    cacheable_plain,
+    decode_delta,
+)
 from .sessions import (
     ThreadedWorkspaceInteractiveSession,
     WorkspaceInteractiveSession,
@@ -91,7 +102,10 @@ _HOP_BY_HOP_HEADERS = frozenset(
     )
 )
 _STRIPPED_RESPONSE_HEADERS = _HOP_BY_HOP_HEADERS | frozenset(
-    ("content-encoding", "content-length", "x-pycodex-peer-tunnel-error")
+    (
+        "content-encoding", "content-length", "x-pycodex-peer-tunnel-error",
+        "x-peer-delta-ack", "x-peer-delta-error",
+    )
 )
 _PEER_OFFLINE_RETRY_DELAYS = (0.5, 1.0, 2.0, 3.5, 5.0)
 _TRANSIENT_TUNNEL_503_MESSAGES = frozenset(
@@ -278,7 +292,8 @@ def _filter_response_headers(raw_pairs) -> "typing.List[typing.Tuple[str, str]]"
     filtered = []
     for raw_name, raw_value in pairs_list:
         name = raw_name.decode("latin-1") if isinstance(raw_name, bytes) else str(raw_name)
-        if name.lower() in blocked:
+        lower = name.lower()
+        if lower in blocked or lower.startswith("x-peer-delta-"):
             continue
         value = raw_value.decode("latin-1") if isinstance(raw_value, bytes) else str(raw_value)
         filtered.append((name, value))
@@ -543,6 +558,14 @@ def _parse_bridge_path(raw_path: str) -> "typing.Tuple[str, str, str]":
     raise ValueError("invalid peer profile selector")
 
 
+def _sha256(body: bytes) -> str:
+    return hashlib.sha256(body).hexdigest()
+
+
+def _delta_error(reason: str) -> Response:
+    return Response(status_code=428, headers={"X-Peer-Delta-Error": reason})
+
+
 def _make_bridge_receive(receive, bridge_loop, router_loop, on_disconnect=None):
     pending_msgs = deque()
     active_waiter = [None]
@@ -664,6 +687,11 @@ class PeerLoopbackBridge:
         return self._router_client_getter()
 
     @property
+    def _delta_cache(self):
+        client = self.router_client
+        return None if client is None else peer_delta_cache(client)
+
+    @property
     def port(self) -> "typing.Optional[int]":
         return self._port
 
@@ -769,7 +797,8 @@ class PeerLoopbackBridge:
             await _send_json_asgi(send, 400, {"error": {"message": str(exc)}})
             return
 
-        if self.router_client is None:
+        router_client = self.router_client
+        if router_client is None:
             await _send_json_asgi(
                 send, 503, {"error": {"message": "router tunnel is not connected"}}
             )
@@ -804,6 +833,19 @@ class PeerLoopbackBridge:
             "client": ("127.0.0.1", 0),
             "server": ("127.0.0.1", self._port or 0),
         }
+        async def send_local(event):
+            if event["type"] == "http.response.start":
+                event = _format_response_start(event)
+            await send(event)
+
+        # Keep one offline retry budget across the delta and the full replay.
+        forward = partial(self._forward_with_retries, node_id, deque(_PEER_OFFLINE_RETRY_DELAYS))
+        await forward_peer_proxy(
+            peer_delta_cache(router_client), node_id, peer_scope, receive, send_local,
+            forward, raw_headers,
+        )
+
+    async def _forward_with_retries(self, node_id, delays, peer_scope, receive, send):
         bridge_loop = asyncio.get_running_loop()
         started = False
         disconnected = False
@@ -812,6 +854,7 @@ class PeerLoopbackBridge:
         body_complete = False
         unreplayable = False
         disconnect_waiter: "typing.Optional[asyncio.Task]" = None
+        max_buf = getattr(_router_client_mod, "_MAX_RETRY_BUFFER_BYTES", 4 * 1024 * 1024)
 
         def _mark_disconnected():
             nonlocal disconnected
@@ -844,13 +887,11 @@ class PeerLoopbackBridge:
                 return
             await asyncio.sleep(delay)
 
-        delays = tuple(_PEER_OFFLINE_RETRY_DELAYS)
         last_offline: "typing.Optional[typing.Tuple[typing.Optional[typing.Dict[str, typing.Any]], bytes, str]]" = None
         try:
-            for attempt_idx in range(len(delays) + 1):
+            while True:
                 if disconnected:
                     return
-                can_retry_later = attempt_idx < len(delays) and not unreplayable
                 router_client = self.router_client
                 router_loop = router_client_loop(router_client)
                 if (
@@ -860,8 +901,8 @@ class PeerLoopbackBridge:
                     or not router_loop.is_running()
                 ):
                     last_offline = (None, b"", "router tunnel is not connected")
-                    if router_client is not None and can_retry_later:
-                        await _sleep_or_disconnect(delays[attempt_idx])
+                    if router_client is not None and delays and not unreplayable:
+                        await _sleep_or_disconnect(delays.popleft())
                         continue
                     break
 
@@ -891,11 +932,6 @@ class PeerLoopbackBridge:
                         body_complete = True
                     if not unreplayable:
                         chunk_len = len(msg.get("body", b""))
-                        max_buf = getattr(
-                            _router_client_mod,
-                            "_MAX_RETRY_BUFFER_BYTES",
-                            4 * 1024 * 1024,
-                        )
                         if recorded_bytes + chunk_len <= max_buf:
                             recorded_chunks.append(msg)
                             recorded_bytes += chunk_len
@@ -924,20 +960,19 @@ class PeerLoopbackBridge:
                     if event["type"] == "http.response.start":
                         if (
                             event["status"] == 503
-                            and attempt_idx < len(delays)
+                            and delays
                             and not unreplayable
                         ):
                             held_503_start = event
                             return
                         started = True
-                        event = _format_response_start(event)
                     elif held_503_start is not None and event["type"] == "http.response.body":
                         chunk = event.get("body", b"")
                         if chunk:
                             held_503_body.extend(chunk)
                         more = bool(event.get("more_body", False))
                         if len(held_503_body) > 1024 or unreplayable:
-                            start_ev = _format_response_start(held_503_start)
+                            start_ev = held_503_start
                             held_503_start = None
                             started = True
                             await _send_downstream(start_ev)
@@ -959,7 +994,7 @@ class PeerLoopbackBridge:
                             last_offline = (held_503_start, body_bytes, "")
                             held_503_start = None
                             return
-                        start_ev = _format_response_start(held_503_start)
+                        start_ev = held_503_start
                         held_503_start = None
                         started = True
                         await _send_downstream(start_ev)
@@ -974,7 +1009,7 @@ class PeerLoopbackBridge:
                     await _send_downstream(event)
 
                 fut = asyncio.run_coroutine_threadsafe(
-                    peer_forward(
+                    forward_peer_wire(
                         router_client,
                         node_id,
                         dict(peer_scope),
@@ -994,14 +1029,15 @@ class PeerLoopbackBridge:
                     if held_503_start is not None:
                         if (
                             _has_tunnel_error_header(held_503_start.get("headers", ()))
-                            and attempt_idx < len(delays)
+                            and not getattr(exc, "committed", False)
+                            and delays
                             and not unreplayable
                         ):
                             held_503_start = None
                             last_offline = (None, b"", str(exc))
-                            await _sleep_or_disconnect(delays[attempt_idx])
+                            await _sleep_or_disconnect(delays.popleft())
                             continue
-                        start_ev = _format_response_start(held_503_start)
+                        start_ev = held_503_start
                         partial_body = bytes(held_503_body)
                         held_503_start = None
                         started = True
@@ -1019,18 +1055,18 @@ class PeerLoopbackBridge:
                     if (
                         isinstance(exc, OSError)
                         and not getattr(exc, "committed", False)
-                        and attempt_idx < len(delays)
+                        and delays
                         and not unreplayable
                     ):
-                        await _sleep_or_disconnect(delays[attempt_idx])
+                        await _sleep_or_disconnect(delays.popleft())
                         continue
                     break
                 finally:
                     await cleanup_bridge_receive()
 
                 if intercepted_offline:
-                    if attempt_idx < len(delays) and not unreplayable:
-                        await _sleep_or_disconnect(delays[attempt_idx])
+                    if delays and not unreplayable:
+                        await _sleep_or_disconnect(delays.popleft())
                         continue
                     break
                 return
@@ -1038,7 +1074,7 @@ class PeerLoopbackBridge:
             if not started and not disconnected and last_offline is not None:
                 start_ev, body_bytes, err_msg = last_offline
                 if start_ev is not None:
-                    await send(_format_response_start(start_ev))
+                    await send(start_ev)
                     await send(
                         {
                             "type": "http.response.body",
@@ -1419,6 +1455,7 @@ class PeerProfileProvider:
         self.vllm_endpoint = vllm_endpoint
         self._lock = threading.Lock()
         self._model_catalog = None
+        self._delta_cache = ServerDeltaCache.from_env()
         self._http_session = requests.Session()
         adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
         self._http_session.mount("http://", adapter)
@@ -1788,6 +1825,82 @@ class PeerProfileProvider:
             default_sse_no_cache=True,
         )
 
+    async def _proxy_body(
+        self, request: Request, url: str, headers: "typing.Dict[str, str]",
+        timeout: "typing.Tuple[float, float]", allow_redirects: bool,
+        forbidden_ports: "typing.Set[int]",
+    ) -> Response:
+        raw_body = bytes(await request.body())
+        incoming = request.headers
+        mode = incoming.get("x-peer-delta-mode")
+        store = incoming.get("x-peer-delta-store")
+        digest = incoming.get("x-peer-delta-plain-sha256", "")
+        caller_id = request.scope.get("pycodex.peer_caller_id", "__relay__")
+        plain = None
+        ack = False
+        # A duplicate control field has no unambiguous value. A bad Store
+        # still forwards the original body, while a bad Mode must stop here.
+        if mode is not None or store is not None:
+            controls = [
+                name for name in incoming.keys()
+                if name.startswith("x-peer-delta-") or name in ("content-type", "content-encoding")
+            ]
+            if len(controls) != len(set(controls)):
+                if mode is not None:
+                    return _delta_error("invalid")
+                store = None
+        if mode is not None:
+            base_sha = incoming.get("x-peer-delta-base", "")
+            size = incoming.get("x-peer-delta-plain-len", "")
+            content_type = incoming.get("x-peer-delta-orig-content-type")
+            if (
+                request.method not in DELTA_METHODS
+                or mode != DELTA_PROTOCOL_VERSION
+                or store is not None
+                or incoming.get("content-type", "").lower() != "application/octet-stream"
+                or "content-encoding" in incoming
+                or content_type is None
+                or re.search(r"[\x00-\x1f\x7f]", content_type)
+                or not re.fullmatch("[0-9a-f]{64}", base_sha)
+                or not re.fullmatch("[0-9a-f]{64}", digest)
+                or not re.fullmatch("[0-9]{1,7}", size)
+                or not DELTA_MIN_PLAIN_BYTES <= int(size) <= DELTA_MAX_PLAIN_BYTES
+            ):
+                return _delta_error("invalid")
+            base = self._delta_cache.get(caller_id, base_sha)
+            if base is None:
+                return _delta_error("miss")
+            try:
+                plain = await run_in_threadpool(decode_delta, base, raw_body, int(size))
+            except ValueError:
+                return _delta_error("invalid")
+            raw_body = plain
+            for name in list(headers):
+                if name.lower() in ("content-type", "content-encoding"):
+                    del headers[name]
+            if content_type:
+                headers["Content-Type"] = content_type
+        elif (
+            self._delta_cache.enabled
+            and request.method in DELTA_METHODS and store == DELTA_PROTOCOL_VERSION
+            and re.fullmatch("[0-9a-f]{64}", digest)
+        ):
+            encoding = incoming.get("content-encoding", "").strip().lower()
+            plain = await run_in_threadpool(cacheable_plain, raw_body, encoding)
+
+        if plain is not None:
+            if await run_in_threadpool(_sha256, plain) == digest:
+                ack = self._delta_cache.put(caller_id, digest, plain)
+            elif mode is not None:
+                return _delta_error("hash_mismatch")
+
+        response = await self._execute_upstream_proxy(
+            request.method, url, headers, raw_body, timeout, allow_redirects, forbidden_ports
+        )
+        if ack and response.status_code < 500:
+            response.headers["X-Peer-Delta-Ack"] = DELTA_PROTOCOL_VERSION + ":" + digest
+        return response
+
     async def _handle_peer_proxy(self, request: Request) -> Response:
         raw_target_url = request.headers.get("x-peer-target-url")
         raw_profile = request.headers.get("x-peer-profile")
@@ -1826,9 +1939,8 @@ class PeerProfileProvider:
             else:
                 read_timeout = max(self.timeout_seconds, 300.0)
             timeout = (max(self.timeout_seconds, 1.0), read_timeout)
-            raw_body = bytes(await request.body())
-            return await self._execute_upstream_proxy(
-                request.method, url, headers, raw_body, timeout, allow_redirects, forbidden_ports
+            return await self._proxy_body(
+                request, url, headers, timeout, allow_redirects, forbidden_ports
             )
 
         try:
@@ -1883,6 +1995,8 @@ class PeerProfileProvider:
         )
         for h_name, h_val in creds.http_headers.items():
             lower_h = h_name.lower()
+            if lower_h.startswith("x-peer-delta-"):
+                continue
             if harness == "pyagy" and lower_h in ("user-agent", "x-goog-api-client"):
                 continue
             if lower_h in _REQUEST_PROTECTED_HEADERS and _has_header_ci(headers, h_name):
@@ -1903,10 +2017,7 @@ class PeerProfileProvider:
             max(self.timeout_seconds, 1.0),
             max(provider_cfg.effective_stream_idle_timeout_seconds(), self.timeout_seconds),
         )
-        raw_body = bytes(await request.body())
-        return await self._execute_upstream_proxy(
-            request.method, url, headers, raw_body, timeout, False, forbidden_ports
-        )
+        return await self._proxy_body(request, url, headers, timeout, False, forbidden_ports)
 
     def _list_profiles_sync(self) -> "typing.Tuple[typing.List[str], typing.Optional[str]]":
         selected = read_codex_config(self.config_path, self.launch_profile)

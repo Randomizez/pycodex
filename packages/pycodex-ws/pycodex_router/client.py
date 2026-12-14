@@ -1,5 +1,6 @@
 import asyncio
 from collections import deque
+from functools import partial
 import logging
 import os
 from pathlib import Path
@@ -14,12 +15,14 @@ from websockets.legacy.client import connect
 from pycodex.utils.compat import importlib_metadata
 from .direct import direct_peer_forward, ensure_direct_runtime, stop_direct_runtime
 from .protocol import (
+    NODE_ID_RE,
     decode,
     device_id,
     encode,
     is_loopback_host,
     normalize_api_url,
     parse_tunnel_target,
+    route_path,
     router_api_allows_credentials,
     send_event,
     tunnel_url,
@@ -308,7 +311,119 @@ async def _relay_client_http(ch, receive, send, state=None, send_disconnect=Fals
     return state.reusable
 
 
+def peer_delta_cache(client):
+    """One shared quota for all HTTP proxy calls on this router client."""
+    # The workspace imports this module while constructing the ASGI app.
+    from workspace_server.peer_delta import ClientDeltaCache
+
+    if not hasattr(client, "_delta_cache"):
+        vars(client).setdefault("_delta_cache", ClientDeltaCache.from_env())
+    return client._delta_cache
+
+
+async def forward_peer_proxy(cache, node_id, scope, receive, send, forward, raw_headers=None):
+    """Apply Delta Proxy once, above direct/relay selection and transport retries."""
+    from workspace_server.peer_delta import (
+        DELTA_MAX_PLAIN_BYTES, DELTA_METHODS, DELTA_PROTOCOL_VERSION, DeltaUpload, upload_options,
+    )
+
+    original = [(k.lower(), v) for k, v in scope["headers"]]
+    if any(k in (b"x-peer-delta-mode", b"x-peer-delta-store") for k, _ in original):
+        # Explicit protocol callers need the unmodified Ack or error.
+        return await forward(scope, receive, send)
+    original = [pair for pair in original if not pair[0].startswith(b"x-peer-delta-")]
+    options = None
+    if getattr(cache, "enabled", True) and scope["method"] in DELTA_METHODS:
+        options = upload_options(original, scope.get("query_string", b""), raw_headers)
+    chunks = []
+    upload = None
+    if options is not None:
+        selector, encoding, has_length = options
+        size = 0
+        while True:
+            msg = await receive()
+            if msg["type"] == "http.disconnect":
+                return
+            body = msg.get("body", b"")
+            more = msg.get("more_body", False)
+            if body or not more:
+                chunks.append(msg)
+            size += len(body)
+            if size > DELTA_MAX_PLAIN_BYTES or (more and not has_length):
+                break
+            if not more:
+                upload = await asyncio.get_running_loop().run_in_executor(
+                    None, DeltaUpload.prepare, cache, node_id, selector, chunks, encoding,
+                )
+                break
+
+    disconnected = False
+    while True:
+        headers = original if upload is None else upload.headers(original)
+        pending = deque(chunks)
+        if upload is not None and upload.patch is not None:
+            pending = deque([{"type": "http.request", "body": upload.patch, "more_body": False}])
+        retry_full = False
+        started = False
+
+        async def read():
+            nonlocal disconnected
+            if pending:
+                return pending.popleft()
+            event = await receive()
+            if event["type"] == "http.disconnect":
+                disconnected = True
+            return event
+
+        async def write(event):
+            nonlocal retry_full, started
+            if retry_full:
+                return
+            if event["type"] == "http.response.start":
+                raw = event.get("headers", ())
+                if upload is not None and not started:
+                    controls = {k.lower(): v for k, v in raw}
+                    if (
+                        upload.base_sha is not None and event["status"] == 428
+                        and b"x-peer-delta-error" in controls
+                    ):
+                        retry_full = True
+                        return
+                    ack = (DELTA_PROTOCOL_VERSION + ":" + upload.sha256).encode("ascii")
+                    if event["status"] < 500 and controls.get(b"x-peer-delta-ack") == ack:
+                        cache.acknowledge(node_id, selector, upload.sha256, upload.plain)
+                started = True
+                event = dict(event, headers=[
+                    pair for pair in raw if not pair[0].lower().startswith(b"x-peer-delta-")
+                ])
+            await send(event)
+
+        try:
+            await forward(dict(scope, headers=headers), read, write)
+        except OSError:
+            # An authenticated 428 already established that the peer never
+            # submitted the patch upstream, even if its response body is lost.
+            if not retry_full:
+                raise
+        if not retry_full or disconnected:
+            return
+        cache.fallback(node_id, selector, upload.base_sha, size)
+        upload = DeltaUpload(upload.plain, upload.sha256)
+
+
 async def peer_forward(client, target_node_id, scope, receive, send):
+    if client is None or not client.connected:
+        raise OSError("router tunnel is not connected")
+    if scope["type"] == "http" and route_path(scope) == "/api/peer-proxy":
+        await forward_peer_proxy(
+            peer_delta_cache(client), target_node_id, scope, receive, send,
+            partial(forward_peer_wire, client, target_node_id),
+        )
+    else:
+        await forward_peer_wire(client, target_node_id, scope, receive, send)
+
+
+async def forward_peer_wire(client, target_node_id, scope, receive, send):
     if client is None or not client.connected:
         raise OSError("router tunnel is not connected")
     recv = _BufferedReceive(receive)
@@ -786,6 +901,13 @@ class RouterClient:
             raise ValueError("unsupported router request type")
         scope["pycodex.agent_access"] = opening.get("agent_access") is True
         scope["pycodex.peer_access"] = opening.get("peer_access") is True
+        scope.pop("pycodex.peer_caller_id", None)
+        caller_id = opening.get("peer_caller_id")
+        if (
+            scope["pycodex.peer_access"] and isinstance(caller_id, str)
+            and NODE_ID_RE.fullmatch(caller_id)
+        ):
+            scope["pycodex.peer_caller_id"] = caller_id
 
         disconnected = False
         recv_lock = asyncio.Lock()

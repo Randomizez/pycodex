@@ -280,7 +280,7 @@ class _DirectPeerRuntime:
         if verified is None:
             await _quiet_close(ws, 1008)
             return
-        _caller_id, exp = verified
+        caller_id, exp = verified
         self.inbound_channels.add(ws)
         try:
             first = True
@@ -301,6 +301,7 @@ class _DirectPeerRuntime:
                     return
                 clean_scope["pycodex.agent_access"] = False
                 clean_scope["pycodex.peer_access"] = True
+                clean_scope["pycodex.peer_caller_id"] = caller_id
                 await ws.send(encode({"type": "open.ack"}))
                 if not await self._serve_http(ws, clean_scope):
                     return

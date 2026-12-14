@@ -3761,6 +3761,34 @@ def test_load_node_identity_key_persists_and_validates(tmp_path):
     assert load_node_identity_key(saved_path) == first
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller,peer_access,expected", [
+    ("a" * 52, True, "a" * 52),
+    ("a" * 52, False, None),
+    (None, True, None),
+    ("short", True, None),
+    ("0" * 52, True, None),
+    (123, True, None),
+])
+async def test_peer_caller_id_comes_only_from_the_authenticated_opening(
+    caller, peer_access, expected,
+):
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(scope.get("pycodex.peer_caller_id"))
+
+    client = RouterClient(app, "key@127.0.0.1:6000", "test", 6001, list)
+    opening = {
+        "type": "open", "peer_access": peer_access,
+        "scope": {"type": "http", "pycodex.peer_caller_id": "b" * 52},
+    }
+    if caller is not None:
+        opening["peer_caller_id"] = caller
+    await client._dispatch_opening(None, opening)
+    assert seen == [expected]
+
+
 async def test_peer_tunnel_relays_authorized_requests_reuses_channels_and_supports_legacy_peers(
     tmp_path,
 ):
@@ -3771,6 +3799,7 @@ async def test_peer_tunnel_relays_authorized_requests_reuses_channels_and_suppor
         seen.append(
             {
                 "trusted": trusted_peer_request(request.scope),
+                "caller": request.scope.get("pycodex.peer_caller_id"),
                 "auth": request.headers.get("authorization"),
                 "cookie": request.headers.get("cookie"),
                 "query": request.url.query,
@@ -3926,6 +3955,7 @@ async def test_peer_tunnel_relays_authorized_requests_reuses_channels_and_suppor
             assert seen == [
                 {
                     "trusted": True,
+                    "caller": caller.node_id,
                     "auth": "Bearer upstream-secret",
                     "cookie": "session=keep-me",
                     "query": "mode=stream",

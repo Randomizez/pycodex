@@ -1075,6 +1075,7 @@ class Router:
                     "scope": clean_scope,
                     "agent_access": False,
                     "peer_access": True,
+                    "peer_caller_id": caller.id,
                 }
                 try:
                     async with self.peer_connection(target_id, opening) as target_ws:

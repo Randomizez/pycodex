@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import secrets
 import socket
 import time
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import httpx
@@ -22,13 +24,19 @@ from websockets.legacy.client import connect
 from pycodex_router.client import RouterClient
 from pycodex_router.protocol import decode, encode, parse_target, tunnel_url
 from pycodex_router.server import create_app as create_router_app, create_tunnel_app
+from responses_server.transport import encode_gemini_request_body
 from tests.responses_server.fake_chat_completions_server import RunningASGITestServer
 from workspace_server import WorkspaceStateStore, build_parser
 from workspace_server import app as app_module
+from workspace_server import peer_delta
 from workspace_server.owned_process import run_owned_server
-from workspace_server.peer_profiles import PEER_BRIDGE_API_KEY_ENV, PeerProfileProvider
+from workspace_server.peer_profiles import (
+    PEER_BRIDGE_API_KEY_ENV, PeerLoopbackBridge, PeerProfileProvider,
+)
 
-from test_router import client_target, eventually, ip_browser, login, serve, verify_device
+from test_router import (
+    client_target, eventually, ip_browser, login, serve, serve_router, verify_device, workspace_app,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -122,6 +130,803 @@ async def serve_router_node(app, target: str, name: str, identity_key=None):
             yield client, local_url
         finally:
             await client.close()
+
+
+@asynccontextmanager
+async def _delta_tunnel(tmp_path):
+    """Real HTTP loopback bridge, authenticated peers and a raw HTTP upstream."""
+    received = []
+    upstream = []
+    stream_gate = asyncio.Event()
+
+    async def endpoint(request):
+        upstream.append((dict(request.headers), await request.body()))
+        if request.url.path.endswith("/spoof"):
+            return Response(b"provider error", status_code=428, headers={
+                "X-Peer-Delta-Error": "miss", "X-Peer-Delta-Ack": "v1:forged",
+                "X-Peer-Delta-Other": "internal",
+            })
+        if request.url.path.endswith("/failed"):
+            return Response(b"unavailable", status_code=502)
+        if request.url.path.endswith("/stream"):
+            async def stream():
+                yield b"data: first\n\n"
+                await stream_gate.wait()
+                yield b"data: last\n\n"
+
+            return StreamingResponse(stream(), media_type="text/event-stream")
+        return Response(b"data: ok\n\n", media_type="text/event-stream", headers={
+            "X-Test-Method": request.method,
+            "X-Test-Path": request.url.path,
+            "X-Test-Query": request.url.query,
+        })
+
+    class RecordingProvider(PeerProfileProvider):
+        async def _handle_peer_proxy(self, request):
+            record = {
+                "headers": dict(request.headers), "wire": await request.body(),
+                "caller": request.scope.get("pycodex.peer_caller_id"),
+            }
+            received.append(record)
+            response = await super()._handle_peer_proxy(request)
+            record["status"] = response.status_code
+            record["response"] = dict(response.headers)
+            return response
+
+    upstream_app = Starlette(routes=[
+        Route("/{name:path}", endpoint, methods=["POST", "PUT", "PATCH", "DELETE"]),
+    ])
+    gate = create_router_app("router-password")
+    async with serve(upstream_app) as url, serve_router(gate) as (_, target):
+        config = tmp_path / "config.toml"
+        config.write_text(
+            'model = "native"\nmodel_provider = "local"\n'
+            '[model_providers.local]\nbase_url = "' + url + '/v1"\n'
+            '[profiles.agy]\nharness = "pyagy"\ncompat_api = "gemini"\n'
+            'model = "gemini-3.1-pro-high"\nmodel_provider = "google"\n'
+            '[profiles.agy.model_providers.google]\nbase_url = "' + url + '/v1beta"\n',
+            encoding="utf-8",
+        )
+        provider = RecordingProvider(config)
+        local_app, _ = workspace_app(tmp_path / "local")
+        remote_app, _ = workspace_app(tmp_path / "remote", peer_provider=provider)
+        async with serve_router_node(local_app, target, "caller") as (client, _), \
+                serve_router_node(remote_app, target, "provider") as (remote, _):
+            bridge = local_app.state.peer_bridge
+            auth = {"Authorization": "Bearer " + os.environ[PEER_BRIDGE_API_KEY_ENV]}
+            async with httpx.AsyncClient(headers=auth, trust_env=False, timeout=15) as http:
+                yield SimpleNamespace(
+                    http=http, bridge=bridge, client=client, remote=remote, provider=provider,
+                    received=received, upstream=upstream, url=url, target=target,
+                    stream_gate=stream_gate,
+                )
+
+
+@pytest.mark.parametrize("method,gzip_request", [
+    ("POST", False), ("POST", True), ("PUT", False), ("PATCH", True),
+])
+async def test_peer_delta_multiturn_across_relay_and_direct(tmp_path, method, gzip_request):
+    async with _delta_tunnel(tmp_path) as peers:
+        client, remote = peers.client, peers.remote
+        received, upstream = peers.received, peers.upstream
+        selector = "named/agy" if gzip_request else "base"
+        url = peers.bridge.url_for(remote.node_id, selector) + "/responses"
+        headers = {"Content-Type": "application/json; charset=utf-8", "X-Peer-Delta-Mode": "forged"}
+        if gzip_request:
+            headers["Content-Encoding"] = "gzip"
+        prompt = "上下文 " + os.urandom(65536).hex()
+        history = [{"role": "user", "parts": [{"text": prompt}]}] if gzip_request else [
+            {"role": "user", "content": prompt}
+        ]
+        previous = None
+        wire_sizes = []
+        for turn in range(4):
+            payload = {"contents" if gzip_request else "input": history}
+            plain = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+            wire = encode_gemini_request_body(plain, gzip_request)
+            digest = hashlib.sha256(plain).hexdigest()
+            response = await peers.http.request(method, url, headers=headers, content=wire)
+            assert response.status_code == 200 and response.content == b"data: ok\n\n"
+            assert response.headers["x-test-method"] == method
+            assert not any(h.startswith("x-peer-") for h in response.headers)
+            assert len(received) == len(upstream) == turn + 1
+            packet = received[-1]
+            assert packet["caller"] == client.node_id
+            assert packet["response"]["x-peer-delta-ack"] == "v1:" + digest
+            assert packet["headers"]["x-peer-delta-plain-sha256"] == digest
+            upstream_headers, body = upstream[-1]
+            assert not any(h.startswith("x-peer-") for h in upstream_headers)
+            assert upstream_headers["content-type"] == headers["Content-Type"]
+            if turn == 0:
+                assert packet["headers"]["x-peer-delta-store"] == "v1"
+                assert "x-peer-delta-mode" not in packet["headers"]
+                assert packet["wire"] == wire == body
+                if gzip_request:
+                    assert upstream_headers["content-encoding"] == "gzip"
+                    assert gzip.decompress(body) == plain
+                await eventually(lambda: bool(client._direct_runtime.pools.get(remote.node_id)))
+            else:
+                assert client._direct_runtime.route_status[remote.node_id] == {"mode": "direct"}
+                assert packet["headers"]["x-peer-delta-mode"] == "v1"
+                assert packet["headers"]["x-peer-delta-base"] == previous
+                assert packet["headers"]["content-type"] == "application/octet-stream"
+                assert "content-encoding" not in packet["headers"]
+                assert packet["wire"].startswith(b"PXD1")
+                assert len(packet["wire"]) < len(wire) // 100
+                assert "content-encoding" not in upstream_headers
+                assert body == plain
+            wire_sizes.append(len(packet["wire"]))
+            previous = digest
+            if gzip_request:
+                call = {"name": "search_web", "args": {"query": str(turn)}}
+                result = {"name": "search_web", "response": {"answer": "结果 " + str(turn)}}
+                history.extend([
+                    {"role": "model", "parts": [{"functionCall": call}]},
+                    {"role": "user", "parts": [{"functionResponse": result}]},
+                ])
+            else:
+                history.extend([
+                    {"type": "function_call", "call_id": str(turn), "name": "exec", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": str(turn), "output": "结果 " + str(turn)},
+                ])
+        stats = peers.bridge._delta_cache.stats
+        assert (stats["misses"], stats["hits"], stats["fallbacks"]) == (1, 3, 0)
+        assert stats["wire_bytes"] == sum(wire_sizes)
+
+
+@pytest.mark.parametrize("method,gzipped", [
+    ("POST", True), ("PUT", False), ("PATCH", True),
+])
+async def test_target_url_auto_delta_and_fallback(tmp_path, method, gzipped):
+    async with _delta_tunnel(tmp_path) as peers:
+        headers = [
+            ("X-Peer-Target-Url", peers.url + "/free?tenant=one"),
+            ("X-Peer-Subpath", "/resource"),
+            ("Authorization", "Bearer caller-value"),
+            ("Cookie", "cookie=value"),
+            ("Content-Type", "application/octet-stream"),
+            ("If-Match", '"revision"'),
+        ]
+        if gzipped:
+            headers.append(("Content-Encoding", "gzip"))
+        prefix = os.urandom(65000)
+        for turn in range(4):
+            if turn == 2:
+                peers.provider._delta_cache = peer_delta.ServerDeltaCache()
+            plain = prefix + bytes([turn])
+            wire = encode_gemini_request_body(plain, gzipped)
+            status, hdrs, result = await peers.client.peer_request(
+                peers.remote.node_id, method, "/api/peer-proxy", headers=headers,
+                body=wire, query_string="version=2",
+            )
+            assert status == 200 and result == b"data: ok\n\n"
+            assert dict(hdrs)["x-test-method"] == method
+            assert dict(hdrs)["x-test-path"] == "/free/resource"
+            assert dict(hdrs)["x-test-query"] == "tenant=one&version=2"
+            assert not any(k.startswith("x-peer-delta-") for k, _ in hdrs)
+            assert len(peers.upstream) == turn + 1
+            upstream, body = peers.upstream[-1]
+            assert not any(k.startswith("x-peer-") for k in upstream)
+            assert upstream["authorization"] == "Bearer caller-value"
+            assert upstream["cookie"] == "cookie=value"
+            assert upstream["if-match"] == '"revision"'
+            assert upstream["content-type"] == "application/octet-stream"
+            packet = peers.received[-1]
+            if turn in (0, 2):
+                assert packet["headers"]["x-peer-delta-store"] == "v1"
+                assert body == wire == packet["wire"]
+                assert upstream.get("content-encoding") == ("gzip" if gzipped else None)
+            else:
+                assert packet["headers"]["x-peer-delta-mode"] == "v1"
+                assert len(packet["wire"]) < 64 and body == plain
+                assert "content-encoding" not in upstream
+            if turn == 0:
+                await eventually(lambda: bool(peers.client._direct_runtime.pools.get(peers.remote.node_id)))
+        assert [r["status"] for r in peers.received] == [200, 200, 428, 200, 200]
+        assert peers.received[2]["response"]["x-peer-delta-error"] == "miss"
+
+
+async def test_generic_peer_forward_partitions_targets_and_shares_buffered_baselines(tmp_path):
+    async with _delta_tunnel(tmp_path) as peers:
+        base = os.urandom(40000)
+        node = peers.remote.node_id
+        url = (peers.url + "/service").encode()
+
+        async def call(target, subpath, query, body, extra=()):
+            headers = [
+                (b"x-peer-target-url", target),
+                (b"x-peer-subpath", subpath),
+                (b"content-length", str(len(body)).encode()),
+                (b"content-type", b"application/merge-patch+json"),
+            ] + list(extra)
+            scope = {
+                "type": "http", "scheme": "http", "method": "PATCH",
+                "path": "/api/peer-proxy", "headers": headers, "query_string": query,
+            }
+            chunks = iter([
+                {"type": "http.request", "body": body[:8192], "more_body": True},
+                {"type": "http.request", "body": body[8192:], "more_body": False},
+            ])
+            events = []
+
+            async def receive():
+                event = next(chunks, None)
+                if event is None:
+                    await asyncio.Future()
+                return event
+
+            async def send(event):
+                events.append(event)
+
+            await peers.client.forward_peer(node, scope, receive, send)
+            assert [e["type"] for e in events].count("http.response.start") == 1
+            assert not any(k.startswith(b"x-peer-delta-") for k, _ in events[0]["headers"])
+            assert not events[-1].get("more_body")
+            assert b"".join(e.get("body", b"") for e in events) == b"data: ok\n\n"
+            assert peers.upstream[-1][1] == body
+            return peers.received[-1]["headers"]
+
+        assert "x-peer-delta-store" in await call(url, b"/a", b"id=1", base)
+        for target, path, query in (
+            (url + b"2", b"/a", b"id=1"), (url, b"/b", b"id=1"), (url, b"/a", b"id=2"),
+        ):
+            assert "x-peer-delta-store" in await call(target, path, query, base)
+        extra = [(b"cache-control", b"no-store")]
+        bypass = await call(url, b"/a", b"id=1", base, extra)
+        assert not any(k.startswith("x-peer-delta-") for k in bypass)
+        sent = await call(url, b"/a", b"id=1", base + b"!")
+        assert sent["x-peer-delta-mode"] == "v1"
+        assert peers.upstream[-1][0]["content-type"] == "application/merge-patch+json"
+        assert int(peers.upstream[-1][0]["content-length"]) == len(base) + 1
+        # The buffered and streaming APIs share confirmed baselines.
+        status, headers, _ = await peers.client.peer_request(
+            node, "PATCH", "/api/peer-proxy",
+            [(b"x-peer-target-url", url), (b"x-peer-subpath", b"/a")],
+            base + b"!!", b"id=1",
+        )
+        assert status == 200 and not any(k.startswith("x-peer-delta-") for k, _ in headers)
+        assert peers.received[-1]["headers"]["x-peer-delta-mode"] == "v1"
+
+
+async def test_generic_peer_forward_keeps_streaming_and_strips_auto_delta_headers(tmp_path):
+    async with _delta_tunnel(tmp_path) as peers:
+        node = peers.remote.node_id
+        headers = [(b"x-peer-target-url", (peers.url + "/stream").encode())]
+        base = os.urandom(32768)
+        peers.stream_gate.set()
+        result = await peers.client.peer_request(
+            node, "PUT", "/api/peer-proxy", headers, base,
+        )
+        assert result[0] == 200 and result[2] == b"data: first\n\ndata: last\n\n"
+        peers.stream_gate.clear()
+        target = base + b"delta"
+        scope = {
+            "type": "http", "scheme": "http", "method": "PUT",
+            "path": "/api/peer-proxy", "headers": headers, "query_string": b"",
+        }
+        request = iter([{"type": "http.request", "body": target, "more_body": False}])
+        events = []
+
+        async def receive():
+            event = next(request, None)
+            if event is None:
+                await asyncio.Future()
+            return event
+
+        async def send(event):
+            events.append(event)
+            if event.get("body") == b"data: first\n\n":
+                peers.stream_gate.set()
+
+        try:
+            await asyncio.wait_for(peers.client.forward_peer(node, scope, receive, send), 5)
+        finally:
+            peers.stream_gate.set()
+        assert peers.received[-1]["headers"]["x-peer-delta-mode"] == "v1"
+        assert not any(k.startswith(b"x-peer-delta-") for k, _ in events[0]["headers"])
+        assert [e["body"] for e in events if e.get("body")] == [
+            b"data: first\n\n", b"data: last\n\n",
+        ]
+        assert peers.upstream[-1][1] == target
+        assert scope["headers"] == headers == [(b"x-peer-target-url", (peers.url + "/stream").encode())]
+
+
+async def test_generic_peer_request_replays_only_a_peer_rejection(monkeypatch):
+    import pycodex_router.client as router
+
+    client = SimpleNamespace(connected=True)
+    headers = [("X-Peer-Target-Url", "https://example.invalid/items")]
+    base = os.urandom(20000)
+    changed = base + b"!"
+    wires = []
+
+    async def forward(_client, _node, scope, receive, send):
+        body = b"".join(await _bridge_chunks(receive))
+        wires.append((dict(scope["headers"]), body))
+        if len(wires) in (2, 4):
+            if len(wires) == 2:
+                await send({
+                    "type": "http.response.start", "status": 428,
+                    "headers": [(b"x-peer-delta-error", b"miss")],
+                })
+            error = OSError("committed drop")
+            error.committed = True
+            raise error
+        ack = b"v1:" + hashlib.sha256(body).hexdigest().encode("ascii")
+        await send({
+            "type": "http.response.start", "status": 200,
+            "headers": [(b"x-peer-delta-ack", ack)],
+        })
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    monkeypatch.setattr(router, "forward_peer_wire", forward)
+    for body in (base, changed):
+        assert await router.peer_http_request(
+            client, "a" * 52, "PATCH", "/api/peer-proxy", headers, body,
+        ) == (200, [], b"ok")
+    with pytest.raises(OSError, match="committed drop"):
+        await router.peer_http_request(
+            client, "a" * 52, "PATCH", "/api/peer-proxy", headers, changed + b"?",
+        )
+    assert len(wires) == 4 and wires[0][1] == base and wires[2][1] == changed
+    assert [h.get(b"x-peer-delta-mode") for h, _ in wires] == [None, b"v1", None, b"v1"]
+    assert client._delta_cache.stats["fallbacks"] == 1
+
+
+@pytest.mark.parametrize("error", ["miss", "invalid", "hash_mismatch"])
+async def test_peer_delta_rejected_once_replays_original_gzip_and_recovers(
+    tmp_path, monkeypatch, error,
+):
+    async with _delta_tunnel(tmp_path) as peers:
+        http, received, upstream = peers.http, peers.received, peers.upstream
+        url = peers.bridge.url_for(peers.remote.node_id, "named/agy") + "/generate"
+        headers = {"Content-Type": "application/json", "Content-Encoding": "gzip"}
+        base = os.urandom(32000)
+        raw = gzip.compress(base)
+        assert (await http.post(url, headers=headers, content=raw)).status_code == 200
+        encode = peer_delta.encode_delta
+
+        def corrupt(old, new):
+            patch = bytearray(encode(old, new))
+            patch[0 if error == "invalid" else -1] ^= 1
+            return bytes(patch)
+
+        if error == "miss":
+            peers.provider._delta_cache = peer_delta.ServerDeltaCache()
+        else:
+            monkeypatch.setattr(peer_delta, "encode_delta", corrupt)
+        second = base + b"tool-result"
+        wire = gzip.compress(second)
+        response = await http.post(url, headers=headers, content=wire)
+        assert response.status_code == 200 and response.content == b"data: ok\n\n"
+        assert not any(h.startswith("x-peer-") for h in response.headers)
+        assert [r["status"] for r in received] == [200, 428, 200]
+        assert received[1]["response"]["x-peer-delta-error"] == error
+        assert received[2]["headers"]["x-peer-delta-store"] == "v1"
+        assert received[2]["wire"] == wire
+        assert [body for _, body in upstream] == [raw, wire]
+        monkeypatch.setattr(peer_delta, "encode_delta", encode)
+        final = second + b"-more"
+        assert (await http.post(url, headers=headers, content=gzip.compress(final))).status_code == 200
+        assert len(received) == 4 and len(upstream) == 3
+        assert received[-1]["headers"]["x-peer-delta-base"] == hashlib.sha256(second).hexdigest()
+        assert upstream[-1][1] == final
+        stats = peers.bridge._delta_cache.stats
+        assert stats["fallbacks"] == 1
+        assert stats["wire_bytes"] == sum(len(packet["wire"]) for packet in received)
+
+
+async def test_peer_delta_rejects_upstream_control_headers_and_never_replays_its_428(tmp_path):
+    async with _delta_tunnel(tmp_path) as peers:
+        http, received, upstream = peers.http, peers.received, peers.upstream
+        url = peers.bridge.url_for(peers.remote.node_id, "base")
+        base = os.urandom(25000)
+        assert (await http.post(url + "/failed", content=base)).status_code == 502
+        assert "x-peer-delta-ack" not in received[0]["response"]
+        assert (await http.post(url + "/ok", content=base)).status_code == 200
+        assert received[1]["headers"]["x-peer-delta-store"] == "v1"
+        response = await http.post(url + "/spoof", content=base + b"!")
+        assert response.status_code == 428 and response.content == b"provider error"
+        assert not any(h.startswith("x-peer-") for h in response.headers)
+        assert received[-1]["headers"]["x-peer-delta-mode"] == "v1"
+        assert "x-peer-delta-error" not in received[-1]["response"]
+        assert "x-peer-delta-other" not in received[-1]["response"]
+        assert len(received) == len(upstream) == 3
+        assert peers.bridge._delta_cache.stats["fallbacks"] == 0
+        assert "content-type" not in upstream[-1][0]
+
+
+async def test_peer_delta_concurrent_sessions_and_target_url_caller_isolation(tmp_path):
+    async with _delta_tunnel(tmp_path) as peers:
+        client, remote = peers.client, peers.remote
+        received, upstream = peers.received, peers.upstream
+        endpoint = peers.bridge.url_for(remote.node_id, "base") + "/responses"
+        prefix = os.urandom(4096)
+        sessions = [prefix + os.urandom(20000) for _ in range(4)]
+        for marker in (b"", b"append"):
+            results = await asyncio.gather(*(
+                peers.http.post(endpoint, content=base + marker) for base in sessions
+            ))
+            assert all(r.status_code == 200 for r in results)
+            assert {body for _, body in upstream[-4:]} == {base + marker for base in sessions}
+        assert peers.bridge._delta_cache.stats["hits"] == 4
+        assert {r["caller"] for r in received} == {client.node_id}
+        base = sessions[0] + b"append"
+        new = base + b"!"
+        digest = hashlib.sha256(new).hexdigest()
+        headers = [
+            ("X-Peer-Target-Url", peers.url + "/target"),
+            ("Content-Type", "application/octet-stream"),
+            ("X-Peer-Delta-Mode", "v1"),
+            ("X-Peer-Delta-Base", hashlib.sha256(base).hexdigest()),
+            ("X-Peer-Delta-Plain-Sha256", digest),
+            ("X-Peer-Delta-Plain-Len", str(len(new))),
+            ("X-Peer-Delta-Orig-Content-Type", "application/json"),
+            ("X-Peer-Caller-Id", client.node_id),
+        ]
+        patch = peer_delta.encode_delta(base, new)
+        other_app, _ = workspace_app(tmp_path / "other")
+        async with serve_router_node(other_app, peers.target, "other") as (other, _):
+            status, hdrs, _ = await other.peer_request(
+                remote.node_id, "POST", "/api/peer-proxy", headers, patch,
+            )
+            assert status == 428 and dict(hdrs)["x-peer-delta-error"] == "miss"
+            assert received[-1]["caller"] == other.node_id
+            assert len(upstream) == 8
+        status, hdrs, _ = await client.peer_request(
+            remote.node_id, "POST", "/api/peer-proxy", headers, patch,
+        )
+        assert status == 200 and dict(hdrs)["x-peer-delta-ack"] == "v1:" + digest
+        assert len(upstream) == 9 and upstream[-1][1] == new
+        assert upstream[-1][0]["content-type"] == "application/json"
+
+
+async def test_peer_delta_legacy_provider_without_ack_keeps_original_body(tmp_path, monkeypatch):
+    async def legacy(request, url, headers, timeout, redirects, ports):
+        return await peers.provider._execute_upstream_proxy(
+            request.method, url, headers, await request.body(), timeout, redirects, ports,
+        )
+
+    async with _delta_tunnel(tmp_path) as peers:
+        monkeypatch.setattr(peers.provider, "_proxy_body", legacy)
+        url = peers.bridge.url_for(peers.remote.node_id, "base") + "/responses"
+        base = os.urandom(32768)
+        for turn in range(3):
+            wire = gzip.compress(base + bytes([turn]))
+            response = await peers.http.post(url, headers={"Content-Encoding": "gzip"}, content=wire)
+            assert response.status_code == 200
+            assert peers.received[-1]["headers"]["x-peer-delta-store"] == "v1"
+            assert peers.upstream[-1][1] == wire
+            assert not any(h.startswith("x-peer-") for h in peers.upstream[-1][0])
+            status, hdrs, _ = await peers.client.peer_request(
+                peers.remote.node_id, "PUT", "/api/peer-proxy",
+                [("X-Peer-Target-Url", peers.url + "/legacy"), ("Content-Encoding", "gzip")],
+                wire,
+            )
+            assert status == 200 and not any(k.startswith("x-peer-") for k, _ in hdrs)
+            assert peers.received[-1]["headers"]["x-peer-delta-store"] == "v1"
+            assert peers.upstream[-1][1] == wire
+        assert peers.bridge._delta_cache.stats["misses"] == len(peers.upstream) == 6
+
+
+async def test_peer_delta_bad_store_is_advisory_and_bad_mode_stops_before_upstream(tmp_path):
+    async with _delta_tunnel(tmp_path) as peers:
+        url = peers.url + "/target"
+        target = [("X-Peer-Target-Url", url)]
+        plain = os.urandom(peer_delta.DELTA_MIN_PLAIN_BYTES)
+        digest = hashlib.sha256(plain).hexdigest()
+
+        async def post(extra, body):
+            status, headers, _ = await peers.client.peer_request(
+                peers.remote.node_id, "POST", "/api/peer-proxy", target + extra, body,
+            )
+            return status, dict(headers)
+
+        store = [("X-Peer-Delta-Store", "v1"), ("X-Peer-Delta-Plain-Sha256", digest)]
+        bomb = gzip.compress(bytes(peer_delta.DELTA_MAX_PLAIN_BYTES + 1), compresslevel=1)
+        for body, encoding in (
+            (plain[:-1], ""), (plain + b"!", ""), (b"broken", "gzip"),
+            (bomb, "gzip"), (plain, "br"),
+        ):
+            status, headers = await post(store + [("Content-Encoding", encoding)], body)
+            assert status == 200 and "x-peer-delta-ack" not in headers
+            assert peers.upstream[-1][1] == body
+            assert not any(h.startswith("x-peer-") for h in peers.upstream[-1][0])
+        status, headers = await post(store, plain)
+        assert status == 200 and headers["x-peer-delta-ack"] == "v1:" + digest
+        assert peers.provider._delta_cache.get(peers.client.node_id, digest) == plain
+        delta = {
+            "Content-Type": "application/octet-stream", "X-Peer-Delta-Mode": "v1",
+            "X-Peer-Delta-Base": digest, "X-Peer-Delta-Plain-Sha256": digest,
+            "X-Peer-Delta-Plain-Len": str(len(plain)),
+            "X-Peer-Delta-Orig-Content-Type": "application/json",
+        }
+        for key, value in (
+            ("X-Peer-Delta-Mode", "v2"), ("X-Peer-Delta-Base", "invalid"),
+            ("X-Peer-Delta-Plain-Sha256", "g" * 64), ("X-Peer-Delta-Plain-Len", "-1"),
+            ("X-Peer-Delta-Plain-Len", "8388609"), ("X-Peer-Delta-Plain-Len", "bad"),
+            ("X-Peer-Delta-Orig-Content-Type", "a\r\nb"), ("Content-Encoding", "gzip"),
+            ("X-Peer-Delta-Store", "v1"),
+        ):
+            malformed = dict(delta)
+            malformed[key] = value
+            status, headers = await post(
+                list(malformed.items()), peer_delta.encode_delta(plain, plain),
+            )
+            assert status == 428 and headers["x-peer-delta-error"] == "invalid"
+        assert len(peers.upstream) == 6
+
+
+async def test_peer_delta_legacy_router_namespace(tmp_path):
+    async with _delta_tunnel(tmp_path) as peers:
+        from pycodex_router.direct import stop_direct_runtime
+        await stop_direct_runtime(peers.client)
+        peers.client._router_supports_direct = False
+        dispatch = peers.remote._dispatch_opening
+
+        async def legacy_opening(channel, opening):
+            opening.pop("peer_caller_id", None)
+            await dispatch(channel, opening)
+
+        peers.remote._dispatch_opening = legacy_opening
+        base = os.urandom(18000)
+        url = peers.bridge.url_for(peers.remote.node_id, "base") + "/legacy"
+        for body in (base, base + b"1"):
+            assert (await peers.http.post(url, content=body)).status_code == 200
+            assert peers.received[-1]["caller"] is None
+            assert peers.upstream[-1][1] == body
+        assert peers.bridge._delta_cache.stats["hits"] == 1
+        digest = hashlib.sha256(base).hexdigest()
+        assert peers.provider._delta_cache.get("__relay__", digest) == base
+        assert peers.provider._delta_cache.get(peers.client.node_id, digest) is None
+
+
+async def _bridge_post(bridge, body, extra=(), method="POST"):
+    path = "/p/" + "a" * 52 + "/base/upload"
+    scope = {
+        "type": "http", "method": method, "path": path,
+        "headers": [
+            (b"authorization", ("Bearer " + os.environ[PEER_BRIDGE_API_KEY_ENV]).encode()),
+            (b"content-length", str(len(body)).encode()),
+        ] + list(extra),
+    }
+    messages = iter([
+        {"type": "http.request", "body": body[:100], "more_body": True},
+        {"type": "http.request", "body": body[100:], "more_body": False},
+    ])
+    sent = []
+
+    async def receive():
+        msg = next(messages, None)
+        if msg is None:
+            await asyncio.Future()
+        return msg
+
+    async def send(event):
+        sent.append(event)
+
+    await bridge._asgi_app(scope, receive, send)
+    assert [event["type"] for event in sent] == ["http.response.start", "http.response.body"]
+    assert not any(k.startswith(b"x-peer-") for k, _ in sent[0]["headers"])
+    return sent[0]["status"], sent[1]["body"]
+
+
+async def _bridge_chunks(receive):
+    chunks = []
+    while True:
+        msg = await receive()
+        chunks.append(msg["body"])
+        if not msg["more_body"]:
+            return chunks
+
+
+async def test_peer_delta_bypass_leaves_original_upload_untouched(monkeypatch):
+    import workspace_server.peer_profiles as peer_mod
+
+    client = SimpleNamespace(connected=True, loop=asyncio.get_running_loop())
+    bridge = PeerLoopbackBridge(lambda: client)
+    forwarded = []
+
+    async def forward(_client, _node, scope, receive, send):
+        chunks = await _bridge_chunks(receive)
+        forwarded.append((dict(scope["headers"]), chunks))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    monkeypatch.setattr(peer_mod, "forward_peer_wire", forward)
+    plain = b"x" * 32768
+    too_large = bytes(peer_delta.DELTA_MAX_PLAIN_BYTES + 1)
+    for method, headers, body in (
+        ("DELETE", [], plain),
+        ("POST", [], plain[:16383]),
+        ("POST", [], too_large),
+        ("POST", [(b"content-encoding", b"gzip")], gzip.compress(too_large, compresslevel=1)),
+        ("POST", [(b"content-encoding", b"gzip")], b"invalid"),
+        ("POST", [(b"content-encoding", b"br")], plain),
+        ("POST", [(b"cache-control", b"no-store")], plain),
+        ("POST", [(b"transfer-encoding", b"chunked")], plain),
+        ("POST", [(b"content-type", b"multipart/form-data")], plain),
+    ):
+        assert await _bridge_post(bridge, body, headers, method) == (200, b"ok")
+        sent, chunks = forwarded[-1]
+        assert not any(k.startswith(b"x-peer-delta-") for k in sent)
+        assert b"".join(chunks) == body
+        assert sent.get(b"content-encoding") == dict(headers).get(b"content-encoding")
+        if body is too_large or (b"transfer-encoding", b"chunked") in headers:
+            assert chunks == [body[:100], body[100:]]
+    assert bridge._delta_cache.stats["plain_bytes"] == 0
+
+
+@pytest.mark.parametrize("size", [16384, 8 * 1024 * 1024])
+async def test_peer_delta_one_fallback_independent_of_offline_budget(monkeypatch, size):
+    import workspace_server.peer_profiles as peer_mod
+
+    client = SimpleNamespace(connected=True, loop=asyncio.get_running_loop())
+    bridge = PeerLoopbackBridge(lambda: client)
+    base = b"x" * size
+    digest = hashlib.sha256(base).hexdigest()
+    bridge._delta_cache.acknowledge("a" * 52, "base", digest, base)
+    seen = []
+    offline = size == 16384
+
+    async def forward(_client, _node, scope, receive, send):
+        chunks = await _bridge_chunks(receive)
+        seen.append((dict(scope["headers"]), b"".join(chunks)))
+        if b"x-peer-delta-store" in seen[-1][0]:
+            assert chunks == [base[:100], base[100:]]
+        if offline and len(seen) == 1:
+            status, control = 503, [b"x-pycodex-peer-tunnel-error", b"unavailable"]
+        else:
+            status, control = 428, [b"x-peer-delta-error", b"miss"]
+        await send({"type": "http.response.start", "status": status, "headers": [control]})
+        await send({"type": "http.response.body", "body": str(len(seen)).encode()})
+
+    monkeypatch.setattr(peer_mod, "forward_peer_wire", forward)
+    monkeypatch.setattr(peer_mod, "_PEER_OFFLINE_RETRY_DELAYS", (0,) if offline else ())
+    assert await _bridge_post(bridge, base) == (428, b"3" if offline else b"2")
+    assert len(seen) == 2 + int(offline)
+    for headers, wire in seen[:-1]:
+        assert headers[b"x-peer-delta-mode"] == b"v1" and wire.startswith(b"PXD1")
+    assert seen[-1][0][b"x-peer-delta-store"] == b"v1" and seen[-1][1] == base
+    assert bridge._delta_cache.stats["fallbacks"] == 1
+    assert bridge._delta_cache.prepare("a" * 52, "base", base, base)[0] is None
+
+
+async def test_peer_delta_committed_drop_and_untrusted_ack(monkeypatch):
+    import workspace_server.peer_profiles as peer_mod
+
+    client = SimpleNamespace(connected=True, loop=asyncio.get_running_loop())
+    bridge = PeerLoopbackBridge(lambda: client)
+    base = b"z" * 32768
+    digest = hashlib.sha256(base).hexdigest()
+    modes = []
+
+    async def forward(_client, _node, scope, receive, send):
+        chunks = await _bridge_chunks(receive)
+        modes.append(dict(scope["headers"]).get(b"x-peer-delta-mode"))
+        if len(modes) == 4:
+            error = OSError("connection lost after open.ack")
+            error.committed = True
+            raise error
+        assert b"".join(chunks) == base
+        status = 502 if len(modes) == 2 else 200
+        ack = b"v1:" + (b"0" * 64 if len(modes) == 1 else digest.encode())
+        await send({
+            "type": "http.response.start", "status": status,
+            "headers": [[b"x-peer-delta-ack", ack]],
+        })
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    monkeypatch.setattr(peer_mod, "forward_peer_wire", forward)
+    monkeypatch.setattr(peer_mod, "_PEER_OFFLINE_RETRY_DELAYS", (0, 0))
+    for status in (200, 502, 200, 503):
+        assert (await _bridge_post(bridge, base))[0] == status
+    assert modes == [None, None, None, b"v1"]
+    assert bridge._delta_cache.stats["fallbacks"] == 0
+
+
+async def test_peer_delta_428_disconnect_mid_body_falls_back_and_evicts_stale_base(monkeypatch):
+    import workspace_server.peer_profiles as peer_mod
+
+    client = SimpleNamespace(connected=True, loop=asyncio.get_running_loop())
+    bridge = PeerLoopbackBridge(lambda: client)
+    base = b"m" * 32768
+    stale_sha = hashlib.sha256(base).hexdigest()
+    bridge._delta_cache.acknowledge("a" * 52, "base", stale_sha, base)
+    target = base + b"-turn2"
+    seen = []
+
+    async def forward(_client, _node, scope, receive, send):
+        chunks = await _bridge_chunks(receive)
+        hdrs = dict(scope["headers"])
+        seen.append((hdrs, b"".join(chunks)))
+        if len(seen) == 1:
+            await send({
+                "type": "http.response.start",
+                "status": 428,
+                "headers": [[b"x-peer-delta-error", b"miss"]],
+            })
+            err = OSError("tunnel dropped before 428 body")
+            err.committed = True
+            raise err
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"recovered"})
+
+    monkeypatch.setattr(peer_mod, "forward_peer_wire", forward)
+    monkeypatch.setattr(peer_mod, "_PEER_OFFLINE_RETRY_DELAYS", ())
+    assert await _bridge_post(bridge, target) == (200, b"recovered")
+    assert len(seen) == 2
+    assert seen[0][0][b"x-peer-delta-mode"] == b"v1"
+    assert seen[0][1].startswith(b"PXD1")
+    assert b"x-peer-delta-mode" not in seen[1][0]
+    assert seen[1][0][b"x-peer-delta-store"] == b"v1"
+    assert seen[1][1] == target
+    assert bridge._delta_cache.stats["fallbacks"] == 1
+    assert bridge._delta_cache.prepare("a" * 52, "base", target, target)[0] is None
+
+
+async def test_peer_delta_env_vars_configure_and_disable_client_and_server(tmp_path, monkeypatch):
+    import workspace_server.peer_profiles as peer_mod
+
+    # Bridge with no router_client does not crash when reading _delta_cache.
+    disconnected_bridge = PeerLoopbackBridge(lambda: None)
+    assert disconnected_bridge._delta_cache is None
+
+    # Client cache disabled via env skips buffering, hashing, and Store headers.
+    with monkeypatch.context() as mp:
+        mp.setenv(peer_delta.PEER_DELTA_CLIENT_MAX_MB_ENV, "0")
+        client = SimpleNamespace(connected=True, loop=asyncio.get_running_loop())
+        bridge = PeerLoopbackBridge(lambda: client)
+        assert bridge._delta_cache.enabled is False
+        forwarded = []
+
+        async def forward(_client, _node, scope, receive, send):
+            chunks = await _bridge_chunks(receive)
+            forwarded.append((dict(scope["headers"]), chunks))
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        mp.setattr(peer_mod, "forward_peer_wire", forward)
+        body = b"k" * 32768
+        assert await _bridge_post(bridge, body) == (200, b"ok")
+        hdrs, chunks = forwarded[-1]
+        assert not any(k.startswith(b"x-peer-delta-") for k in hdrs)
+        assert chunks == [body[:100], body[100:]]
+        assert bridge._delta_cache.stats["plain_bytes"] == 0
+
+    # Server cache disabled via env skips Store caching/Ack and returns 428 miss on Mode.
+    monkeypatch.setenv(peer_delta.PEER_DELTA_SERVER_MAX_MB_ENV, "0")
+    async with _delta_tunnel(tmp_path) as peers:
+        assert peers.provider._delta_cache.enabled is False
+        url = peers.bridge.url_for(peers.remote.node_id, "base") + "/responses"
+        payload = os.urandom(32768)
+        for suffix in (b"1", b"2"):
+            resp = await peers.http.post(url, content=payload + suffix)
+            assert resp.status_code == 200
+            assert peers.received[-1]["headers"]["x-peer-delta-store"] == "v1"
+            assert "x-peer-delta-ack" not in peers.received[-1]["response"]
+            assert peers.upstream[-1][1] == payload + suffix
+        assert peers.bridge._delta_cache.stats["hits"] == 0
+
+        digest = hashlib.sha256(payload).hexdigest()
+        patch = peer_delta.encode_delta(payload, payload)
+        status, resp_hdrs, _ = await peers.client.peer_request(
+            peers.remote.node_id,
+            "POST",
+            "/api/peer-proxy",
+            headers=[
+                ("X-Peer-Target-Url", peers.url + "/direct"),
+                ("Content-Type", "application/octet-stream"),
+                ("X-Peer-Delta-Mode", "v1"),
+                ("X-Peer-Delta-Base", digest),
+                ("X-Peer-Delta-Plain-Sha256", digest),
+                ("X-Peer-Delta-Plain-Len", str(len(payload))),
+                ("X-Peer-Delta-Orig-Content-Type", "application/json"),
+            ],
+            body=patch,
+        )
+        assert status == 428 and dict(resp_hdrs)["x-peer-delta-error"] == "miss"
+        assert len(peers.upstream) == 2
 
 
 async def test_peer_node_discovery_and_profile_catalog(tmp_path):
@@ -2886,6 +3691,8 @@ async def test_peer_forward_reused_channel_disconnect_preserves_multichunk_gzip_
                 bridge_hdrs = {
                     "Authorization": "Bearer " + os.environ[PEER_BRIDGE_API_KEY_ENV],
                     "Content-Encoding": "gzip",
+                    # Both attempts must exercise the original multi-chunk upload.
+                    "Cache-Control": "no-store",
                 }
                 async with httpx.AsyncClient(trust_env=False, timeout=15.0) as hc:
                     resp = await hc.post(bridge_url, content=gz_payload, headers=bridge_hdrs)
@@ -3230,7 +4037,7 @@ async def test_peer_bridge_absorbs_transient_peer_offline_503_and_exposes_fallba
                         # 503 response.start without tunnel-error header) must NOT retry POST
                         # and must keep the truncated stream error visible to the caller,
                         # and committed=True OSError after open.ack must NOT retry POST either!
-                        orig_pf = peer_mod.peer_forward
+                        orig_pf = peer_mod.forward_peer_wire
                         mid_503_calls = []
 
                         async def broken_503_pf(rc, nid, sc, b_recv, b_send):
@@ -3255,7 +4062,7 @@ async def test_peer_bridge_absorbs_transient_peer_offline_503_and_exposes_fallba
                             )
                             raise OSError("peer tunnel error (ConnectionClosedError)")
 
-                        monkeypatch.setattr(peer_mod, "peer_forward", broken_503_pf)
+                        monkeypatch.setattr(peer_mod, "forward_peer_wire", broken_503_pf)
                         try:
                             with pytest.raises(httpx.HTTPError):
                                 await hc.post(
@@ -3263,7 +4070,7 @@ async def test_peer_bridge_absorbs_transient_peer_offline_503_and_exposes_fallba
                                 )
                             assert len(mid_503_calls) == 1
                         finally:
-                            monkeypatch.setattr(peer_mod, "peer_forward", orig_pf)
+                            monkeypatch.setattr(peer_mod, "forward_peer_wire", orig_pf)
 
                         committed_calls = []
 
@@ -3277,7 +4084,7 @@ async def test_peer_bridge_absorbs_transient_peer_offline_503_and_exposes_fallba
                             err.committed = True
                             raise err
 
-                        monkeypatch.setattr(peer_mod, "peer_forward", committed_drop_pf)
+                        monkeypatch.setattr(peer_mod, "forward_peer_wire", committed_drop_pf)
                         try:
                             resp_comm = await hc.post(
                                 bridge_url, content=gz_payload, headers=bridge_hdrs
@@ -3285,7 +4092,7 @@ async def test_peer_bridge_absorbs_transient_peer_offline_503_and_exposes_fallba
                             assert resp_comm.status_code == 503
                             assert len(committed_calls) == 1
                         finally:
-                            monkeypatch.setattr(peer_mod, "peer_forward", orig_pf)
+                            monkeypatch.setattr(peer_mod, "forward_peer_wire", orig_pf)
 
                         # (2-c) Single-reader ASGI receive() invariant across backoff retries:
                         # concurrent pending receive() calls on PeerLoopbackBridge never exceed 1.
@@ -3363,7 +4170,7 @@ async def test_peer_bridge_absorbs_transient_peer_offline_503_and_exposes_fallba
                             sent_events.append(ev)
 
                         monkeypatch.setattr(
-                            peer_mod, "peer_forward", transient_then_check_disc
+                            peer_mod, "forward_peer_wire", transient_then_check_disc
                         )
                         try:
                             raw_scope = {
@@ -3388,7 +4195,7 @@ async def test_peer_bridge_absorbs_transient_peer_offline_503_and_exposes_fallba
                             )
                         finally:
                             disc_gate.set()
-                            monkeypatch.setattr(peer_mod, "peer_forward", orig_pf)
+                            monkeypatch.setattr(peer_mod, "forward_peer_wire", orig_pf)
                         assert offline_attempts[0] == 2
                         assert max_active_recvs[0] == 1
                         assert sent_events[0]["status"] == 200

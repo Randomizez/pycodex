@@ -117,6 +117,14 @@ Canvas and rollout recording locally while proxying upstream provider HTTP
 requests through the router (`/api/peer-proxy`) using the selected peer node's
 profile; API keys and upstream endpoints stay on the peer node and reload on
 each request.
+The peer tunnel uses [Delta Proxy](../../docs/RUNTIME.md#delta-proxy-v1) for
+eligible `POST`, `PUT` and `PATCH` requests to profiles and arbitrary target
+URLs. It sends a patch when the peer has confirmed an earlier request and
+the patch saves more than 30%. Both devices keep bounded in-memory caches
+(tunable or disabled with `0` via `PYCODEX_PEER_DELTA_SERVER_MAX_MB`,
+`PYCODEX_PEER_DELTA_SERVER_MAX_ENTRIES`, `PYCODEX_PEER_DELTA_SERVER_TTL_SECONDS`,
+`PYCODEX_PEER_DELTA_CLIENT_MAX_MB`, and `PYCODEX_PEER_DELTA_CLIENT_MAX_PER_KEY`).
+Older peers continue to receive full requests.
 Profiles reload when you open the chooser or create a session, so config changes
 apply to new sessions without restarting the server. Existing sessions keep their configuration.
 
