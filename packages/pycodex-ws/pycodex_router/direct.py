@@ -37,6 +37,18 @@ from .tls import (
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 DIRECT_PORT_CANDIDATES = tuple(range(6000, 6017))
+DIRECT_OPEN_TIMEOUT = 3.0
+DIRECT_PROBE_TIMEOUT = 4.0
+DIRECT_OPEN_ACK_TIMEOUT = 5.0
+
+
+def _enable_tcp_nodelay(sock):
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
 
 
 def _bind_direct_socket(port_candidates=DIRECT_PORT_CANDIDATES):
@@ -47,6 +59,7 @@ def _bind_direct_socket(port_candidates=DIRECT_PORT_CANDIDATES):
         sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            _enable_tcp_nodelay(sock)
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             else:
@@ -215,7 +228,6 @@ class _DirectPeerRuntime:
                         ping_timeout=20,
                         max_size=32 * 1024 * 1024,
                         max_queue=4,
-                        compression=None,
                     )
                     self.listen_ports = (port,)
                     self.direct_info = {
@@ -259,6 +271,9 @@ class _DirectPeerRuntime:
         return [(PEER_DIRECT_ACK_HEADER, ack)]
 
     async def _handle_inbound(self, ws):
+        _enable_tcp_nodelay(
+            ws.transport.get_extra_info("socket") if getattr(ws, "transport", None) else None
+        )
         verified = verify_direct_ticket(
             _bearer(ws.request_headers), self.client._identity_key, self.client.node_id, time.time()
         )
@@ -444,8 +459,10 @@ class _DirectPeerRuntime:
         self.listen_ports = self.client.direct_ports = ()
 
     async def _dial_direct_url(
-        self, url, ticket, expected_ack, cert_sha256, open_timeout=0.8
+        self, url, ticket, expected_ack, cert_sha256, open_timeout=None
     ):
+        if open_timeout is None:
+            open_timeout = DIRECT_OPEN_TIMEOUT
         expected_fp = normalize_cert_sha256(cert_sha256)
         if not url.startswith("wss://"):
             raise ValueError("peer direct TLS requires wss://")
@@ -460,7 +477,9 @@ class _DirectPeerRuntime:
             ping_timeout=20,
             max_size=32 * 1024 * 1024,
             max_queue=4,
-            compression=None,
+        )
+        _enable_tcp_nodelay(
+            ws.transport.get_extra_info("socket") if getattr(ws, "transport", None) else None
         )
         try:
             actual = peer_cert_sha256(ws.transport)
@@ -577,18 +596,21 @@ class _DirectPeerRuntime:
             url = "wss://{0}:{1}{2}".format(host, port, PEER_DIRECT_PATH)
             try:
                 ws = await self._dial_direct_url(
-                    url, ticket, ack, cert_sha256, open_timeout=0.8
+                    url, ticket, ack, cert_sha256, open_timeout=DIRECT_OPEN_TIMEOUT
                 )
             except asyncio.CancelledError:
                 raise
             except (ValueError, InvalidHandshake):
-                dial_errors.append("direct TLS handshake failed")
+                dial_errors.append((host, "direct TLS handshake failed"))
+                return
+            except (asyncio.TimeoutError, TimeoutError):
+                dial_errors.append((host, "direct dial timed out"))
                 return
             except OSError:
-                dial_errors.append("direct connection refused")
+                dial_errors.append((host, "direct connection refused"))
                 return
             except Exception:
-                dial_errors.append("direct dial timed out")
+                dial_errors.append((host, "direct dial timed out"))
                 return
             if winner or not self.active or not self.client.connected:
                 await _quiet_close(ws)
@@ -597,20 +619,32 @@ class _DirectPeerRuntime:
             found.set()
 
         tasks = [asyncio.create_task(try_one(i, h, p)) for i, (h, p) in enumerate(candidates)]
+        all_done = asyncio.gather(*tasks, return_exceptions=True)
         wait_found = asyncio.create_task(found.wait())
         try:
-            await asyncio.wait([asyncio.gather(*tasks, return_exceptions=True), wait_found], timeout=2.0, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                [all_done, wait_found],
+                timeout=DIRECT_PROBE_TIMEOUT,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
         finally:
             wait_found.cancel()
             for t in tasks:
                 t.cancel()
-            await asyncio.gather(wait_found, *tasks, return_exceptions=True)
+            await asyncio.gather(wait_found, all_done, return_exceptions=True)
 
         if not winner:
             self.cooldowns[target_id] = self.loop.time() + 60.0
-            if "direct TLS handshake failed" in dial_errors:
+            all_reasons = [err for _host, err in dial_errors]
+            has_remote = any(host != "127.0.0.1" for host, _port in candidates)
+            reasons = (
+                [err for host, err in dial_errors if host != "127.0.0.1"]
+                if has_remote
+                else all_reasons
+            )
+            if "direct TLS handshake failed" in all_reasons:
                 reason = "direct TLS handshake failed"
-            elif "direct connection refused" in dial_errors:
+            elif "direct connection refused" in reasons:
                 reason = "direct connection refused"
             else:
                 reason = "direct dial timed out"
@@ -711,60 +745,157 @@ async def stop_direct_runtime(client):
             await cur.close()
 
 
+async def _relay_direct_http(ch, receive, send, on_ack, open_ack_timeout):
+    from .client import _MAX_RETRY_BUFFER_BYTES
+
+    ack_event = asyncio.Event()
+    buffered = []
+    buffered_bytes = 0
+    pending_overflow = None
+    committed = False
+    request_done = False
+    response_done = False
+    disconnected = False
+
+    async def requests():
+        nonlocal buffered_bytes, pending_overflow, request_done, disconnected
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                disconnected = True
+                try:
+                    await ch.send(encode({"type": "http.disconnect"}))
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                return
+            if request_done:
+                continue
+            if not ack_event.is_set():
+                body = message.get("body", b"")
+                size = len(body) if isinstance(body, (bytes, bytearray)) else 0
+                if buffered_bytes + size <= _MAX_RETRY_BUFFER_BYTES:
+                    buffered.append(message)
+                    buffered_bytes += size
+                else:
+                    # Do not stream past the replay buffer until open.ack confirms the peer accepted open.
+                    pending_overflow = message
+                    await ack_event.wait()
+                    pending_overflow = None
+            await send_event(ch.send, message)
+            if not message.get("more_body", False):
+                request_done = True
+
+    async def responses():
+        nonlocal committed, buffered_bytes, response_done
+        first = decode(await asyncio.wait_for(ch.recv(), open_ack_timeout))
+        if first.get("type") != "open.ack":
+            raise ValueError("direct peer rejected opening")
+        committed = True
+        buffered.clear()
+        buffered_bytes = 0
+        on_ack()
+        ack_event.set()
+        while True:
+            event = decode(await ch.recv())
+            if event.get("type") not in {"http.response.start", "http.response.body"}:
+                raise ValueError("invalid peer response event")
+            await send(event)
+            if event["type"] == "http.response.body" and not event.get("more_body", False):
+                response_done = True
+                return
+
+    tasks = [asyncio.create_task(requests()), asyncio.create_task(responses())]
+    exc_raised = None
+    try:
+        done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    except BaseException as exc:
+        exc_raised = exc
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if exc_raised is not None:
+        if not committed and not disconnected and hasattr(receive, "push_back"):
+            replay = list(buffered)
+            if pending_overflow is not None:
+                replay.append(pending_overflow)
+            if replay:
+                receive.push_back(replay)
+        raise exc_raised
+    reusable = request_done and response_done and not disconnected
+    return committed, reusable, disconnected
+
+
 async def direct_peer_forward(client, target_node_id, scope, receive, send):
-    from .client import _relay_client_http
+    from .client import _BufferedReceive
 
     rt = await ensure_direct_runtime(client)
     if rt is None or not rt.active or not client.connected:
         return False
 
-    for attempt in (0, 1):
-        ch, exp = rt.pop_pooled(target_node_id)
-        reused = ch is not None
-        if ch is None:
-            grant = rt.grants.get(target_node_id)
-            if grant is None or time.time() >= grant["exp"] - 15:
-                rt.grants.pop(target_node_id, None)
-                rt.maybe_probe(target_node_id)
-                return False
+    recv = receive if hasattr(receive, "push_back") else _BufferedReceive(receive)
+    owns_recv = recv is not receive
+    try:
+        for attempt in (0, 1):
+            ch, exp = rt.pop_pooled(target_node_id)
+            reused = ch is not None
+            if ch is None:
+                grant = rt.grants.get(target_node_id)
+                if grant is None or time.time() >= grant["exp"] - 15:
+                    rt.grants.pop(target_node_id, None)
+                    rt.maybe_probe(target_node_id)
+                    return False
+                try:
+                    ch = await rt._dial_direct_url(
+                        grant["url"],
+                        grant["ticket"],
+                        grant["ack"],
+                        grant["cert_sha256"],
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except (OSError, InvalidHandshake, ValueError, asyncio.TimeoutError):
+                    await rt.invalidate(target_node_id)
+                    return False
+                exp = grant["exp"]
+                rt.outbound_channels.add(ch)
+
+            committed = reusable = False
             try:
-                ch = await rt._dial_direct_url(
-                    grant["url"],
-                    grant["ticket"],
-                    grant["ack"],
-                    grant["cert_sha256"],
+                if not rt.active or not client.connected:
+                    raise OSError("router tunnel is not connected")
+                await ch.send(encode({"type": "open", "scope": scope}))
+
+                def _on_ack():
+                    nonlocal committed
+                    committed = True
+                    rt._record_route(target_node_id, "direct")
+
+                committed, reusable, disconnected = await _relay_direct_http(
+                    ch, recv, send, _on_ack, DIRECT_OPEN_ACK_TIMEOUT
                 )
+                if disconnected and not committed:
+                    return True
+                return True
             except asyncio.CancelledError:
                 raise
-            except (OSError, InvalidHandshake, ValueError, asyncio.TimeoutError):
-                await rt.invalidate(target_node_id)
-                return False
-            exp = grant["exp"]
-            rt.outbound_channels.add(ch)
-
-        committed = reusable = False
-        try:
-            if not rt.active or not client.connected:
-                raise OSError("router tunnel is not connected")
-            await ch.send(encode({"type": "open", "scope": scope}))
-            if decode(await asyncio.wait_for(ch.recv(), 2.0)).get("type") != "open.ack":
-                raise ValueError("direct peer rejected opening")
-            committed = True
-            rt._record_route(target_node_id, "direct")
-            reusable = await _relay_client_http(ch, receive, send, send_disconnect=True)
-            return True
-        except asyncio.CancelledError:
-            raise
-        except (ConnectionClosed, OSError, InvalidHandshake, ValueError, asyncio.TimeoutError) as exc:
-            if not committed:
-                if reused and attempt == 0:
-                    continue
-                await rt.invalidate(target_node_id)
-                return False
-            err = OSError("peer tunnel error ({0})".format(type(exc).__name__))
-            err.committed = True
-            raise err from exc
-        finally:
-            if ch is not None:
-                await rt.release(target_node_id, ch, exp, committed and reusable)
-    return False
+            except (ConnectionClosed, OSError, InvalidHandshake, ValueError, asyncio.TimeoutError) as exc:
+                if not committed:
+                    if reused and attempt == 0:
+                        continue
+                    await rt.invalidate(target_node_id)
+                    return False
+                err = OSError("peer tunnel error ({0})".format(type(exc).__name__))
+                err.committed = True
+                raise err from exc
+            finally:
+                if ch is not None:
+                    await rt.release(target_node_id, ch, exp, committed and reusable)
+        return False
+    finally:
+        if owns_recv:
+            await recv.close()

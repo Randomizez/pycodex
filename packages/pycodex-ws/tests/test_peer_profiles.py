@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import time
 from urllib.parse import urlsplit
 
 import httpx
@@ -3710,6 +3711,368 @@ async def test_peer_short_node_ids_resolution_pinning_and_collisions(tmp_path, m
                         await peer_mod.resolve_peer_node_id(client_b, client_a.node_id)
                         == client_a.node_id
                     )
+
+
+@pytest.mark.asyncio
+async def test_peer_direct_probe_cross_ocean_timeout_budget_and_error_classification(
+    monkeypatch,
+):
+    """Verify:
+    1) Default direct dial timeout supports cross-ocean 3-RTT handshakes (> 0.8s)
+       and succeeds even when loopback refuses immediately and a private LAN IP stalls;
+    2) TimeoutError (an OSError subclass on Python 3.11+) is reported as
+       'direct dial timed out' rather than misclassified as 'direct connection refused';
+    3) Synthetic 127.0.0.1 refusal does not mask remote candidate timeouts, while
+       genuine remote refusal and TLS handshake failures are still accurately reported.
+    """
+    import pycodex_router.direct as direct_mod
+
+    assert direct_mod.DIRECT_OPEN_TIMEOUT >= 2.5
+    assert direct_mod.DIRECT_PROBE_TIMEOUT > direct_mod.DIRECT_OPEN_TIMEOUT
+
+    class _FakeWs:
+        def __init__(self, label):
+            self.label = label
+            self.open = True
+
+        async def close(self, code=1000):
+            self.open = False
+
+    class _FakeClient:
+        connected = True
+        _identity_key = "11" * 32
+        node_id = "a" * 52
+
+    loop = asyncio.get_running_loop()
+    rt = direct_mod._DirectPeerRuntime(_FakeClient(), loop)
+    rt.active = True
+    rt.local_ips = ["10.0.0.5"]
+    rt.listen_ports = (6010,)
+    target_id = "b" * 52
+    grant = {
+        "supported": True,
+        "port": 6015,
+        "addrs": ["172.26.0.22", "44.237.227.146"],
+        "ticket": "tok",
+        "ack": "ack",
+        "exp": int(time.time()) + 600,
+        "cert_sha256": "22" * 32,
+    }
+
+    async def _fake_grant(_tid):
+        return grant
+
+    rt._request_grant = _fake_grant
+
+    # 1. Cross-ocean handshake taking 0.95s (> old 0.8s limit) succeeds after loopback refuses
+    #    and private LAN candidate stalls.
+    seen_timeouts = []
+
+    async def _slow_wan_dial(url, _ticket, _ack, _fp, open_timeout=None):
+        seen_timeouts.append((url, open_timeout))
+        if "127.0.0.1" in url:
+            raise ConnectionRefusedError("loopback refused")
+        if "172.26.0.22" in url:
+            await asyncio.sleep(10.0)
+        await asyncio.sleep(0.95)
+        return _FakeWs(url)
+
+    rt._dial_direct_url = _slow_wan_dial
+    await rt._probe_target(target_id)
+    assert rt.route_status[target_id] == {"mode": "direct"}
+    assert rt.grants[target_id]["url"].startswith("wss://44.237.227.146:6015")
+    assert all(t == direct_mod.DIRECT_OPEN_TIMEOUT for _u, t in seen_timeouts)
+    await rt._reset()
+
+    # 2. Loopback ConnectionRefusedError + remote TimeoutError (builtin OSError subclass!)
+    #    must report 'direct dial timed out', NOT 'direct connection refused'.
+    async def _remote_timeout_dial(url, _ticket, _ack, _fp, open_timeout=None):
+        if "127.0.0.1" in url:
+            raise ConnectionRefusedError("loopback refused")
+        raise TimeoutError("WAN SYN timed out")
+
+    rt._dial_direct_url = _remote_timeout_dial
+    await rt._probe_target(target_id)
+    assert rt.route_status[target_id] == {
+        "mode": "relay",
+        "reason": "direct dial timed out",
+    }
+    await rt._reset()
+
+    # 3. Outer probe timeout cancelling stalled remote candidates while loopback refused
+    #    must still report 'direct dial timed out'.
+    monkeypatch.setattr(direct_mod, "DIRECT_PROBE_TIMEOUT", 0.3)
+
+    async def _outer_timeout_dial(url, _ticket, _ack, _fp, open_timeout=None):
+        if "127.0.0.1" in url:
+            raise ConnectionRefusedError("loopback refused")
+        await asyncio.sleep(5.0)
+
+    rt._dial_direct_url = _outer_timeout_dial
+    await rt._probe_target(target_id)
+    assert rt.route_status[target_id] == {
+        "mode": "relay",
+        "reason": "direct dial timed out",
+    }
+    await rt._reset()
+    monkeypatch.undo()
+
+    # 4. Genuine remote ConnectionRefusedError still reports 'direct connection refused'.
+    async def _remote_refused_dial(url, _ticket, _ack, _fp, open_timeout=None):
+        raise ConnectionRefusedError("port closed")
+
+    rt._dial_direct_url = _remote_refused_dial
+    await rt._probe_target(target_id)
+    assert rt.route_status[target_id] == {
+        "mode": "relay",
+        "reason": "direct connection refused",
+    }
+    await rt._reset()
+
+    # 5. TLS handshake failure on any candidate takes priority over refusal/timeout.
+    async def _tls_fail_dial(url, _ticket, _ack, _fp, open_timeout=None):
+        if "44.237.227.146" in url:
+            raise ValueError("peer direct TLS fingerprint mismatch")
+        raise ConnectionRefusedError("refused")
+
+    rt._dial_direct_url = _tls_fail_dial
+    await rt._probe_target(target_id)
+    assert rt.route_status[target_id] == {
+        "mode": "relay",
+        "reason": "direct TLS handshake failed",
+    }
+    await rt._reset()
+
+
+@pytest.mark.asyncio
+async def test_peer_direct_tcp_nodelay_deflate_and_open_ack_pipelining(tmp_path, monkeypatch):
+    """Verify all three direct.py latency fixes end-to-end:
+    1) TCP_NODELAY=1 is enabled on both client and server direct sockets;
+    2) permessage-deflate is negotiated between upgraded peers (and still connects cleanly
+       when an older server runs compression=None);
+    3) open + http.request are pipelined without waiting a round-trip for open.ack,
+       stale pooled channels dying before open.ack replay buffered chunks intact (including
+       uploads larger than _MAX_RETRY_BUFFER_BYTES), and drops after open.ack stay committed=True.
+    """
+    import pycodex_router.client as router_client_mod
+    import pycodex_router.direct as direct_mod
+    from pycodex_router.protocol import issue_direct_ticket
+
+    cfg_a = tmp_path / "a" / "config.toml"
+    cfg_a.parent.mkdir(parents=True)
+    cfg_a.write_text('model = "m-a"\n', encoding="utf-8")
+    cfg_b = tmp_path / "b" / "config.toml"
+    cfg_b.parent.mkdir(parents=True)
+    cfg_b.write_text('model = "m-b"\n[profiles.fast]\nmodel = "fast-b"\n', encoding="utf-8")
+
+    gate = create_router_app("router-password", aliases_path=tmp_path / "aliases.json")
+    tunnel = create_tunnel_app(gate.state.router)
+    async with serve(gate) as router_addr, serve(tunnel) as tunnel_addr:
+        gate.state.router.api_port = urlsplit(router_addr).port
+        target = client_target(tunnel_addr, gate.state.router.registration_key)
+        app_a, _, _ = build_cli_workspace_app(tmp_path / "ws_a", cfg_a)
+        app_b, _, _ = build_cli_workspace_app(tmp_path / "ws_b", cfg_b)
+
+        async with serve_router_node(app_a, target, "host-a") as (
+            client_a,
+            _a_url,
+        ), serve_router_node(app_b, target, "host-b") as (
+            client_b,
+            _b_url,
+        ):
+            async with ip_browser(router_addr) as admin:
+                await login(admin)
+                await verify_device(admin, client_a.node_id)
+                await verify_device(admin, client_b.node_id)
+
+            # Establish direct channel A -> B
+            await client_a._direct_runtime._probe_target(client_b.node_id)
+            assert client_a._direct_runtime.route_status[client_b.node_id] == {"mode": "direct"}
+            ch_out, _exp = client_a._direct_runtime.pools[client_b.node_id][0]
+            out_sock = ch_out.transport.get_extra_info("socket")
+            assert out_sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
+            assert any(
+                getattr(ext, "name", "") == "permessage-deflate"
+                for ext in (getattr(ch_out, "extensions", None) or ())
+            )
+            await eventually(lambda: bool(client_b._direct_runtime.inbound_channels))
+            ch_in = next(iter(client_b._direct_runtime.inbound_channels))
+            in_sock = ch_in.transport.get_extra_info("socket")
+            assert in_sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
+            assert any(
+                getattr(ext, "name", "") == "permessage-deflate"
+                for ext in (getattr(ch_in, "extensions", None) or ())
+            )
+
+            # Verify open + http.request pipelining and chunk replay on stale socket death before open.ack
+            class _FakeDirectChannel:
+                def __init__(self, fail_before_ack=False, fail_after_ack=False):
+                    self.open = True
+                    self.sent = []
+                    self._fail_before_ack = fail_before_ack
+                    self._fail_after_ack = fail_after_ack
+                    self._recv_idx = 0
+                    self._got_request = asyncio.Event()
+                    self._got_all_requests = asyncio.Event()
+
+                async def send(self, text):
+                    ev = decode(text)
+                    self.sent.append(ev)
+                    if ev.get("type") == "http.request":
+                        self._got_request.set()
+                        if not ev.get("more_body", False):
+                            self._got_all_requests.set()
+
+                async def recv(self):
+                    if self._fail_before_ack:
+                        # Wait briefly so pipelined http.request gets sent before channel dies!
+                        await asyncio.wait_for(self._got_request.wait(), 1.0)
+                        await asyncio.sleep(0.02)
+                        self.open = False
+                        raise ConnectionClosedError(None, None)
+                    if self._recv_idx == 0:
+                        # Assert http.request arrived BEFORE we even send open.ack!
+                        await asyncio.wait_for(self._got_request.wait(), 1.0)
+                        self._recv_idx = 1
+                        return encode({"type": "open.ack"})
+                    if self._fail_after_ack:
+                        self.open = False
+                        raise ConnectionClosedError(None, None)
+                    if self._recv_idx == 1:
+                        await asyncio.wait_for(self._got_all_requests.wait(), 1.0)
+                        self._recv_idx = 2
+                        return encode(
+                            {"type": "http.response.start", "status": 200, "headers": []}
+                        )
+                    if self._recv_idx == 2:
+                        self._recv_idx = 3
+                        body = b"".join(
+                            ev.get("body", b"")
+                            for ev in self.sent
+                            if ev.get("type") == "http.request"
+                        )
+                        return encode(
+                            {"type": "http.response.body", "body": body, "more_body": False}
+                        )
+                    raise ConnectionClosedError(None, None)
+
+                async def close(self, code=1000):
+                    self.open = False
+
+            # Case A: Stale pooled socket dies BEFORE open.ack after receiving pipelined chunks
+            # (including an overflow chunk > _MAX_RETRY_BUFFER_BYTES held back until ack) ->
+            # retry on fresh direct channel replays 100% of exact body bytes in order!
+            monkeypatch.setattr(router_client_mod, "_MAX_RETRY_BUFFER_BYTES", 10)
+            stale_ch = _FakeDirectChannel(fail_before_ack=True)
+            fresh_ch = _FakeDirectChannel(fail_before_ack=False)
+            rt_a = client_a._direct_runtime
+            rt_a.pools[client_b.node_id].clear()
+            rt_a.pools[client_b.node_id].append((stale_ch, int(time.time()) + 600))
+            orig_dial = rt_a._dial_direct_url
+
+            async def _return_fresh(*_a, **_kw):
+                return fresh_ch
+
+            rt_a._dial_direct_url = _return_fresh
+            chunks = [
+                {"type": "http.request", "body": b"01234567", "more_body": True},
+                {"type": "http.request", "body": b"89ABCDEF", "more_body": True},
+                {"type": "http.request", "body": b"GHIJ", "more_body": False},
+            ]
+            chunk_iter = iter(chunks)
+
+            async def _recv():
+                try:
+                    return next(chunk_iter)
+                except StopIteration:
+                    await asyncio.Future()
+
+            received_events = []
+
+            async def _send(ev):
+                received_events.append(ev)
+
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/peer-proxy",
+                "raw_path": b"/api/peer-proxy",
+                "root_path": "",
+                "query_string": b"",
+                "headers": [],
+            }
+            try:
+                ok = await direct_mod.direct_peer_forward(
+                    client_a, client_b.node_id, scope, _recv, _send
+                )
+            finally:
+                rt_a._dial_direct_url = orig_dial
+            assert ok is True
+            # Overflow chunk was NOT sent on stale_ch before open.ack, and all 3 chunks arrived in exact order on fresh_ch!
+            stale_bodies = [ev["body"] for ev in stale_ch.sent if ev.get("type") == "http.request"]
+            assert stale_bodies == [b"01234567"]
+            assert received_events[-1]["body"] == b"0123456789ABCDEFGHIJ"
+
+            # Case B: Drop AFTER open.ack must raise OSError with committed=True (no retry!)
+            drop_after_ch = _FakeDirectChannel(fail_after_ack=True)
+            rt_a.pools[client_b.node_id].clear()
+            rt_a.pools[client_b.node_id].append((drop_after_ch, int(time.time()) + 600))
+            sent_once = {"done": False}
+
+            async def _recv_once():
+                if not sent_once["done"]:
+                    sent_once["done"] = True
+                    return {"type": "http.request", "body": b"hi", "more_body": False}
+                await asyncio.Future()
+
+            with pytest.raises(OSError) as comm_exc:
+                await direct_mod.direct_peer_forward(
+                    client_a, client_b.node_id, scope, _recv_once, _send
+                )
+            assert getattr(comm_exc.value, "committed", False) is True
+
+            # Case C: Verify upgraded client connects cleanly to a legacy compression=None server
+            from websockets.legacy.server import serve as ws_serve
+            from pycodex_router.direct import _create_peer_direct_tls
+            from pycodex_router.protocol import (
+                PEER_DIRECT_ACK_HEADER,
+                PEER_DIRECT_PATH,
+                device_id,
+                direct_ticket_ack,
+            )
+
+            legacy_fp, legacy_ssl = _create_peer_direct_tls()
+            legacy_key = secrets.token_hex(32)
+            legacy_id = device_id(legacy_key)
+            legacy_ticket = issue_direct_ticket(
+                client_a.node_id, legacy_id, int(time.time()) + 60, legacy_key
+            )
+            legacy_ack = direct_ticket_ack(legacy_ticket, legacy_key, cert_sha256=legacy_fp)
+            legacy_srv = await ws_serve(
+                lambda ws: ws.wait_closed(),
+                "127.0.0.1",
+                0,
+                ssl=legacy_ssl,
+                extra_headers=lambda _p, _h: [(PEER_DIRECT_ACK_HEADER, legacy_ack)],
+                compression=None,
+            )
+            try:
+                legacy_port = legacy_srv.sockets[0].getsockname()[1]
+                ws_compat = await rt_a._dial_direct_url(
+                    "wss://127.0.0.1:{0}{1}".format(legacy_port, PEER_DIRECT_PATH),
+                    legacy_ticket,
+                    legacy_ack,
+                    legacy_fp,
+                )
+                try:
+                    assert ws_compat.open
+                    assert not (getattr(ws_compat, "extensions", None) or ())
+                finally:
+                    await ws_compat.close()
+            finally:
+                legacy_srv.close()
+                await legacy_srv.wait_closed()
 
 
 

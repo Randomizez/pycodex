@@ -220,14 +220,16 @@ class _RelayState:
 class _BufferedReceive:
     def __init__(self, receive):
         self._receive = receive
-        self._pending = None
+        self._pending = deque()
         self._task = None
 
+    def push_back(self, messages):
+        for msg in reversed(messages):
+            self._pending.appendleft(msg)
+
     async def __call__(self):
-        if self._pending is not None:
-            msg = self._pending
-            self._pending = None
-            return msg
+        if self._pending:
+            return self._pending.popleft()
         if self._task is None:
             self._task = asyncio.create_task(self._receive())
         task = self._task
@@ -237,7 +239,7 @@ class _BufferedReceive:
             if task.done():
                 self._task = None
                 if not task.cancelled() and task.exception() is None:
-                    self._pending = task.result()
+                    self._pending.appendleft(task.result())
             raise
         self._task = None
         return msg
