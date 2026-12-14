@@ -88,7 +88,9 @@ def build_gemini_request(request):
     generation = {"thinkingConfig": {"includeThoughts": True}}
     if "max_tokens" in request:
         generation["maxOutputTokens"] = request["max_tokens"]
-    effort = request.get("chat_template_kwargs", {}).get("reasoning_effort")
+    effort = request.get("reasoning_effort")
+    if effort is None:
+        effort = request.get("chat_template_kwargs", {}).get("reasoning_effort")
     if effort is not None:
         levels = {
             "none": "minimal", "minimal": "minimal", "low": "low",

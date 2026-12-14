@@ -36,6 +36,7 @@ in the browser.
   (StepFun, vLLM, gateways), Claude Messages, and Gemini API, plus the
   [`pyagy`](packages/pyagy/README.md) (Antigravity CLI wire-compatible) harness;
   switch profiles per session in the browser without restarting.
+  Chat Completions profiles forward the selected effort in the top-level `reasoning_effort` field.
   Set `code_mode_only = true` in a Step profile for [Python Code Mode](docs/CONTEXT.md#step-code-mode)
   with examples for parallel shell commands and file edits.
 - **Live HTML Canvas & code/diff viewers** — agents render interactive HTML reports,

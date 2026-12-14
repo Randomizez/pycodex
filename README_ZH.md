@@ -31,6 +31,7 @@ pycodex-ws
 - **多模型协议与多运行时** — 支持 OpenAI Responses、Chat Completions（StepFun、vLLM、各类网关）、
   Claude Messages 和 Gemini API，并内置 [`pyagy`](packages/pyagy/README.md)（Antigravity CLI 协议兼容）
   运行时；浏览器内新建会话时可随时切换 profile，改配置无需重启。
+  Chat Completions 请求通过顶层 `reasoning_effort` 字段发送所选推理档位。
   在 Step profile 顶层设置 `code_mode_only = true` 可启用 [Python Code Mode](docs/CONTEXT.md#step-code-mode)，
   内置并行执行命令和修改文件的示例。
 - **实时 HTML Canvas 与代码/Diff 查看器** — 对话旁实时渲染 HTML 看板、图表与报告；内置源码、

@@ -47,9 +47,10 @@ assistant 正文。
 避免适配层暂存工具参数时触发客户端读空闲超时。只有下游实际收到数据才转发保活，
 没有数据的连接仍会超时；参数校验完成前不会发布工具调用。
 
-Responses 请求里的 `reasoning.effort` 会转换为下游 chat 请求的
-`chat_template_kwargs.reasoning_effort`。这与 vLLM Responses renderer 的
-prompt 渲染路径一致，也保留 provider 自定义 effort 值（例如 `max`）。
+所有 Chat Completions 后端都通过请求体顶层的 `reasoning_effort` 接收 Responses
+的 `reasoning.effort`。兼容层原样传递档位，省略档位时也省略该字段。
+可用档位取决于下游模型和服务版本。例如，vLLM 0.19.0 的顶层字段接受
+`none`、`low`、`medium` 和 `high`。[vLLM 0.19.0 请求定义](https://github.com/vllm-project/vllm/blob/v0.19.0/vllm/entrypoints/openai/chat_completion/protocol.py#L182)
 
 Messages 的输入用量包含普通输入、缓存写入和缓存读取 token，缓存读取量同时
 映射到 `input_tokens_details.cached_tokens`，并保留原生缓存字段。输入与输出

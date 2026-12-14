@@ -97,12 +97,7 @@ def build_outcomming_request(
     if isinstance(reasoning, dict):
         reasoning_effort = reasoning.get("effort")
         if isinstance(reasoning_effort, str) and reasoning_effort:
-            # vLLM's Responses renderer consumes effort as a template
-            # kwarg; keeping it out of the chat schema also preserves
-            # provider-specific values such as `max`.
-            payload["chat_template_kwargs"] = {
-                "reasoning_effort": reasoning_effort,
-            }
+            payload["reasoning_effort"] = reasoning_effort
 
     max_tokens = _coerce_positive_int(
         incomming_request.get("max_output_tokens")

@@ -28,6 +28,7 @@ class OutgoingRequest(TypedDict):
     model: "str"
     messages: "typing.List[ChatMessage]"
     stream: "bool"
+    reasoning_effort: "Optional[str]"
     chat_template_kwargs: "Optional[typing.Dict[str, object]]"
     max_tokens: "Optional[int]"
     tools: "Optional[typing.List[typing.Dict[str, object]]]"

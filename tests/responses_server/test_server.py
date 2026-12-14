@@ -7,13 +7,14 @@ import typing
 import urllib.error
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import requests
 from starlette.testclient import TestClient
 
-from responses_server import CompatServerConfig, ManagedResponseServer
-from responses_server.request_translation import build_outcomming_request, inline_history_instructions
+from responses_server import CompatServerConfig, ManagedResponseServer, ResponseServer
+from responses_server.request_translation import inline_history_instructions
 from responses_server.payload_processors import PAYLOAD_POST_PROCESSORS
 from responses_server.tools.custom_adapter import (
     APPLY_PATCH_CHAT_DESCRIPTION,
@@ -348,6 +349,7 @@ def test_responses_server_streams_text_from_messages_backend(tmp_path) -> "None"
                     "model": "gpt-5.4",
                     "instructions": "Be concise.",
                     "max_output_tokens": 7,
+                    "reasoning": {"effort": "high"},
                     "input": [
                         {
                             "type": "message",
@@ -542,29 +544,31 @@ def test_responses_server_vllm_translates_chat_reasoning_to_incomming_items(
     assert request["path"] == "/v1/chat/completions"
 
 
-def test_responses_server_forwards_reasoning_effort_to_outcomming_chat() -> "None":
-    base_request = {
-        "model": "gpt-5.4",
-        "input": [
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "hi"}],
-            }
-        ],
-        "stream": True,
+@pytest.mark.parametrize("provider", ["stepfun", "vllm", "custom", None])
+@pytest.mark.parametrize("effort", [None, "none", "minimal", "low", "medium", "high", "xhigh", "max"])
+def test_chat_serializes_reasoning_effort(provider, effort):
+    server = ResponseServer(CompatServerConfig(model_provider=provider))
+    body = {
+        "model": "test-model",
+        "input": [{"type": "message", "role": "developer", "content": "Be concise."}],
     }
+    if effort is not None:
+        body["reasoning"] = {"effort": effort}
+    with patch.object(
+        server.stream_router.transport, "_read_outcomming_chat_stream", return_value=(),
+    ) as read:
+        list(server.start_response_stream(server.prepare_response(body), {}))
 
-    for effort in ("none", "low", "medium", "high"):
-        request = dict(base_request)
-        request["reasoning"] = {"effort": effort}
-        outgoing = build_outcomming_request(request)
-        assert outgoing["chat_template_kwargs"] == {
-            "reasoning_effort": effort,
-        }
-
-    without_reasoning = build_outcomming_request(base_request)
-    assert "chat_template_kwargs" not in without_reasoning
+    read.assert_called_once()
+    request, _ = read.call_args[0]
+    assert request.full_url.endswith("/v1/chat/completions")
+    sent = json.loads(request.data)
+    assert sent["messages"] == [{"role": "system", "content": "Be concise."}]
+    assert "chat_template_kwargs" not in sent
+    if effort is None:
+        assert "reasoning_effort" not in sent
+    else:
+        assert sent["reasoning_effort"] == effort
 
 
 def test_responses_server_vllm_requests_and_returns_usage(tmp_path) -> "None":
@@ -850,9 +854,7 @@ def test_responses_server_vllm_reconstructs_reasoning_history_for_outcomming_cha
             "content": "hello",
         },
     ]
-    assert request["body"]["chat_template_kwargs"] == {
-        "reasoning_effort": "low",
-    }
+    assert request["body"]["reasoning_effort"] == "low"
 
 
 def test_responses_server_stepfun_reconstructs_reasoning_history_for_outcomming_chat(
@@ -1439,7 +1441,7 @@ def test_responses_server_uses_model_provider_payload_processor_for_each_request
     def _tag_demo_payload(
         outcomming_request: "typing.Dict[str, object]",
     ) -> "typing.Dict[str, object]":
-        outcomming_request["provider_tag"] = "demo"
+        outcomming_request.setdefault("chat_template_kwargs", {})["demo_option"] = True
         return outcomming_request
 
     monkeypatch.setitem(
@@ -1496,6 +1498,7 @@ def test_responses_server_uses_model_provider_payload_processor_for_each_request
                     ],
                     "tool_choice": "auto",
                     "parallel_tool_calls": False,
+                    "reasoning": {"effort": "high"},
                     "stream": True,
                 },
                 headers={"Accept": "text/event-stream"},
@@ -1507,10 +1510,10 @@ def test_responses_server_uses_model_provider_payload_processor_for_each_request
     assert status == 200
     request_files = sorted((tmp_path / "chat_capture").glob("*_POST_*.json"))
     assert len(request_files) == 2
-    first_request = json.loads(request_files[0].read_text())
-    second_request = json.loads(request_files[1].read_text())
-    assert first_request["body"]["provider_tag"] == "demo"
-    assert second_request["body"]["provider_tag"] == "demo"
+    for request_file in request_files:
+        sent = json.loads(request_file.read_text())["body"]
+        assert sent["reasoning_effort"] == "high"
+        assert sent["chat_template_kwargs"] == {"demo_option": True}
 
 
 def test_responses_server_translates_chat_tool_calls_to_incomming_items(

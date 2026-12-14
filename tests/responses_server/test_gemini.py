@@ -535,6 +535,14 @@ def test_http_error_and_mock_search_signature_followup():
     assert captures[1]["body"]["contents"][-1]["parts"][0]["functionResponse"]["name"] == "web_search"
 
 
+def test_gemini_prefers_request_effort_over_template_option():
+    payload = build_gemini_request({
+        "reasoning_effort": "low",
+        "chat_template_kwargs": {"reasoning_effort": "high"},
+    })
+    assert payload["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "low"
+
+
 def test_invalid_request_contracts_are_explicit():
     with pytest.raises(GeminiAPIAdapterError, match="matching function call"):
         build_gemini_request({"messages": [{"role": "tool", "tool_call_id": "missing", "content": "result"}]})
