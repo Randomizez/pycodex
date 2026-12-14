@@ -37,8 +37,8 @@ in the browser.
   [`pyagy`](packages/pyagy/README.md) (Antigravity CLI wire-compatible) harness;
   switch profiles per session in the browser without restarting.
   Chat Completions profiles forward the selected effort in the top-level `reasoning_effort` field.
-  Set `code_mode_only = true` in a Step profile for [Python Code Mode](docs/CONTEXT.md#step-code-mode)
-  with examples for parallel shell commands and file edits.
+  `step-5` defaults to Python Code Mode. Set `code_mode_only = false` in its profile
+  to use direct tool calls. [Step Code Mode](docs/CONTEXT.md#step-code-mode)
 - **Live HTML Canvas & code/diff viewers** — agents render interactive HTML reports,
   charts, and dashboards alongside chat; inspect files, Markdown, images, and Git diffs,
   quote code back with **Insert into chat**, or use embedded VS Code (`--password`).

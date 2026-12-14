@@ -69,8 +69,9 @@ AGY 工具名与 `thinkingBudget: -1`（会破坏 pycodex 工具执行或丢掉 
 
 ### Step Code Mode
 
-在 Step profile 顶层设置 `code_mode_only = true`，新会话会通过 `exec` 运行
-Python。内置 Step 模型在 `models.json` 的 `model_messages.code_mode_instructions_file`
+`step-5` 默认通过 `exec` 运行 Python。在 profile 顶层设置 `code_mode_only = false`
+可切换到直接工具调用。`step-5-preview` 和其他内置 Step 模型可用 `code_mode_only = true`
+启用 Code Mode。内置 Step 模型在 `models.json` 的 `model_messages.code_mode_instructions_file`
 中引用同一份[调用指引](../pycodex/prompts/step_code_mode.md)。ContextManager 仅在
 匹配这些条目且启用 Code Mode 时将指引追加到基础提示词。普通模式沿用原模板。
 显式覆盖基础提示词或仅因模型未匹配而回退到 `step-5` 时不追加。

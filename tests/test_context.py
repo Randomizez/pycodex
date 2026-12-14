@@ -324,8 +324,9 @@ def test_context_manager_resolves_model_instructions_from_step_models_json_entry
     model,
 ) -> "None":
     manager = ContextManager(config=ContextConfig(model=model, personality="pragmatic"))
-
-    instructions = manager.resolve_base_instructions()
+    direct = ContextManager(replace(manager.config, code_mode_only=False))
+    code = ContextManager(replace(manager.config, code_mode_only=True))
+    instructions = direct.resolve_base_instructions()
 
     assert instructions.startswith("You are Codex, a coding agent based on Step-")
     assert "GPT-5" not in instructions
@@ -333,20 +334,20 @@ def test_context_manager_resolves_model_instructions_from_step_models_json_entry
     assert "Always use apply_patch for manual code edits." in instructions
     assert "multi_tool_use.parallel" not in instructions
 
-    direct = ContextManager(replace(manager.config, code_mode_only=False))
-    code = ContextManager(replace(manager.config, code_mode_only=True))
-    assert direct.resolve_base_instructions() == instructions
     assert "Python Code Mode" not in instructions
     assert code.resolve_base_instructions().startswith(
         instructions.rstrip() + "\n\n# Python Code Mode"
     )
+    assert manager.resolve_code_mode_only() == (model == "step-5")
+    expected = code if model == "step-5" else direct
+    assert manager.resolve_base_instructions() == expected.resolve_base_instructions()
 
 
 def test_step_code_mode_follows_selected_metadata():
-    config = ContextConfig(model="deployment", model_slug="step-5", code_mode_only=True)
+    config = ContextConfig(model="deployment", model_slug="step-5")
     step = ContextManager(config).resolve_base_instructions()
     assert step == ContextManager(
-        ContextConfig(model="vendor/step-5:local", code_mode_only=True)
+        ContextConfig(model="vendor/step-5:local")
     ).resolve_base_instructions()
     assert step.count("# Python Code Mode") == 1
 
@@ -361,7 +362,7 @@ def test_step_code_mode_follows_selected_metadata():
 @pytest.mark.asyncio
 async def test_step_code_mode_examples_preserve_source_lines_and_apply_patch(tmp_path):
     context = ContextManager(ContextConfig(
-        model="step-5", code_mode_only=True, cwd=tmp_path, codex_home=tmp_path,
+        model="step-5", cwd=tmp_path, codex_home=tmp_path,
     ))
     client = ResponsesModelClient(ResponsesProviderConfig(
         "step-5", "stepfun", "https://example.invalid/v1", None,
@@ -381,6 +382,9 @@ async def test_step_code_mode_examples_preserve_source_lines_and_apply_patch(tmp
     history = [UserMessage("Fix the greeting.")]
     tool_context = ToolContext("test", (), tmp_path)
     try:
+        visible = {spec.name for spec in specs}
+        assert {"exec", "wait"} <= visible
+        assert not {"exec_command", "apply_patch"} & visible
         system = messages(history)[0]
         assert system["role"] == "system"
         guide = system["content"].partition("# Python Code Mode")[2]
@@ -401,7 +405,7 @@ async def test_step_code_mode_examples_preserve_source_lines_and_apply_patch(tmp
 def test_context_manager_unmatched_model_falls_back_to_default_model_slug() -> "None":
     assert DEFAULT_MODEL_SLUG == "step-5"
     step5_manager = ContextManager(
-        config=ContextConfig(model="step-5", personality="pragmatic")
+        config=ContextConfig(model="step-5", personality="pragmatic", code_mode_only=False)
     )
     assert step5_manager.resolve_model_max_context_window() == 512000
 
@@ -409,6 +413,7 @@ def test_context_manager_unmatched_model_falls_back_to_default_model_slug() -> "
         config=ContextConfig(model="unknown-custom-model", personality="pragmatic")
     )
     assert unmatched.resolve_model_max_context_window() is None
+    assert not unmatched.resolve_code_mode_only()
     assert (
         unmatched.resolve_base_instructions()
         == step5_manager.resolve_base_instructions()

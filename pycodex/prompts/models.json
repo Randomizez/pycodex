@@ -2351,6 +2351,7 @@
       "display_name": "step-5",
       "description": "Step-5",
       "visibility": "hide",
+      "tool_mode": "code_mode_only",
       "context_window": 512000,
       "model_messages": {
         "code_mode_instructions_file": "step_code_mode.md",
