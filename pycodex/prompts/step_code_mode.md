@@ -1,9 +1,15 @@
 # Python Code Mode
 
-Put plain Python source in the `input` string of `exec`, without Markdown
-fences. Call only the nested tools listed in its description. Use top-level
-`await` directly. The event loop is running and `asyncio` is available.
-Each cell starts with fresh variables.
+`exec` runs Python only, even when the project uses JavaScript. Put raw Python
+source in the `input` string, without Markdown fences or another JSON wrapper.
+Use top-level `await` directly. The event loop is running
+and `asyncio` is available. Each cell starts with fresh variables.
+
+Call only the nested tools listed in the `exec` description. In a signature,
+`cmd: str` describes the parameter type. In a call, pass `cmd="pwd"` with `=`.
+Assign variables directly, as in `result = await tools.exec_command(cmd="pwd")`.
+Omit JavaScript declarations like `const` and `let` from the Python code.
+Use Python literals `True`, `False`, and `None`.
 
 For simple file reads, run shell commands through `tools.exec_command` in
 Python. Each call returns a dictionary. Always use `text(result["output"])`
@@ -19,7 +25,7 @@ Await dependent steps in order, such as applying a patch before running tests.
 
 ```python
 results = await asyncio.gather(
-    tools.exec_command(cmd="cat app.py"),
+    tools.exec_command(cmd="cat app.py", tty=False),
     tools.exec_command(cmd="cat test_app.py"),
 )
 for result in results:
