@@ -1,6 +1,6 @@
 # pycodex
 
-[English](README.md) · [0.8.1 发布说明（英文）](https://github.com/Randomizez/pycodex/blob/v0.8.1/docs/RELEASE_0.8.1.md)
+[English](README.md) · [0.8.2 发布说明（英文）](https://github.com/Randomizez/pycodex/blob/v0.8.2/docs/RELEASE_0.8.2.md)
 
 用 Python 实现的 [Codex](https://github.com/openai/codex) 编程 Agent，自带浏览器工作区、
 实时 HTML Canvas、多模型/多运行时支持，以及完整的 CLI 与 Python SDK。
