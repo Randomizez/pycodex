@@ -1,6 +1,6 @@
 # pycodex
 
-[中文](README_ZH.md) · [0.8.2 release notes](https://github.com/Randomizez/pycodex/blob/v0.8.2/docs/RELEASE_0.8.2.md)
+[中文](README_ZH.md) · [0.8.3 release notes](https://github.com/Randomizez/pycodex/blob/v0.8.3/docs/RELEASE_0.8.3.md)
 
 A Python implementation of the [Codex](https://github.com/openai/codex) coding agent
 with a built-in browser workspace, live HTML Canvas, multi-provider support, and a
