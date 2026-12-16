@@ -119,11 +119,14 @@ profile; API keys and upstream endpoints stay on the peer node and reload on
 each request.
 The peer tunnel uses [Delta Proxy](../../docs/RUNTIME.md#delta-proxy-v1) for
 eligible `POST`, `PUT` and `PATCH` requests to profiles and arbitrary target
-URLs. It sends a patch when the peer has confirmed an earlier request and
-the patch saves more than 30%. Both devices keep bounded in-memory caches
-(tunable or disabled with `0` via `PYCODEX_PEER_DELTA_SERVER_MAX_MB`,
+URLs with 16 KiB to 32 MiB of plaintext. It sends a patch when the peer has
+confirmed an earlier request and the patch saves more than 30%. In-memory
+caches default to 128 MiB on the client and 256 MiB on the provider.
+Provider entries expire one hour after storage. Tune or disable caching
+with `PYCODEX_PEER_DELTA_SERVER_MAX_MB`,
 `PYCODEX_PEER_DELTA_SERVER_MAX_ENTRIES`, `PYCODEX_PEER_DELTA_SERVER_TTL_SECONDS`,
-`PYCODEX_PEER_DELTA_CLIENT_MAX_MB`, and `PYCODEX_PEER_DELTA_CLIENT_MAX_PER_KEY`).
+`PYCODEX_PEER_DELTA_CLIENT_MAX_MB`, and `PYCODEX_PEER_DELTA_CLIENT_MAX_PER_KEY`.
+Setting a value to `0` disables caching on that side.
 Older peers continue to receive full requests.
 Profiles reload when you open the chooser or create a session, so config changes
 apply to new sessions without restarting the server. Existing sessions keep their configuration.

@@ -129,10 +129,13 @@ def test_round_trips_include_binary_edits_and_maximum_length():
     assert decode_delta(base, encode_delta(base, base), len(base)) == base
 
 
-def test_operation_budget_keeps_the_entire_literal_tail():
-    base = os.urandom(DELTA_MAX_PLAIN_BYTES)
+@pytest.mark.parametrize("size_mib", [8, 32])
+def test_operation_budget_keeps_the_entire_literal_tail(size_mib):
+    base = os.urandom(size_mib * 1024 * 1024)
     target = bytearray(base)
-    for pos in range(1, len(base), 4096):
+    # Each edit costs a literal and a copy. Reach the v1 op limit near the end.
+    stride = len(base) // (DELTA_MAX_OPS // 2)
+    for pos in range(1, len(base), stride):
         target[pos] ^= 1
     target[-1] ^= 1
     target = bytes(target)
@@ -273,11 +276,11 @@ def test_concurrent_cache_access():
 def test_delta_cache_from_env_parsing_and_disable():
     srv_default = ServerDeltaCache.from_env({})
     assert (srv_default.max_bytes, srv_default.max_entries, srv_default.ttl_seconds) == (
-        64 * 1024 * 1024, 32, 900,
+        256 * 1024 * 1024, 32, 3600,
     )
     assert srv_default.enabled is True
     cli_default = ClientDeltaCache.from_env({})
-    assert (cli_default.max_bytes, cli_default.max_per_key) == (32 * 1024 * 1024, 6)
+    assert (cli_default.max_bytes, cli_default.max_per_key) == (128 * 1024 * 1024, 6)
     assert cli_default.enabled is True
 
     srv_custom = ServerDeltaCache.from_env({
@@ -312,10 +315,10 @@ def test_delta_cache_from_env_parsing_and_disable():
         peer_delta.PEER_DELTA_SERVER_TTL_SECONDS_ENV: " ",
     })
     assert (srv_bad.max_bytes, srv_bad.max_entries, srv_bad.ttl_seconds) == (
-        64 * 1024 * 1024, 32, 900,
+        256 * 1024 * 1024, 32, 3600,
     )
     cli_bad = ClientDeltaCache.from_env({
         peer_delta.PEER_DELTA_CLIENT_MAX_MB_ENV: "1.5",
         peer_delta.PEER_DELTA_CLIENT_MAX_PER_KEY_ENV: "-1",
     })
-    assert (cli_bad.max_bytes, cli_bad.max_per_key) == (32 * 1024 * 1024, 6)
+    assert (cli_bad.max_bytes, cli_bad.max_per_key) == (128 * 1024 * 1024, 6)

@@ -1863,7 +1863,7 @@ class PeerProfileProvider:
                 or re.search(r"[\x00-\x1f\x7f]", content_type)
                 or not re.fullmatch("[0-9a-f]{64}", base_sha)
                 or not re.fullmatch("[0-9a-f]{64}", digest)
-                or not re.fullmatch("[0-9]{1,7}", size)
+                or not re.fullmatch("[0-9]{1,10}", size)
                 or not DELTA_MIN_PLAIN_BYTES <= int(size) <= DELTA_MAX_PLAIN_BYTES
             ):
                 return _delta_error("invalid")

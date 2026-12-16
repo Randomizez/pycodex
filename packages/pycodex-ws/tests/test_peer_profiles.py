@@ -274,6 +274,32 @@ async def test_peer_delta_multiturn_across_relay_and_direct(tmp_path, method, gz
         assert stats["wire_bytes"] == sum(wire_sizes)
 
 
+async def test_peer_delta_large_upload_after_half_hour(tmp_path, monkeypatch):
+    now = 0
+    monkeypatch.setattr(peer_delta, "time", SimpleNamespace(monotonic=lambda: now))
+    async with _delta_tunnel(tmp_path) as peers:
+        node_id = peers.remote.node_id
+        url = peers.bridge.url_for(node_id, "named/agy") + "/generateContent"
+        base = b"A" * (12 * 1024 * 1024)
+        target = base + os.urandom(160 * 1024)
+        assert (await peers.http.post(url, content=base)).status_code == 200
+        await eventually(lambda: bool(peers.client._direct_runtime.pools.get(node_id)))
+
+        now += 30 * 60
+        assert (await peers.http.post(url, content=target)).status_code == 200
+        assert peers.client._direct_runtime.route_status[node_id] == {"mode": "direct"}
+        assert len(peers.received) == len(peers.upstream) == 2
+        first, second = peers.received
+        assert first["headers"]["x-peer-delta-store"] == "v1"
+        assert second["headers"]["x-peer-delta-mode"] == "v1"
+        assert second["headers"]["x-peer-delta-plain-len"] == str(len(target))
+        assert second["wire"].startswith(b"PXD1")
+        assert 64 * 1024 < len(second["wire"]) < len(target) // 50
+        assert second["response"]["x-peer-delta-ack"] == "v1:" + hashlib.sha256(target).hexdigest()
+        assert peers.upstream[-1][1] == target
+        assert peers.bridge._delta_cache.stats["fallbacks"] == 0
+
+
 @pytest.mark.parametrize("method,gzipped", [
     ("POST", True), ("PUT", False), ("PATCH", True),
 ])
@@ -644,7 +670,9 @@ async def test_peer_delta_bad_store_is_advisory_and_bad_mode_stops_before_upstre
         for key, value in (
             ("X-Peer-Delta-Mode", "v2"), ("X-Peer-Delta-Base", "invalid"),
             ("X-Peer-Delta-Plain-Sha256", "g" * 64), ("X-Peer-Delta-Plain-Len", "-1"),
-            ("X-Peer-Delta-Plain-Len", "8388609"), ("X-Peer-Delta-Plain-Len", "bad"),
+            ("X-Peer-Delta-Plain-Len", str(peer_delta.DELTA_MAX_PLAIN_BYTES + 1)),
+            ("X-Peer-Delta-Plain-Len", str(len(plain)).zfill(11)),
+            ("X-Peer-Delta-Plain-Len", "bad"),
             ("X-Peer-Delta-Orig-Content-Type", "a\r\nb"), ("Content-Encoding", "gzip"),
             ("X-Peer-Delta-Store", "v1"),
         ):
@@ -757,7 +785,7 @@ async def test_peer_delta_bypass_leaves_original_upload_untouched(monkeypatch):
     assert bridge._delta_cache.stats["plain_bytes"] == 0
 
 
-@pytest.mark.parametrize("size", [16384, 8 * 1024 * 1024])
+@pytest.mark.parametrize("size", [peer_delta.DELTA_MIN_PLAIN_BYTES, peer_delta.DELTA_MAX_PLAIN_BYTES])
 async def test_peer_delta_one_fallback_independent_of_offline_budget(monkeypatch, size):
     import workspace_server.peer_profiles as peer_mod
 
@@ -767,7 +795,7 @@ async def test_peer_delta_one_fallback_independent_of_offline_budget(monkeypatch
     digest = hashlib.sha256(base).hexdigest()
     bridge._delta_cache.acknowledge("a" * 52, "base", digest, base)
     seen = []
-    offline = size == 16384
+    offline = size == peer_delta.DELTA_MIN_PLAIN_BYTES
 
     async def forward(_client, _node, scope, receive, send):
         chunks = await _bridge_chunks(receive)

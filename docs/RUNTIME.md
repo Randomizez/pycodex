@@ -1077,12 +1077,14 @@ direct/relay selection and leaves response streaming intact. A caller that
 explicitly supplies `X-Peer-Delta-Mode` or `X-Peer-Delta-Store` controls the
 wire protocol directly and receives the peer's Ack or error for that request.
 
-The client buffers at most 8 MiB of eligible request data. It skips chunked
+The client buffers at most 32 MiB of eligible request data. It skips chunked
 transfers, unknown-length streams, multipart uploads, `Cache-Control: no-store`,
 and unsupported encodings. A single complete ASGI event can qualify without
-a length header. Plaintext must be 16 KiB to 8 MiB inclusive. Gzip decoding is
+a length header. Plaintext must be 16 KiB to 32 MiB inclusive. Gzip decoding is
 bounded and accepts one complete member. Invalid or oversized compressed bodies
 pass through unchanged. The codec never parses or reserializes the JSON.
+Both direct and relay tunnels split HTTP bodies into chunks of at most 64 KiB
+before WebSocket encoding.
 
 1. A full upload keeps its original bytes and headers. The client adds
    `X-Peer-Delta-Store: v1` and `X-Peer-Delta-Plain-Sha256` (lowercase hex).
@@ -1124,16 +1126,17 @@ middles larger than 32 KiB it looks for 64-byte anchors spaced 4 KiB apart,
 checks aligned local windows first, backs off global resynchronization probes
 exponentially with a bounded miss budget, and extends matches in both
 directions. At the operation limit it emits the remaining bytes as a single
-literal. It tries level-1 gzip on streams over 1 KiB through 512 KiB, sampling
+literal. Many scattered edits can therefore trigger a full upload even below
+32 MiB. The encoder tries level-1 gzip on streams over 1 KiB through 512 KiB, sampling
 the head and tail of streams over 8 KiB to skip incompressible data, and keeps
 gzip only if smaller.
 
 Both caches are in-memory LRUs. The provider keys entries by authenticated caller
-ID and digest, with a 64 MiB / 32-entry limit and 900-second expiry from storage.
+ID and digest, with a 256 MiB / 32-entry limit and 3,600-second expiry from storage.
 Older routers without a caller ID share the `__relay__` namespace, so separate
 caller isolation on relays requires updated routers and receiving clients.
 Each router client keeps up to six confirmed entries per node and selector
-within a shared 32 MiB budget. A profile uses its existing selector. A free
+within a shared 128 MiB budget. A profile uses its existing selector. A free
 URL uses a separate SHA-256 key over the exact target URL, peer subpath and
 request query bytes. The cache compares the first 4 KiB fingerprint, then
 the shared prefix.
@@ -1141,10 +1144,10 @@ Both cache budgets are read from environment variables when the provider or
 router client initializes (non-negative integers; invalid values warn and fall
 back to defaults; `0` disables caching on that side without buffering or
 hashing eligible uploads):
-- `PYCODEX_PEER_DELTA_SERVER_MAX_MB` (default `64`)
+- `PYCODEX_PEER_DELTA_SERVER_MAX_MB` (default `256`)
 - `PYCODEX_PEER_DELTA_SERVER_MAX_ENTRIES` (default `32`)
-- `PYCODEX_PEER_DELTA_SERVER_TTL_SECONDS` (default `900`)
-- `PYCODEX_PEER_DELTA_CLIENT_MAX_MB` (default `32`)
+- `PYCODEX_PEER_DELTA_SERVER_TTL_SECONDS` (default `3600`)
+- `PYCODEX_PEER_DELTA_CLIENT_MAX_MB` (default `128`)
 - `PYCODEX_PEER_DELTA_CLIENT_MAX_PER_KEY` (default `6`)
 Local statistics count delta selections, full selections, 428 fallbacks,
 eligible plaintext bytes and encoded body bytes including full fallbacks.
