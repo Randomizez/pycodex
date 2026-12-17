@@ -16,7 +16,7 @@ import zipfile
 import zlib
 from functools import partial
 from http.cookies import SimpleCookie
-from io import StringIO
+from io import StringIO, TextIOWrapper
 from pathlib import Path
 from urllib.parse import quote, unquote_plus
 
@@ -467,10 +467,11 @@ def _resolve_git_document(
     blob_id = object_id.decode("ascii")
     if line is not None:
         # Keep large blobs off the heap and apply the Git timeout before reading.
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as blob:
+        with tempfile.TemporaryFile() as blob:
             opener._git(["cat-file", "blob", blob_id], stdout=blob)
             blob.seek(0)
-            line_count = _text_line_count(blob)
+            with TextIOWrapper(blob, encoding="utf-8", errors="replace") as text:
+                line_count = _text_line_count(text)
         _check_line(line, line_count)
     return {
         "scheme": "pycodex-git",
