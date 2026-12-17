@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,6 +71,109 @@ with patch.object(_winapi, "ReadFile", read):
 os.close(reader)
 '''
     subprocess.run([sys.executable, "-c", code], check=True, timeout=15)
+
+
+def test_git_metadata_while_owner_stdin_pipe_is_open(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    repo = tmp_path / "工作区"
+    repo.mkdir()
+    (repo / "file.txt").write_text("first\nsecond\n", encoding="utf-8")
+    for args in (
+        ["init", "-q"], ["add", "file.txt"],
+        ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+         "commit", "-q", "--no-gpg-sign", "-m", "initial"],
+        ["remote", "add", "origin", "https://example.invalid/项目"],
+    ):
+        subprocess.run(["git"] + args, cwd=repo, stdin=subprocess.DEVNULL, check=True, timeout=10)
+    code = '''
+import os
+import sys
+import threading
+from pathlib import Path
+from unittest.mock import patch
+from pycodex.utils.get_env import get_workspace_turn_metadata
+from workspace_server.owned_process import _wait_for_owner_eof
+from workspace_server.vscode_server import resolve_vscode_link
+
+if sys.platform == "win32":
+    import _winapi
+    module, name = _winapi, "ReadFile"
+else:
+    module, name = os, "read"
+read = getattr(module, name)
+reading = threading.Event()
+
+def owner_read(handle, size):
+    reading.set()
+    return read(handle, size)
+
+with patch.object(module, name, owner_read):
+    watcher = threading.Thread(target=_wait_for_owner_eof, args=(sys.stdin.fileno(),), daemon=True)
+    watcher.start()
+    assert reading.wait(5)
+
+repo = Path(sys.argv[1])
+assert get_workspace_turn_metadata(repo.parent) is None
+for dirty in (False, True):
+    if dirty:
+        (repo / "change.txt").write_text("changed")
+    (root, workspace), = get_workspace_turn_metadata(repo)["workspaces"].items()
+    assert Path(root).resolve() == repo.resolve()
+    assert workspace["associated_remote_urls"]["origin"] == "https://example.invalid/项目"
+    assert workspace["has_changes"] is dirty
+assert resolve_vscode_link(repo, "git:HEAD:file.txt#L2")["selection"]["line"] == 2
+assert watcher.is_alive()
+'''
+    with subprocess.Popen(
+        [sys.executable, "-c", code, str(repo)],
+        stdin=subprocess.PIPE,
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+    ) as process:
+        # communicate() would close the launcher's pipe before the Git probes.
+        assert process.wait(timeout=15) == 0
+
+
+def test_owned_server_isolates_inherited_stdin_and_still_stops_at_eof(tmp_path):
+    code = '''
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from starlette.applications import Starlette
+from pycodex.tools import CodeModeManager, ToolContext, ToolRegistry
+from workspace_server.owned_process import run_owned_server
+
+ready = Path(sys.argv[1])
+
+@asynccontextmanager
+async def lifespan(app):
+    manager = CodeModeManager(ToolRegistry())
+    try:
+        result = await manager.exec(
+            'import subprocess, sys\\n'
+            'subprocess.run([sys.executable, "-c", "import os; assert not os.read(0, 1)"], '
+            'stdout=subprocess.PIPE, check=True, timeout=5)',
+            ToolContext("owner", (), ready.parent, call_id="probe"),
+        )
+        assert result.success, result.output
+        ready.touch()
+        yield
+    finally:
+        await manager.close()
+
+run_owned_server(lambda: Starlette(lifespan=lifespan), "127.0.0.1", 0, sys.stdin.fileno())
+'''
+    ready = tmp_path / "ready"
+    with subprocess.Popen(
+        [sys.executable, "-c", code, str(ready)],
+        stdin=subprocess.PIPE,
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+    ) as process:
+        until = time.monotonic() + 15
+        while not ready.exists() and process.poll() is None and time.monotonic() < until:
+            time.sleep(0.02)
+        assert ready.exists() and process.poll() is None
+        process.stdin.close()
+        assert process.wait(timeout=10) == 0
 
 
 @pytest.mark.parametrize("legacy", [False, True])

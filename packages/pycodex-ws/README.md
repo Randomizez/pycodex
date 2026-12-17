@@ -20,9 +20,13 @@ saves `./workspaces.json` automatically). Model configuration is automatically
 inherited from `~/.codex/config.toml` and `~/.codex/.env`. Use
 `python3 -m workspace_server` if `pycodex-ws` is not on `PATH`.
 
-Keep stdin open while the server runs; EOF initiates graceful shutdown. On
+Keep stdin open while the server runs. EOF initiates graceful shutdown. On
 Windows you can leave the console idle and press Ctrl+Z followed by Enter to
-send EOF, or close the stdin pipe if using a launcher.
+send EOF, or close the stdin pipe if using a launcher. Only the server's EOF
+watcher reads the launcher pipe. Commands that need input use their own pipes.
+First-turn Git metadata checks decode UTF-8 and time out after five seconds
+per command. Restart the server process once when upgrading from a version
+that shared the launcher pipe with child processes.
 
 To pre-configure workspaces or customize the bind address, create
 `workspaces.json` and pass `--listen` / `--workspace-config`:
@@ -133,11 +137,13 @@ apply to new sessions without restarting the server. Existing sessions keep thei
 
 Administrators can use **Settings → Reload PyCodex** and choose **Reboot** or
 **Update & reboot** to restart on updated code without restarting the process.
+On Windows the launcher is restored if pip leaves no replacement, including
+when the installed version is already current.
 Idle sessions close at once and running turns finish first (no new turns start
 meanwhile); background exec processes are terminated, clock periods resume, and
 sessions are restored from disk. Logins and share passwords are cleared; refresh
 the page afterwards. The endpoint `POST api/reload` accepts `{"upgrade": true}`
-or `{"upgrade": "VERSION"}`, which runs `pip install --upgrade pycodex-ws` with
+or `{"upgrade": "VERSION"}`, which runs `pip install --no-input --upgrade pycodex-ws` with
 the server's Python first. The router connection (`--listen-to`) stays up.
 
 Consecutive model reconnection diagnostics share one collapsed `Model retries`

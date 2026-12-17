@@ -15,7 +15,6 @@ import asyncio
 import os
 import shlex
 import signal
-import subprocess
 import threading
 import typing
 import uuid
@@ -27,6 +26,7 @@ from loguru import logger
 from ..protocol import JSONValue
 from ..utils.compat import shlex_join, stream_writer_is_closing
 from ..utils.get_env import build_shell_command
+from ..utils.process import kill_windows_process_tree
 from ..utils.truncation import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     approx_token_count,
@@ -145,15 +145,26 @@ class UnifiedExecManager:
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
-        for session in sessions:
-            if session.process.returncode is None:
-                _kill_process_tree(session.process.pid)
-        for session in sessions:
-            await session.process.wait()
-            if session.reader_task is not None:
-                await asyncio.gather(session.reader_task, return_exceptions=True)
         if sessions:
+            await asyncio.gather(*(self._stop_session(session) for session in sessions))
             self._state_changed()
+
+    async def _stop_session(self, session):
+        process = session.process
+        if process.returncode is None:
+            if os.name == "nt":
+                await asyncio.to_thread(kill_windows_process_tree, process)
+            else:
+                # Each command starts in its own process group.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        if not stream_writer_is_closing(process.stdin):
+            process.stdin.transport.abort()
+        # Process.wait() can itself wait for pipe EOF on asyncio transports.
+        await self._drain_reader_after_exit(session, UNIFIED_EXEC_POST_EXIT_CLOSE_WAIT_SECONDS)
+        await asyncio.wait_for(process.wait(), timeout=5)
 
     def background_work_count(self, after_reply) -> "int":
         return sum(
@@ -249,23 +260,11 @@ class UnifiedExecManager:
         yield_time_ms: "int" = DEFAULT_WRITE_STDIN_YIELD_TIME_MS,
         max_output_tokens: "typing.Union[int, None]" = None,
     ) -> "JSONValue":
-        session = await self._get_session(session_id)
-        if session is None:
-            return f"Error: session_id {session_id} is not running."
-
-        if chars:
-            logger.debug(
-                "write_stdin session_id={} chars_len={}", session_id, len(chars)
-            )
-            if session.tty:
-                session.unread_output.push_chunk(self._tty_echo(chars))
-            session.process.stdin.write(chars.encode("utf-8"))
-            await session.process.stdin.drain()
-
         return await self._wait_and_snapshot(
             session_id,
             max(yield_time_ms, 1),
             max_output_tokens,
+            chars,
         )
 
     async def _allocate_session_id(self) -> "int":
@@ -285,6 +284,7 @@ class UnifiedExecManager:
         session_id: "int",
         yield_time_ms: "int",
         max_output_tokens: "typing.Union[int, None]",
+        chars: "str" = "",
     ) -> "JSONValue":
         session = await self._get_session(session_id)
         if session is None:
@@ -292,9 +292,21 @@ class UnifiedExecManager:
 
         loop = asyncio.get_running_loop()
         start_wait = loop.time()
+        if chars:
+            logger.debug("write_stdin session_id={} chars_len={}", session_id, len(chars))
+            if session.tty:
+                session.unread_output.push_chunk(self._tty_echo(chars))
+            session.process.stdin.write(chars.encode("utf-8"))
+
+        async def wait_for_command():
+            # Cancelling drain only stops the wait. The transport retains queued bytes.
+            if chars:
+                await session.process.stdin.drain()
+            await session.process.wait()
+
         try:
             await asyncio.wait_for(
-                session.process.wait(), timeout=yield_time_ms / 1000.0
+                wait_for_command(), timeout=yield_time_ms / 1000.0
             )
         except asyncio.TimeoutError:
             remaining_seconds = (yield_time_ms / 1000.0) - (loop.time() - start_wait)
@@ -348,7 +360,7 @@ class UnifiedExecManager:
             return
         self._state_changed()
         if not stream_writer_is_closing(session.process.stdin):
-            session.process.stdin.close()
+            session.process.stdin.transport.abort()
 
     async def _drain_reader_after_exit(
         self,
@@ -370,6 +382,9 @@ class UnifiedExecManager:
             "exec session {} process exited but stdout reader did not finish",
             session.session_id,
         )
+        # A grandchild may outlive the command and hold the write end indefinitely.
+        # Cancelling our read alone leaves the pipe and Process.wait() open.
+        session.process._transport.get_pipe_transport(1).close()
         reader_task.cancel()
         await asyncio.gather(reader_task, return_exceptions=True)
         session.output_event.set()
@@ -454,17 +469,3 @@ class UnifiedExecManager:
     def _tty_echo(self, chars: "str") -> "bytes":
         normalized = chars.replace("\n", "\r\n")
         return normalized.encode("utf-8")
-
-
-def _kill_process_tree(pid: "int") -> "None":
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        return
-    try:
-        # Commands start in their own session, so the group holds their children.
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass

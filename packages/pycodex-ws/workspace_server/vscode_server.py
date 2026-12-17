@@ -26,6 +26,7 @@ from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
+from pycodex.utils.process import kill_windows_process_tree
 from pycodex_ws.server_support import AUTH_COOKIE_NAME
 
 from .view_sources import WorkspaceViewOpener
@@ -186,7 +187,7 @@ function activate(context) {
         execFile(
           "git",
           ["--no-pager", "cat-file", "blob", info.blob],
-          { cwd: info.repo, encoding: "utf8", maxBuffer: Infinity },
+          { cwd: info.repo, encoding: "utf8", maxBuffer: Infinity, timeout: 15000 },
           (error, stdout) => {
             if (error) reject(error);
             else resolve(stdout);
@@ -384,6 +385,7 @@ def _ensure_bridge_extension(
             str(vsix_path),
             "--force",
         ],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=30,
@@ -464,16 +466,11 @@ def _resolve_git_document(
         raise ValueError("Git path must identify a file: " + source["path"])
     blob_id = object_id.decode("ascii")
     if line is not None:
-        with tempfile.TemporaryFile() as errors, subprocess.Popen(
-            ["git", "--no-pager", "cat-file", "blob", blob_id],
-            cwd=source["repository"], stdout=subprocess.PIPE, stderr=errors,
-            encoding="utf-8", errors="replace",
-        ) as process:
-            line_count = _text_line_count(process.stdout)
-            if process.wait():
-                errors.seek(0)
-                detail = errors.read().decode("utf-8", errors="replace").strip()
-                raise ValueError(detail or "Git command failed")
+        # Keep large blobs off the heap and apply the Git timeout before reading.
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as blob:
+            opener._git(["cat-file", "blob", blob_id], stdout=blob)
+            blob.seek(0)
+            line_count = _text_line_count(blob)
         _check_line(line, line_count)
     return {
         "scheme": "pycodex-git",
@@ -1565,17 +1562,7 @@ def _terminate_process_group(process: subprocess.Popen) -> None:
 
     if process.poll() is None:
         if os.name == "nt":
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except OSError:
-                try:
-                    process.kill()
-                except OSError:
-                    pass
+            kill_windows_process_tree(process)
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:

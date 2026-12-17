@@ -234,8 +234,10 @@ before startup finishes. Launchers must keep stdin open for the backend's
 lifetime; closed stdin (including `/dev/null`) requests shutdown. Runtime
 closure interrupts pending turns and stops active turns cooperatively across
 each session tree; no turn timeout or forced cancellation is added.
-On Windows the owner watcher reads the native stdin handle so idle console or
-pipe input leaves the CRT descriptor lock available to other threads.
+The CLI reserves a duplicate of descriptor 0 for the owner watcher and maps
+descriptor 0 to the null device while serving. This isolates inherited stdin
+even for subprocesses started directly by Python cells. On Windows the watcher
+reads the native handle so waiting for EOF leaves the CRT descriptor lock free.
 Programmatic Starlette app construction does not read stdin.
 
 Web command output preserves the event's plain text, including resume-list
@@ -725,10 +727,11 @@ text, External Call) stays in the reloadable app. On every `POST api/reload`,
 processes launched before `router_factory` existed require one process restart
 to update the outer `owned_process` shell).
 Reload optionally runs
-`sys.executable -m pip install --upgrade pycodex-ws[==VERSION]` (`{"upgrade":
-true}` or `{"upgrade": "VERSION"}`); on Windows the running console-script
-launcher (`pycodex-ws.exe`, locked against replacement) is first renamed to
-`.exe.old` and restored if pip fails. It then preflights imports in a child
+`sys.executable -m pip install --no-input --upgrade pycodex-ws[==VERSION]`
+(`{"upgrade": true}` or `{"upgrade": "VERSION"}`). On Windows the running
+console-script launcher (`pycodex-ws.exe`, locked against replacement) is first
+renamed to `.exe.old` and restored whenever pip leaves no replacement, including
+on a successful no-op upgrade. Reload then preflights imports in a child
 process and drains the old app via `app.state.drain` (graceful `close(True)` of
 every session concurrently: idle sessions close at once, running turns finish,
 new turns and sessions are rejected), shuts it down (background exec process
@@ -740,7 +743,7 @@ disk as on a normal start; memory-only state such as login cookies, share
 passwords, unread marks and External Call codes is cleared. Pages are not
 refreshed automatically. If the new app fails to build or start, the previous
 modules are restored and the previous code is started again. Preflight and pip
-run off-loop with `subprocess.run`, supporting Python 3.7 ASGI worker threads.
+run off-loop with null stdin and timeouts of 60 and 600 seconds respectively.
 If pip succeeded but preflight fails, the error says the upgrade is installed
 but not loaded. The Settings page asks for confirmation with **Reboot** or
 **Update & reboot** and lists running sessions.
@@ -1520,6 +1523,8 @@ an explicitly selected new working file. Missing on both sides is an error.
 Other protocols, multiple comparisons and arbitrary Git flags are rejected.
 Links are parsed into internal operations, never passed to a shell; Git
 content is read by object ID without running diff drivers or text conversions.
+Git commands have null stdin and a 15-second timeout. VS Code line validation
+streams the blob through a temporary file so the timeout covers Git output.
 
 Local file views follow changes on disk. Both sides of `diff:A..B` update, while
 `diff:REV:file` updates only its working file. Git operands are resolved
@@ -2071,7 +2076,12 @@ waits for retired cells during cleanup. `environment.close()` drains registered
 async cleanup; `Agent.shutdown()` accounts and saves state, then stops resources.
 Standalone callers can await environment close as well. Unified exec close
 kills each remaining exec process tree (`killpg` on POSIX, `taskkill /T` on
-Windows) and waits for its readers. Goal continuation is requested through the environment.
+Windows). Windows tree termination has a five-second timeout and falls back to
+killing the direct child on failure. After exit, the manager allows up to 50 ms
+to drain output, then closes its read pipe if a descendant still holds stdout.
+The `write_stdin` yield interval includes waiting for the child to read. Queued
+bytes stay in the transport when the call yields a session ID.
+Goal continuation is requested through the environment.
 The environment pauses the clock when a turn or manual compaction begins and
 rearms it after a successful reply or summary. Goal accounting and the
 environment snapshot finish before the terminal notification.

@@ -1,5 +1,6 @@
 """AGY command & scheduling tools: run_command, manage_task, schedule."""
 
+import asyncio
 from pathlib import Path
 import typing
 
@@ -98,7 +99,7 @@ class ManageTaskTool(AgyBaseTool):
                 input_data = params.get("Input")
                 if input_data is not None and not isinstance(input_data, str):
                     raise AgyToolError('Input is required for the "send_input" action')
-                return self._task_manager.send_input(task_id, input_data)
+                return await asyncio.to_thread(self._task_manager.send_input, task_id, input_data)
 
             return self._task_manager.kill(task_id)
         except ValueError as exc:

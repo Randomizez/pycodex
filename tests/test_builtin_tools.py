@@ -1444,6 +1444,7 @@ def test_resume_restores_background_tool_hooks(tmp_path, restore_file) -> "None"
 async def test_windows_shell_resolution_and_command_builders(tmp_path, monkeypatch) -> "None":
     import pycodex.tools.shell_command_tool as shell_command_mod
     import pycodex.utils.get_env as get_env
+    import pycodex.utils.process as process_utils
 
     class _WinOS:
         name = "nt"
@@ -1458,6 +1459,7 @@ async def test_windows_shell_resolution_and_command_builders(tmp_path, monkeypat
 
     monkeypatch.setattr(get_env, "os", win_os)
     monkeypatch.setattr(shell_command_mod, "os", win_os)
+    monkeypatch.setattr(process_utils, "os", win_os)
     monkeypatch.delenv("SHELL", raising=False)
     monkeypatch.setenv("COMSPEC", cmd_exe)
 
@@ -1501,33 +1503,30 @@ async def test_windows_shell_resolution_and_command_builders(tmp_path, monkeypat
 
     class FakeTimeoutProc:
         pid = 42424
-        returncode = 1
+        returncode = None
 
         async def communicate(self):
+            if not taskkill_calls:
+                raise asyncio.TimeoutError()
             return b"", b""
 
         def kill(self):
             return None
 
     async def fake_create_subprocess_exec(*args, **kwargs):
+        assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
         captured_exec_args.append(list(args))
         return FakeTimeoutProc()
 
-    async def raise_timeout(awaitable, timeout):
-        close = getattr(awaitable, "close", None)
-        if close is not None:
-            close()
-        raise asyncio.TimeoutError()
+    def taskkill(command, **options):
+        assert options["stdin"] == asyncio.subprocess.DEVNULL
+        assert options["timeout"] == 5
+        taskkill_calls.append(command)
 
     monkeypatch.setattr(
         shell_command_mod.asyncio, "create_subprocess_exec", fake_create_subprocess_exec
     )
-    monkeypatch.setattr(shell_command_mod.asyncio, "wait_for", raise_timeout)
-    monkeypatch.setattr(
-        shell_command_mod.subprocess,
-        "run",
-        lambda cmd, **kwargs: taskkill_calls.append(list(cmd)),
-    )
+    monkeypatch.setattr(process_utils.subprocess, "run", taskkill)
 
     tool = ShellCommandTool()
     out = await tool.run(

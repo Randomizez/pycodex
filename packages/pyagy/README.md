@@ -45,6 +45,10 @@ Add `harness = "pyagy"` (default is `harness = "pycodex"`) to any Gemini profile
 - Pending one-shot timers and cron jobs store their next deadline, prompt and progress under the conversation’s `.system_generated/tasks/`. Web rollout restore, `--continue` and `-r` / `--resume` / `--conversation` rearm them. An overdue timer fires on resume. A cron delivers one overdue notification, then continues on its calendar with its remaining iteration budget. Timers created by older versions with only a task log need to be scheduled again. Shell processes end when the session closes.
 - The workspace enables `preview_reasoning` for pyagy Web views and Feishu cards. Root and subagent previews show the full current reasoning text or summary, including paragraph breaks. The next assistant delta replaces it with the accumulated reply text. Recorded items retain their original roles for Gemini replay.
 
+When a command reads input slowly, `manage_task` can report that input is queued.
+Wait for the command to consume it before sending more. A pending write leaves
+status checks and cancellation available.
+
 ## Verification
 
 See [ALIGNMENT.md](ALIGNMENT.md) for the detailed alignment status (unaligned/placeholder items vs verified wire-compatible contracts) against official `agy 1.5.30`.

@@ -8,6 +8,9 @@ on:
       - main
 
 jobs:
+  pytest-windows:
+    uses: ./.github/workflows/windows.yml
+
   pytest-core:
     name: core (Python ${{ matrix.python-version }})
     runs-on: ubuntu-22.04

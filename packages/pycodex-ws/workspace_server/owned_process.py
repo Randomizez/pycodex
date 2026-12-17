@@ -217,13 +217,25 @@ def run_owned_server(
                 self.should_exit = True
             return await super().on_tick(counter)
 
-    watcher = threading.Thread(target=watch_owner, name="workspace-owner", daemon=True)
-    watcher.start()
-    shell = ReloadableApp(build)
-    server = OwnedServer(uvicorn.Config(
-        shell, host=host, port=port, loop="asyncio",
-    ))
     with ExitStack() as cleanup:
+        if input_fd == 0:
+            # Only the watcher owns the launcher pipe. This also isolates children
+            # created by Python cells or libraries that inherit standard handles.
+            inheritable = os.get_inheritable(0)
+            input_fd = os.dup(0)
+            cleanup.callback(os.close, input_fd)
+            # Windows can return an inheritable duplicate of a standard handle.
+            os.set_inheritable(input_fd, False)
+            with open(os.devnull, "rb") as empty:
+                os.dup2(empty.fileno(), 0)
+            cleanup.callback(os.dup2, input_fd, 0, inheritable=inheritable)
+
+        watcher = threading.Thread(target=watch_owner, name="workspace-owner", daemon=True)
+        watcher.start()
+        shell = ReloadableApp(build)
+        server = OwnedServer(uvicorn.Config(
+            shell, host=host, port=port, loop="asyncio",
+        ))
         listener = server.config.bind_socket()
         cleanup.callback(listener.close)
         local_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)

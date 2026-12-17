@@ -18,6 +18,9 @@ on:
       - "v*"
 
 jobs:
+  pytest-windows:
+    uses: ./.github/workflows/windows.yml
+
   pytest-core:
     name: core (Python ${{ matrix.python-version }})
     runs-on: ubuntu-22.04
@@ -145,6 +148,7 @@ jobs:
       - pytest-core
       - pytest-core-py36
       - pytest-workspace
+      - pytest-windows
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository

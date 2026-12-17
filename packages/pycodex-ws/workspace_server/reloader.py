@@ -6,10 +6,10 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import traceback
 import types
 import typing
-from functools import partial
 from pathlib import Path
 
 RELOAD_PREFIXES = (
@@ -50,23 +50,27 @@ def _evict_same_second_bytecode(source_path: "typing.Optional[str]") -> None:
         pyc.unlink()
 
 
-async def _run_python(arguments, env=None) -> None:
+async def _run_python(arguments, timeout, env=None) -> None:
     # Python 3.7's asyncio subprocess watcher cannot run on an ASGI worker
     # thread. Run the child off-loop without owning asyncio pipe transports.
-    process = await asyncio.get_running_loop().run_in_executor(
-        None,
-        partial(
-            subprocess.run,
-            [sys.executable] + list(arguments),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=env,
-        ),
-    )
-    if process.returncode != 0:
-        detail = process.stdout.decode("utf-8", errors="replace").strip()
-        lines = [line for line in detail.splitlines() if line.strip()]
-        raise RuntimeError("\n".join(lines[-8:]) or "exit status {0}".format(process.returncode))
+    def run():
+        # A build subprocess can outlive pip and keep an inherited pipe open.
+        with tempfile.TemporaryFile() as output:
+            try:
+                process = subprocess.run(
+                    [sys.executable] + list(arguments),
+                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                    env=env, timeout=timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError("Python subprocess timed out after {} seconds".format(timeout)) from exc
+            if process.returncode != 0:
+                output.seek(0)
+                detail = output.read().decode("utf-8", errors="replace").strip()
+                lines = [line for line in detail.splitlines() if line.strip()]
+                raise RuntimeError("\n".join(lines[-8:]) or "exit status {0}".format(process.returncode))
+
+    await asyncio.get_running_loop().run_in_executor(None, run)
 
 
 async def upgrade_packages(requirement: str) -> None:
@@ -87,11 +91,11 @@ async def upgrade_packages(requirement: str) -> None:
     if moved:
         launcher.rename(aside)
     try:
-        await _run_python(["-m", "pip", "install", "--upgrade", requirement])
-    except BaseException:
+        await _run_python(["-m", "pip", "install", "--no-input", "--upgrade", requirement], timeout=600)
+    finally:
+        # A successful no-op upgrade leaves the existing launcher untouched by pip.
         if moved and not launcher.exists():
             aside.rename(launcher)
-        raise
 
 
 async def preflight_check() -> None:
@@ -117,7 +121,7 @@ async def preflight_check() -> None:
         "for name in sys.argv[1:]:\n"
         "    importlib.import_module(name)\n"
     )
-    await _run_python(["-c", script] + names, env)
+    await _run_python(["-c", script] + names, timeout=60, env=env)
 
 
 def purge_reloadable_modules() -> "typing.Dict[str, types.ModuleType]":

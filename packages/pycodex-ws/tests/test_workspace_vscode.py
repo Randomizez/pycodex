@@ -827,7 +827,7 @@ def test_vscode_working_tree_diff_reads_symlink_target(tmp_path):
         assert diff["selection"] == {"document": 1, "line": line}
 
 
-def test_vscode_line_selection_streams_large_files_and_git_blobs(tmp_path):
+def test_vscode_line_selection_streams_large_files_and_git_blobs(tmp_path, monkeypatch):
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     path = tmp_path / "large.txt"
     with path.open("wb") as handle:
@@ -843,10 +843,22 @@ def test_vscode_line_selection_streams_large_files_and_git_blobs(tmp_path):
          "commit", "-qm", "large text"],
         cwd=tmp_path, check=True,
     )
+    run = subprocess.run
+    blobs = []
+
+    def checked_git(command, **options):
+        assert options["stdin"] == subprocess.DEVNULL
+        assert 0 < options["timeout"] <= 15
+        if "cat-file" in command:
+            blobs.append(command)
+        return run(command, **options)
+
+    monkeypatch.setattr(subprocess, "run", checked_git)
     for href in ("large.txt", "git:HEAD:large.txt"):
         assert resolve_vscode_link(tmp_path, href + "#L4")["selection"]["line"] == 4
         with pytest.raises(ValueError, match="line 5 is outside"):
             resolve_vscode_link(tmp_path, href + "#L5")
+    assert len(blobs) == 2
 
     with path.open("ab") as handle:
         handle.write(b"\0")

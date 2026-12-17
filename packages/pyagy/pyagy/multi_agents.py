@@ -133,7 +133,9 @@ class AgyAgentsManager(AgentsManager):
 
 def _git_subprocess_kwargs() -> "typing.Dict[str, typing.Any]":
     kwargs: "typing.Dict[str, typing.Any]" = {
-        "capture_output": True,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
         "env": build_agy_command_env(),
     }
     if os.name == "nt":
@@ -1318,7 +1320,6 @@ class AgyMultiAgentController:
                 try:
                     proc = subprocess.run(
                         ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(target_ws)],
-                        text=True,
                         timeout=15.0,
                         **_git_subprocess_kwargs(),
                     )

@@ -44,9 +44,11 @@
   retry/fallback 继续使用同一身份。Context 的冻结配置通过 `config` 公开，
   模型和 cwd 的运行时修改仍走维护缓存的操作接口。
 
-`x-codex-turn-metadata.workspaces` 按逻辑 turn 区分：首个 turn 的
-steer/follow-up 请求继续携带，后续新 turn 才省略，不是整个 session
-仅第一条请求携带。历史对比及其测试隔离边界见
+`x-codex-turn-metadata.workspaces` 在首个逻辑 turn 采集一次，同一 turn 的
+steer/follow-up 请求继续携带，后续新 turn 省略。采集时每条 Git 命令使用
+独立的空标准输入，按 UTF-8 解码输出，超时为 5 秒。仓库根目录探测失败时省略 `workspaces`，
+其他探测失败时只省略对应信息。工作区干净时 `has_changes` 为 `false`。
+历史对比及其测试隔离边界见
 [Steer semantics](ALIGNMENT.md#steer-semantics)。
 
 `gemini-4-*`（例如 `gemini-4-argon-preview`、`gemini-4-carbon-high`）统一匹配

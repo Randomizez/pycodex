@@ -1,4 +1,5 @@
 import re
+import subprocess
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -671,6 +672,32 @@ async def test_agent_injects_context_without_polluting_history(
         UserMessage(text="hello"),
         AssistantMessage(text="done"),
     )
+
+
+@pytest.mark.parametrize("timeout_command", ["rev-parse", "status"])
+def test_first_prompt_omits_timed_out_git_metadata(tmp_path, monkeypatch, timeout_command):
+    def run_git(command, **options):
+        assert command[0] == "git"
+        assert options["stdin"] == subprocess.DEVNULL
+        assert options["encoding"] == "utf-8"
+        assert options["errors"] == "replace"
+        assert 0 < options["timeout"] <= 5
+        if command[1] == timeout_command:
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+        stdout = {
+            ("rev-parse", "--show-toplevel"): str(tmp_path),
+            ("rev-parse", "HEAD"): "abc123",
+            ("remote",): "",
+        }[tuple(command[1:])]
+        return subprocess.CompletedProcess(command, 0, stdout=stdout)
+
+    manager = ContextManager(ContextConfig(cwd=tmp_path, include_skills_instructions=False))
+    monkeypatch.setattr("pycodex.utils.get_env.subprocess.run", run_git)
+    prompt = manager.build_prompt([UserMessage("hello")], [], False, turn_id="first")
+    expected = {"turn_id": "first", "sandbox": "none"}
+    if timeout_command == "status":
+        expected["workspaces"] = {str(tmp_path): {"latest_git_commit_hash": "abc123"}}
+    assert prompt.turn_metadata == expected
 
 
 def test_context_manager_keeps_workspaces_within_same_turn(

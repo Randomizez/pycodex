@@ -102,12 +102,12 @@ def get_workspace_turn_metadata(
         resolved_cwd,
         ["rev-parse", "--show-toplevel"],
     )
-    if repo_root is None:
+    if not repo_root:
         return None
 
     workspace: "typing.Dict[str, object]" = {}
     head = _git_output(resolved_cwd, ["rev-parse", "HEAD"])
-    if head is not None:
+    if head:
         workspace["latest_git_commit_hash"] = head
 
     remotes = _git_remote_urls(resolved_cwd)
@@ -172,23 +172,27 @@ def get_terminal_user_agent_token() -> "str":
 
 def _git_output(cwd: "Path", args: "typing.List[str]") -> "typing.Union[str, None]":
     try:
+        # The workspace launcher can keep stdin open for the server's EOF watcher.
         completed = subprocess.run(
             ["git", *args],
             cwd=str(cwd),
             check=True,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
         )
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
-    value = completed.stdout.strip()
-    return value or None
+    # An empty successful status means a clean worktree.
+    return completed.stdout.strip()
 
 
 def _git_remote_urls(cwd: "Path") -> "typing.Dict[str, str]":
     remote_names = _git_output(cwd, ["remote"])
-    if remote_names is None:
+    if not remote_names:
         return {}
     remotes: "typing.Dict[str, str]" = {}
     for name in remote_names.splitlines():
@@ -196,24 +200,14 @@ def _git_remote_urls(cwd: "Path") -> "typing.Dict[str, str]":
         if not remote_name:
             continue
         url = _git_output(cwd, ["remote", "get-url", remote_name])
-        if url is not None:
+        if url:
             remotes[remote_name] = url
     return remotes
 
 
 def _git_has_changes(cwd: "Path") -> "typing.Union[bool, None]":
-    try:
-        completed = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(cwd),
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    return bool(completed.stdout.strip())
+    status = _git_output(cwd, ["status", "--porcelain"])
+    return None if status is None else bool(status)
 
 
 def _user_agent_suffix(originator: "str", version: "str") -> "str":
@@ -237,11 +231,14 @@ def _tmux_display_message(fmt: "str") -> "typing.Union[str, None]":
         output = subprocess.run(
             ["tmux", "display-message", "-p", fmt],
             check=True,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
         )
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
     value = output.stdout.strip()
     return value or None

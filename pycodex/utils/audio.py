@@ -50,21 +50,34 @@ def read_audio_url(url):
     return (url if header == canonical else canonical + "," + encoded), mime, data
 
 
+def _run_ffmpeg(args, stdout):
+    try:
+        return subprocess.run(
+            args, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.DEVNULL,
+            check=True, timeout=60,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+
+
 def _mp4_duration(args):
     # MP4's final AAC packet can be shorter than a decoded frame. Read its
     # presentation timestamps and packet durations without counting codec padding.
     args += ["-c:a", "copy", "-f", "framecrc", "pipe:1"]
     numerator, denominator = 0, 1
     end = 0
-    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
-        for line in process.stdout:
+    with tempfile.TemporaryFile() as packets:
+        if _run_ffmpeg(args, packets) is None:
+            return None
+        packets.seek(0)
+        for line in packets:
             if line.startswith(b"#tb 0:"):
                 numerator, denominator = map(int, line.partition(b":")[2].split(b"/"))
             elif line.startswith(b"0,"):
                 fields = line.split(b",", 4)
                 if fields[2].strip().lstrip(b"-").isdigit() and fields[3].strip().isdigit():
                     end = max(end, int(fields[2]) + int(fields[3]))
-        if process.wait() or not numerator or not end:
+        if not numerator or not end:
             return None
     return end * numerator / denominator
 
@@ -93,8 +106,8 @@ def _decode_audio(mime, data, encode_mp3=False):
             args += ["-ac", "1", "-ar", "24000", "-b:a", "64k", str(target)]
         else:
             args += ["-f", "null", "-"]
-        run = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        if run.returncode:
+        run = _run_ffmpeg(args, subprocess.PIPE)
+        if run is None:
             return None, None
         # FFmpeg's progress field out_time_ms is in microseconds.
         seconds = None

@@ -170,11 +170,12 @@ class WorkspaceViewOpener:
             },
         }
 
-    def _git(self, arguments):
+    def _git(self, arguments, stdout=subprocess.PIPE):
         result = subprocess.run(
             ["git", "--no-pager", "--literal-pathspecs"] + arguments,
             cwd=str(self._cwd),
-            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
             stderr=subprocess.PIPE,
             timeout=15,
         )

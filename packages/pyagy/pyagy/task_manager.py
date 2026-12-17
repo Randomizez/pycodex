@@ -1,6 +1,7 @@
 """Background command and schedule task manager matching agy 1.5.30."""
 
 import asyncio
+from concurrent.futures import Future, TimeoutError as WriteTimeout
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 import json
@@ -16,6 +17,8 @@ import tempfile
 import threading
 from time import monotonic, time
 import typing
+
+from pycodex.utils.process import kill_windows_process_tree
 
 if os.name != "nt":
     try:
@@ -368,6 +371,7 @@ class _CommandProcessHandle:
         self._last_progress_mono = monotonic()
         self._finished = False
         self._stdin_closed = False
+        self._input_write = None
         self._log_path: "typing.Optional[Path]" = None
         self.done_event = asyncio.Event()
         self.exit_code: "typing.Optional[int]" = None
@@ -405,26 +409,39 @@ class _CommandProcessHandle:
         with self._lock:
             return bytes(self._buffer).decode("utf-8", errors="replace")
 
-    def write_input(self, data: "str") -> "None":
-        encoded = data.encode("utf-8")
+    def write_input(self, data: "str") -> "bool":
+        """Return False if the write is still pending after the acknowledgement wait."""
         with self._lock:
             if self._finished or self._stdin_closed:
                 raise ValueError("task stdin is already closed")
-            if self._master_fd is not None:
-                try:
-                    os.write(self._master_fd, encoded)
-                except (BrokenPipeError, OSError, ValueError) as exc:
-                    self._stdin_closed = True
-                    raise ValueError(f"failed to write to task stdin: {exc}") from exc
-                return
-            if self.proc.stdin is None:
-                raise ValueError("task stdin is already closed")
+            if self._input_write is not None:
+                if not self._input_write.done():
+                    raise ValueError("task stdin still has a pending write")
+                self._input_write.result()
+            fd = self._master_fd
+            if fd is None:
+                if self.proc.stdin is None:
+                    raise ValueError("task stdin is already closed")
+                fd = self.proc.stdin.fileno()
+            # A blocked Windows write holds its CRT descriptor lock. Give the
+            # writer its own descriptor so output, close and kill can proceed.
+            writer = os.fdopen(os.dup(fd), "wb")
+            pending = self._input_write = Future()
+
+        def write():
             try:
-                self.proc.stdin.write(encoded)
-                self.proc.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError) as exc:
-                self._stdin_closed = True
-                raise ValueError(f"failed to write to task stdin: {exc}") from exc
+                with writer:
+                    writer.write(data.encode("utf-8"))
+            except (OSError, ValueError) as exc:
+                pending.set_exception(ValueError(f"failed to write to task stdin: {exc}"))
+            else:
+                pending.set_result(True)
+
+        threading.Thread(target=write, daemon=True).start()
+        try:
+            return pending.result(timeout=0.25)
+        except WriteTimeout:
+            return False
 
     def _close_master_fd(self) -> "None":
         with self._lock:
@@ -453,21 +470,7 @@ class _CommandProcessHandle:
         if self.proc.poll() is not None:
             return
         if os.name == "nt":
-            kill_kwargs: "typing.Dict[str, typing.Any]" = {
-                "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
-                "timeout": 5.0,
-            }
-            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            if no_win:
-                kill_kwargs["creationflags"] = no_win
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
-                    **kill_kwargs,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                self.proc.kill()
+            kill_windows_process_tree(self.proc)
             try:
                 self.proc.wait(timeout=0.3)
             except subprocess.TimeoutExpired:
@@ -1200,8 +1203,8 @@ class AgyTaskManager:
             )
         if data is None or not isinstance(data, str):
             raise ValueError('Input is required for the "send_input" action')
-        if rec.command_handle is not None:
-            rec.command_handle.write_input(data)
+        if rec.command_handle is not None and not rec.command_handle.write_input(data):
+            return f'Input queued for task "{task_id}". Do not resend it.'
         return f'Input sent to task "{task_id}".'
 
     def kill(self, task_id: "str") -> "str":

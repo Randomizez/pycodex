@@ -16,6 +16,7 @@ import typing
 from pathlib import Path
 
 from ..protocol import JSONDict, JSONValue
+from ..utils.process import communicate_with_timeout
 from .base_tool import BaseTool, ToolContext
 
 DEFAULT_LIMIT = 100
@@ -83,6 +84,7 @@ class GrepFilesTool(BaseTool):
             process = await asyncio.create_subprocess_exec(
                 *command,
                 cwd=str(context.cwd),
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -92,14 +94,10 @@ class GrepFilesTool(BaseTool):
                 return "No matches found."
             return "\n".join(results)
 
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                process.communicate(),
-                timeout=COMMAND_TIMEOUT_SECONDS,
-            )
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.communicate()
+        stdout_bytes, stderr_bytes, timed_out = await communicate_with_timeout(
+            process, COMMAND_TIMEOUT_SECONDS,
+        )
+        if timed_out:
             return "Error: rg timed out after 30 seconds."
 
         if process.returncode == 1:

@@ -204,31 +204,51 @@ def test_reload_upgrade_runs_pip_for_the_requested_version(reload_setup, no_modu
     assert calls == ["pycodex-ws", "pycodex-ws==1.2.3"]
 
 
-@pytest.mark.parametrize("pip_fails", [False, True])
-async def test_upgrade_moves_the_locked_windows_launcher_aside(tmp_path, monkeypatch, pip_fails):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["updated", "unchanged", "failed", "timeout"])
+async def test_upgrade_moves_the_locked_windows_launcher_aside(tmp_path, monkeypatch, outcome):
     from workspace_server import reloader
 
     launcher = tmp_path / "pycodex-ws.exe"
     launcher.write_bytes(b"running")
 
-    async def pip(arguments):
+    def pip(arguments, **options):
         assert not launcher.exists()
-        if pip_fails:
-            raise RuntimeError("pip failed")
-        launcher.write_bytes(b"new")
+        assert "--no-input" in arguments
+        assert options["stdin"] == subprocess.DEVNULL
+        assert 0 < options["timeout"] <= 600
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(arguments, options["timeout"])
+        if outcome == "failed":
+            options["stdout"].write(b"pip failed")
+            return subprocess.CompletedProcess(arguments, 1)
+        if outcome == "updated":
+            launcher.write_bytes(b"new")
+        return subprocess.CompletedProcess(arguments, 0)
 
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "argv", [str(tmp_path / "pycodex-ws")])
-    monkeypatch.setattr(reloader, "_run_python", pip)
-    if pip_fails:
-        with pytest.raises(RuntimeError, match="pip failed"):
+    monkeypatch.setattr(reloader.subprocess, "run", pip)
+    if outcome in ("failed", "timeout"):
+        with pytest.raises(RuntimeError, match="pip failed|timed out"):
             await reloader.upgrade_packages("pycodex-ws")
-        assert launcher.read_bytes() == b"running"
-        assert not (tmp_path / "pycodex-ws.exe.old").exists()
     else:
         await reloader.upgrade_packages("pycodex-ws")
+    if outcome == "updated":
         assert launcher.read_bytes() == b"new"
         assert (tmp_path / "pycodex-ws.exe.old").read_bytes() == b"running"
+    else:
+        assert launcher.read_bytes() == b"running"
+        assert not (tmp_path / "pycodex-ws.exe.old").exists()
+
+
+@pytest.mark.asyncio
+async def test_reload_subprocess_has_no_input_and_a_deadline():
+    from workspace_server.reloader import _run_python
+
+    await _run_python(["-c", "import os; assert os.read(0, 1) == b''"], timeout=5)
+    with pytest.raises(RuntimeError, match="timed out"):
+        await _run_python(["-c", "import time; time.sleep(20)"], timeout=0.2)
 
 
 def test_reload_imports_backend_modules_again(tmp_path):

@@ -1,0 +1,29 @@
+name: Windows process tests
+
+on:
+  workflow_call:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: Check native Python and Git
+        run: |
+          python -c "import sys; assert sys.platform == 'win32'; print(sys.version)"
+          git --version
+      - name: Run process, launcher and workspace regressions
+        run: >-
+          uv run --dev --python 3.12 pytest -ra
+          tests/test_process_io.py
+          tests/test_context.py::test_first_prompt_omits_timed_out_git_metadata
+          tests/test_builtin_tools.py::test_windows_shell_resolution_and_command_builders
+          packages/pyagy/tests/test_command_io.py
+          packages/pycodex-ws/tests/test_owned_workspace_server.py
+          packages/pycodex-ws/tests/test_workspace_reload.py
+          packages/pycodex-ws/tests/test_workspace_vscode.py::test_vscode_line_selection_streams_large_files_and_git_blobs

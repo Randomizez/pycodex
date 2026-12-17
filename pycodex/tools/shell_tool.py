@@ -14,6 +14,7 @@ Expected behavior:
 import asyncio
 
 from ..protocol import JSONDict, JSONValue
+from ..utils.process import communicate_with_timeout
 from .base_tool import BaseTool, ToolContext
 
 DEFAULT_SHELL_TIMEOUT_MS = 30_000
@@ -63,20 +64,14 @@ class ShellTool(BaseTool):
         process = await asyncio.create_subprocess_exec(
             *command,
             cwd=str(working_directory),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
 
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                process.communicate(),
-                timeout=max(timeout_ms, 1) / 1000.0,
-            )
-            timed_out = False
-        except asyncio.TimeoutError:
-            process.kill()
-            stdout_bytes, stderr_bytes = await process.communicate()
-            timed_out = True
+        stdout_bytes, stderr_bytes, timed_out = await communicate_with_timeout(
+            process, max(timeout_ms, 1) / 1000.0,
+        )
 
         stdout = stdout_bytes.decode("utf-8", errors="replace")
         stderr = stderr_bytes.decode("utf-8", errors="replace")

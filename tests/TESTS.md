@@ -66,6 +66,9 @@ an in-process router, and graceful drain is tested on `WorkspaceSessionManager`.
 
 ## CI 环境
 
+- `test.yml` 和 `publish.yml` 共用 `windows.yml`，在 `windows-latest` 上用
+  Python 3.12 和 Git for Windows 运行原生进程回归，发布构建等待这组测试通过。
+  用例覆盖启动器管道、中文路径、升级后启动器恢复、慢读输入和后代进程持有 stdout。
 - `test.yml` 和 `publish.yml` 分别运行 core 和 workspace job。
   core 在 Python 3.7、3.8、3.10 使用 `uv sync --group test`，并在运行
   `pytest tests` 前确认 `workspace_server`、`pycodex_ws`、`lark_oapi` 和
@@ -248,7 +251,10 @@ Markdown 预览的相对目录、裸文件名不自动变成域名、明确 URL 
   不传额外选项时默认启用 EOF 关闭、真实 CLI 使用关闭的 stdin 启动后正常退出，
   stdin 在启动前/启动后关闭时仍执行完整 lifespan shutdown，
   以及 stdin 保持打开时 SIGINT/SIGTERM 关闭不会导致解释器退出崩溃。
-  Windows 原生管道用例检查等输入时同一描述符仍可复制。延迟会话线程启动的 HTTP
+  Windows 原生管道用例检查等输入时同一描述符仍可复制。启动器保持 stdin 管道打开时，
+  Git 元数据探测覆盖非仓库、干净仓库和有改动仓库。真实服务内的 Python cell
+  启动子进程时立即读到 EOF，启动器关闭管道后服务正常退出。`test_context.py` 另检查 Git
+  超时后首轮仍能构造请求并保留已获取的元数据。延迟会话线程启动的 HTTP
   用例检查首页和工作区列表仍能响应，并检查取消创建请求后线程已回收。
 
 ### Context 抓包审计（2026-09-23）
