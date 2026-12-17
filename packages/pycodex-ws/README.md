@@ -6,7 +6,7 @@ optional Feishu integration for
 Requires Python 3.7+ and installs the matching core version.
 
 For recent changes, see the
-[0.8.3 release notes](https://github.com/Randomizez/pycodex/blob/v0.8.3/docs/RELEASE_0.8.3.md).
+[0.8.4 release notes](https://github.com/Randomizez/pycodex/blob/v0.8.4/docs/RELEASE_0.8.4.md).
 
 ## Quick start
 
