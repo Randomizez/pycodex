@@ -763,8 +763,9 @@ disabled), so the page has no separate view or Canvas timers. Opt-in `GET api/se
 returns up to 20 summaries sorted by latest user message (`last_user_at`, then tab ID),
 keeping the selected session in the last slot when needed and reporting overall
 `workspace_running`; without `session_id`, it selects the most recent session.
-`POST api/sessions` creates a session with optional string fields `title` and
-`prompt`, optional `profile` and `name`, optional boolean `trigger`
+`POST api/sessions` creates a session with an optional string `title`, an optional
+`prompt` (text or an ordered array of `input_text` and `input_audio` parts),
+optional `profile` and `name`, optional boolean `trigger`
 (default `true`), optional single-token string/null `model` and
 `reasoning_effort` (applied before any initial `prompt` using the same
 validation and state semantics as `/model` and `/effort`, closing the session

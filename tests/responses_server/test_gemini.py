@@ -84,6 +84,30 @@ def _post(client, request):
     return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
 
 
+def test_gemini_preserves_native_audio_without_ffmpeg(monkeypatch):
+    def unexpected_decode(*args, **kwargs):
+        raise AssertionError("Gemini audio must not be transcoded")
+
+    monkeypatch.setattr("pycodex.utils.audio._decode_audio", unexpected_decode)
+    formats = [
+        ("x-wav", "wav"), ("mp3", "mpeg"), ("x-m4a", "mp4"),
+        ("ogg;codecs=opus", "ogg"), ("webm;codecs=opus", "webm"),
+    ]
+    clips = [{"type": "input_audio", "audio_url": "data:audio/{};base64,YWJj".format(src)}
+             for src, _ in formats]
+    request = {"model": "gemini-4-neon", "input": [
+        {"type": "message", "role": "user", "content": clips},
+        {"type": "function_call", "name": "record", "arguments": "{}", "call_id": "clip"},
+        {"type": "function_call_output", "call_id": "clip", "output": [clips[-1]]},
+    ]}
+    with _bridge([[_response([{"text": "ok"}])]]) as (bridge, captures):
+        _check_lifecycle(_post(bridge, request))
+    contents = captures[0]["body"]["contents"]
+    expected = [{"inlineData": {"mimeType": "audio/" + mime, "data": "YWJj"}} for _, mime in formats]
+    assert contents[0]["parts"] == expected
+    assert contents[-1]["parts"][0]["functionResponse"]["parts"] == expected[-1:]
+
+
 @pytest.mark.parametrize("tool_choice", ["auto", "none"])
 def test_history_instruction_keeps_its_position_in_gemini_after_tool_result(tool_choice):
     tools = [ToolSpec("inspect", "Inspect the task.", {

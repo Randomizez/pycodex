@@ -614,7 +614,17 @@ class AgyContextManager(ContextManager):
                 if changed:
                     self._last_reported_model_display = current_display
 
-        formatted_user = replace(item, text=anchored)
+        content = item.content_items
+        if content is not None:
+            # The anchor stores a text preview. Wrap the original parts instead of
+            # sending its [Audio] placeholders, reusing the exact captured metadata.
+            prefix = "<USER_REQUEST>\n"
+            content = (
+                {"type": "input_text", "text": prefix},
+                *content,
+                {"type": "input_text", "text": anchored[len(prefix) + len(item.text):]},
+            )
+        formatted_user = replace(item, text=anchored, content_items=content)
         result: "typing.List[ConversationItem]" = [formatted_user]
 
         if item.message_id in self._emitted_post_user_for_msg_id:

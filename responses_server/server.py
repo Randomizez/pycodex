@@ -38,7 +38,10 @@ class ResponseServer:
         tool_names = ToolNameMap()
         return PreparedResponse(
             request_body,
-            build_outcomming_request(request_body, tool_names),
+            build_outcomming_request(
+                request_body, tool_names,
+                preserve_audio_format=self.config.normalized_outcomming_api() == "gemini",
+            ),
             tool_names,
         )
 

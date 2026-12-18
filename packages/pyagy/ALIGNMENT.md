@@ -26,9 +26,9 @@
 1. **`edit_file` 的 `ArtifactMetadata` 与 `update_steps` 的终端/Web 专属清单渲染**
    - `edit_file` 的 Schema 包含 `ArtifactMetadata`（`Summary`、`UserFacing`、`RequestFeedback`），但 `EditFileTool` 未读取该参数，传入时会被静默忽略（`write_file` 则会将其写入 `.system_generated/artifacts/<name>.metadata.json`）。
    - `update_steps` 已完整校验参数（非空、最多 12 步、5 种状态枚举）、在 `AgyToolRegistry.steps` 记录最新步骤列表并返回 `"OK"`，但 CLI 与 `pycodex-ws` 前端目前未单独渲染悬浮步骤面板。
-2. **`read_file` 仅对图片实现二进制多模态，未覆盖 PDF 与音视频**
+2. **`read_file` 的二进制多模态支持范围**
    - 工具描述声明可读取 `text, image, pdf, video, or audio file`。
-   - 实际 `ReadFileTool` 仅识别 `png / jpeg / gif / webp` 四类图片并封装为 Gemini `inlineData`；传入 PDF、音频或视频文件时不会转为多模态输入，而是按 `utf-8 (errors="replace")` 当作普通文本解码并按行截断。
+   - 本地 `ReadFileTool` 支持 PNG、JPEG、GIF、WebP 图片及 WAV、MP3、M4A、Ogg、WebM 录音，按工具结果发送媒体。工具音频沿用 core 时长和输出预算校验，压缩格式的时长检测仍需 FFmpeg。尚未实现 PDF 和视频的专用读取。
 3. **`define_subagent` 的 `EnableMCPTools` 参数**
    - `EnableMCPTools` 仅保存在 `SubagentBlueprint` 中，`_resolve_subagent_prompt_and_tools` 组装子 Agent 工具集时未读取该字段（`pyagy` 当前未接入 MCP Server 工具）。
 4. **`search_web` 的无 Grounding / 单模型网关降级行为**
@@ -51,10 +51,11 @@
 
 ### 1.4 `pycodex-ws` Web 模式下的显式上下文扩展
 
-当配置 `harness = "pyagy"` 从 `pycodex-ws` 启动 Web 会话时，为支持工作区功能会按 `ContextConfig` 动态注入两项额外上下文（纯 `pyagy` CLI 模式默认关闭，保持与官方 CLI 0 diff）：
+在 `pycodex-ws` 配置 `harness = "pyagy"` 后，Web 会话支持以下扩展。前两项按 `ContextConfig` 注入，纯 `pyagy` CLI 模式默认关闭。
 
 1. **`contents[0]` 前置工作区上下文消息**：注入 `<environment_context>` 及（当 `enable_board=True` 时）实时 Canvas 画布路径说明，首条真实 `<USER_REQUEST>` 顺移至 `contents[1]`。
 2. **合并 Codex 技能目录**：当 `include_skills_instructions=True` 且提供 `codex_home` 时，`systemInstruction` 的 `<skills>` 会合并挂载 `~/.codex/skills` 下的技能条目。
+3. **原生音频指令**支持按顺序提交文字与音频，Gemini 4 直接接收 `inlineData`。这是本地输入扩展，未对照官方 CLI 的录音交互。
 
 ---
 

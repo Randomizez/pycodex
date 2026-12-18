@@ -10,6 +10,7 @@ import typing
 
 from pycodex.protocol import JSONDict, JSONValue
 from pycodex.tools.base_tool import StructuredToolOutput, ToolContext
+from pycodex.utils.audio import MAX_AUDIO_BYTES, audio_mime
 
 from . import AgyBaseTool, AgyToolError, AgyToolValidationError, json_type_name
 
@@ -106,23 +107,27 @@ class ReadFileTool(AgyBaseTool):
         if target.is_dir():
             raise AgyToolError("path is a directory, not a file")
 
+        suffix = target.suffix.lower()
+        is_audio = suffix in (".wav", ".mp3", ".m4a", ".ogg", ".webm")
+        if is_audio and target.stat().st_size > MAX_AUDIO_BYTES:
+            raise AgyToolError("audio file exceeds the 50 MiB limit")
         raw_bytes = target.read_bytes()
+        if not raw_bytes:
+            return "File is empty"
 
-        mime_type = _detect_image_mime(target, raw_bytes)
+        mime_type = audio_mime("audio/" + suffix[1:]) if is_audio else _detect_image_mime(target, raw_bytes)
         if mime_type is not None:
             msg = f"Showing binary file of type {mime_type}"
             b64 = base64.b64encode(raw_bytes).decode("ascii")
+            kind = "audio" if is_audio else "image"
             return StructuredToolOutput(
                 output=msg,
                 content_items=(
                     {"type": "input_text", "text": msg},
-                    {"type": "input_image", "image_url": f"data:{mime_type};base64,{b64}"},
+                    {"type": f"input_{kind}", f"{kind}_url": f"data:{mime_type};base64,{b64}"},
                 ),
                 success=True,
             )
-
-        if len(raw_bytes) == 0:
-            return "File is empty"
 
         text = raw_bytes.decode("utf-8", errors="replace")
         has_trailing_nl = text.endswith("\n")

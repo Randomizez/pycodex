@@ -313,7 +313,7 @@ direct local HTTP), keeping passwords, cookies and router keys out of
 {"session_id":"<target>","prompt":"Review this change","name":"reviewer","trigger":false}
 ```
 
-For audio-capable Codex sessions, send recording bytes as a base64 data URL.
+For audio-capable sessions, including Gemini 4 with `harness = "pyagy"`, send recording bytes as a base64 data URL.
 `prompt` can contain any ordered combination of `input_text` and `input_audio`.
 The same payload works as the initial prompt and in a WebSocket `send`.
 
@@ -321,7 +321,9 @@ The same payload works as the initial prompt and in a WebSocket `send`.
 {"session_id":"<target>","prompt":[{"type":"input_text","text":"Describe this recording"},{"type":"input_audio","audio_url":"data:audio/wav;base64,<encoded bytes>"}]}
 ```
 
-Each inline recording can be up to 50 MiB. Native Responses also accepts an uploaded
+Each inline recording can be up to 50 MiB. Gemini accepts audio-only prompts and
+forwards WAV, MP3, M4A, Ogg and WebM as `inlineData` without transcoding.
+Native Responses also accepts an uploaded
 `file_id` in place of `audio_url`. Content arrays are delivered literally, including text beginning with `/`.
 
 Unless answering a pending input request (`request_id`, with optional `answer`,

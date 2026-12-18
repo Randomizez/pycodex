@@ -140,6 +140,10 @@ HTTP 图片 URL 需先由调用方读取并转成 data URL，适配器明确拒�
 文本工具结果使用 `functionResponse.response.output`。
 并行工具结果合在一个 user content 中，tool output 图片保留所属调用，
 使用 `functionResponse.parts[].inlineData`；user 图片使用 `contents[].parts[].inlineData`。
+用户和工具的 `input_audio` 同样按所属消息转换为 `inlineData`。Gemini 路径校验
+`audio_url` 数据后直接发送 WAV、MP3、M4A、Ogg 和 WebM 的原始字节，MIME 类型依次为
+`audio/wav`、`audio/mpeg`、`audio/mp4`、`audio/ogg` 和 `audio/webm`，无需 FFmpeg 转码。
+录音必须内联，传入 `file_id` 或无效数据 URL 时返回 HTTP 400。
 上游 `ToolResult.is_error` 不进入 Responses 输入，本服务继续将错误作为工具输出文本，
 不从文本猜测错误状态。
 Gemini 的 `thought` 文本流映射为 `response.reasoning_text.delta`，完成条目保存在 `reasoning_text` 中。

@@ -171,6 +171,7 @@ def _serialize_conversation_item(item: "ConversationItem") -> "typing.Dict[str, 
         return {
             "kind": "user",
             "text": item.text,
+            "content_items": list(item.content_items) if item.content_items is not None else None,
             "name": item.name,
             "visible": item.visible,
             "message_id": item.message_id,
@@ -246,8 +247,10 @@ def _infer_system_message_visible(content: "str") -> "typing.Union[bool, str]":
 def _deserialize_conversation_item(data: "typing.Dict[str, object]") -> "ConversationItem":
     kind = data.get("kind")
     if kind == "user":
+        raw_content = data.get("content_items")
         return UserMessage(
             text=str(data.get("text", "")),
+            content_items=tuple(raw_content) if isinstance(raw_content, list) else None,
             name=str(data.get("name", "user")),
             visible=_parse_visible(data.get("visible", True), True),
             message_id=str(data.get("message_id") or uuid.uuid4()),

@@ -642,7 +642,7 @@ class AgyManagedResponseServer:
         from starlette.responses import JSONResponse, StreamingResponse
         from starlette.routing import Route
         from responses_server.app import _http_exception_response, _stream_events
-        from responses_server.request_translation import UnsupportedIncommingFeature
+        from responses_server.request_translation import InvalidAudioInput, UnsupportedIncommingFeature
 
         async def health(_request: "Request"):
             return JSONResponse({"ok": True})
@@ -671,6 +671,8 @@ class AgyManagedResponseServer:
             }
             try:
                 prepared = agy_server.prepare_response(request_body)
+            except InvalidAudioInput as exc:
+                return JSONResponse({"error": {"message": str(exc)}}, status_code=400)
             except UnsupportedIncommingFeature as exc:
                 return JSONResponse({"error": {"message": str(exc)}}, status_code=501)
             return StreamingResponse(

@@ -6,6 +6,8 @@ import re
 import uuid
 from copy import deepcopy
 
+from pycodex.utils.audio import audio_mime
+
 from .request_translation import inline_history_instructions
 
 SKIP_THOUGHT_SIGNATURE_VALIDATOR = base64.b64encode(
@@ -148,7 +150,7 @@ def _content_parts(content):
             parts.append({"text": part["text"]})
         elif part["type"] == "input_audio":
             audio = part["input_audio"]
-            mime = {"mp3": "audio/mpeg", "wav": "audio/wav"}[audio["format"]]
+            mime = audio_mime("audio/" + audio["format"])
             parts.append({"inlineData": {"mimeType": mime, "data": audio["data"]}})
         elif part["type"] == "image_url":
             url = part["image_url"]["url"]

@@ -13,6 +13,7 @@ from pycodex import AssistantMessage, ModelResponse
 from pycodex.bootstrap import LOCAL_RESPONSES_SERVER_API_KEY_ENV
 from pycodex.multi_agents import AgentsManager
 from pycodex.utils import model_metadata as metadata_module
+from tests.fakes import wav_audio_part
 from tests.responses_server.fake_chat_completions_server import RunningASGITestServer
 from workspace_server import (
     WorkspaceDefinition,
@@ -951,5 +952,22 @@ def test_create_session_model_and_reasoning_effort_on_pyagy_profile(tmp_path, mo
                 "name": "gemini-3.8-flash-medium",
                 "reasoning_effort": "low",
             }
+
+            audio = wav_audio_part(0.05)
+            reply = client.post("/w/on/api/sessions", json={
+                "profile": "agy-prof", "model": "gemini-4-neon-low",
+                "prompt": [{"type": "input_text", "text": "Listen"}, audio],
+            })
+            assert reply.status_code == 200
+            wait_snapshot(
+                client, lambda s: s["turns"] and s["turns"][-1]["response"] == "agy-override-ok",
+                "/w/on/api/session?session_id=" + reply.json()["session_id"],
+            )
+            assert "gemini-4-neon:" in captured[-1]["path"]
+            parts = captured[-1]["body"]["contents"][-1]["parts"]
+            assert "".join(p.get("text", "") for p in parts).startswith("<USER_REQUEST>\nListen\n</USER_REQUEST>")
+            assert parts[-2] == {"inlineData": {
+                "mimeType": "audio/wav", "data": audio["audio_url"].split(",")[1],
+            }}
     finally:
         downstream.stop()

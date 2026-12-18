@@ -149,10 +149,10 @@ def tool_audio(part, remaining_tokens):
     return part, cost
 
 
-def chat_audio(url):
+def chat_audio(url, preserve_format=False):
     url, mime, data = read_audio_url(url)
-    if mime in ("audio/wav", "audio/mpeg"):
-        fmt = "wav" if mime == "audio/wav" else "mp3"
+    if preserve_format or mime in ("audio/wav", "audio/mpeg"):
+        fmt = "mp3" if mime == "audio/mpeg" else mime.split("/", 1)[1]
         encoded = url.partition(",")[2]
     else:
         seconds, mp3 = _decode_audio(mime, data, encode_mp3=True)

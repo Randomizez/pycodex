@@ -34,7 +34,10 @@
   Step 的调用指引使用当前工具接口和声明名称，不引用未注册的并行工具。
   `gemini-4` 系列使用基于 Antigravity CLI 1.4.12 官方模板的统一条目，
   沿用同样的 `model_messages.instructions_template` 和 personality 变量。
+  该条目声明文本、图片和音频输入，Neon、Carbon、Hydrogen、Argon 共用。
   原名带后缀或单层 provider namespace 时也按现有前缀规则匹配。
+  [pyagy 的结构化用户输入](../packages/pyagy/README.md#native-audio-input)按原顺序放入
+  `<USER_REQUEST>`，重放沿用首次请求的本地时间和模型切换提示。
 - `AgentsManager` 构造根和子 Runtime，Agent 仍由 Runtime 单向控制；
   低层 `Agent` 构造必须显式传入 `session_id`。不恢复 collaboration mode
   切换、turn cancellation 或固定 iteration cap。

@@ -1,6 +1,7 @@
 """Unit and integration tests for pyagy 12+2 tools, models, config, resume, and CLI."""
 
 import asyncio
+import base64
 from datetime import datetime, timezone
 import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +16,7 @@ import pytest
 
 from pycodex.protocol import ToolCall, UserMessage
 from pycodex.tools.base_tool import ToolContext
+from tests.fakes import wav_audio_part
 
 from pyagy import __version__
 from pyagy.bootstrap import build_agy_session
@@ -160,6 +162,74 @@ def _make_tool_context(cwd: "Path", conv_id: "str", call_id: "str") -> "ToolCont
         call_id=call_id,
         session_id=conv_id,
     )
+
+
+def test_agy_rejects_audio_without_inline_bytes():
+    from starlette.testclient import TestClient
+    from pyagy.gemini_wire import AgyManagedResponseServer
+    from responses_server.config import CompatServerConfig
+
+    app = AgyManagedResponseServer.build_app(CompatServerConfig(outcomming_api="gemini"))
+    with TestClient(app) as client:
+        response = client.post("/v1/responses", json={
+            "model": "gemini-4-neon-low", "input": [
+                UserMessage.from_content([{"type": "input_audio", "file_id": "file-123"}]).serialize(),
+            ],
+        })
+    assert response.status_code == 400
+    assert "audio_url" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_audio_user_turn_replays_with_original_metadata_and_compacts(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYAGY_UNIT_API_KEY", "fake")
+    audio = wav_audio_part(0.05)
+    recording = {"inlineData": {"mimeType": "audio/wav", "data": audio["audio_url"].split(",")[1]}}
+    now = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
+    with _LocalGeminiResponder(lambda path, body: (200, _sse_bytes([{"text": "ok"}]), False)) as server:
+        config = _write_codex_gemini_config(tmp_path, server.base_url, stream_max_retries=0)
+        options = dict(config_path=config, cwd=tmp_path, app_data_dir=tmp_path / "agy", clock=lambda: now)
+        session = build_agy_session(**options)
+        try:
+            node = session.root_node
+            await node.start()
+            await (await node.runtime.submit_input([audio])).future
+            first = server.requests[0][1]["contents"][0]
+            begin, clip, end = first["parts"]
+            assert begin == {"text": "<USER_REQUEST>\n"}
+            assert clip == recording
+            assert end["text"].startswith("\n</USER_REQUEST>\n<ADDITIONAL_METADATA>")
+            assert "2026-12-01T12:00:00+00:00" in end["text"]
+            assert "<USER_SETTINGS_CHANGE>" in end["text"]
+            assert node.agent.history[0].serialize()["content"] == [audio]
+        finally:
+            await session.close()
+
+        now = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        session = build_agy_session(resume_conversation_id=node.conversation_id, **options)
+        try:
+            node = session.root_node
+            assert node.agent.history[0].serialize()["content"] == [audio]
+            await node.start()
+            node.set_model("gemini-4-neon-low")
+            mixed = [{"type": "input_text", "text": "/compact literal "}, audio,
+                     {"type": "input_text", "text": " then "}, audio]
+            await (await node.runtime.submit_input(mixed)).future
+            assert len(server.requests) == 2
+            contents = server.requests[1][1]["contents"]
+            assert contents[0] == first
+            parts = contents[2]["parts"]
+            assert [p for p in parts if "inlineData" in p] == [recording, recording]
+            text = "".join(p.get("text", "") for p in parts)
+            assert text.startswith("<USER_REQUEST>\n/compact literal  then \n</USER_REQUEST>")
+            assert "2026-12-02T12:00:00+00:00" in text
+            assert "from Gemini 4 Carbon (High) to Gemini 4 Neon (Low)" in text
+            await (await node.runtime.submit_input("/compact")).future
+            assert server.requests[2][1]["contents"][:3] == contents[:3]
+            assert "[Audio]" in node.agent.history[0].text
+            assert audio["audio_url"] not in node.agent.history[0].text
+        finally:
+            await session.close()
 
 
 def test_models_efforts_and_subagent_tiers() -> "None":
@@ -436,6 +506,16 @@ async def test_file_tools_and_placeholders(tmp_path: "Path", monkeypatch: "pytes
             "u_blank_title",
         )
         assert err and out == "Encountered error in tool execution: step 1 has an empty title"
+
+        audio = wav_audio_part(0.05)
+        clip = ws / "clip.WAV"
+        clip.write_bytes(base64.b64decode(audio["audio_url"].split(",")[1]))
+        result = await reg.execute(
+            ToolCall("r_audio", "read_file", {"Path": str(clip)}),
+            _make_tool_context(ws, conv_id, "r_audio"),
+        )
+        assert not result.is_error
+        assert result.content_items[1] == audio
 
         # read_file: StartLine/EndLine, ByteOffset, directory error, >800 lines, >46KB single line
         err, out = await _exec(

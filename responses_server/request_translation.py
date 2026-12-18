@@ -62,6 +62,7 @@ class ToolNameMap:
 def build_outcomming_request(
     incomming_request: "typing.Dict[str, object]",
     tool_names: "typing.Union[ToolNameMap, None]" = None,
+    preserve_audio_format: "bool" = True,
 ) -> "typing.Dict[str, object]":
     model = str(incomming_request.get("model", "")).strip()
     if not model:
@@ -90,6 +91,7 @@ def build_outcomming_request(
             instructions,
             input_items,
             tool_names,
+            preserve_audio_format,
         ),
         "stream": True,
     }
@@ -178,6 +180,7 @@ def _responses_input_to_chat_messages(
     instructions: "str",
     input_items: "typing.List[object]",
     tool_names: "ToolNameMap",
+    preserve_audio_format: "bool",
 ) -> "typing.List[typing.Dict[str, object]]":
     messages: "typing.List[typing.Dict[str, object]]" = []
     if instructions:
@@ -213,7 +216,7 @@ def _responses_input_to_chat_messages(
                 raise UnsupportedIncommingFeature(
                     "agent_message requires string `author` and `recipient`"
                 )
-            text = _chat_content(raw_item.get("content"))
+            text = _chat_content(raw_item.get("content"), preserve_audio_format)
             if not isinstance(text, str):
                 raise UnsupportedIncommingFeature(
                     "agent_message content must contain only input_text parts"
@@ -234,7 +237,7 @@ def _responses_input_to_chat_messages(
                 raise UnsupportedIncommingFeature(
                     f"unsupported incomming message role: {role or '<empty>'}"
                 )
-            content = _chat_content(raw_item.get("content"))
+            content = _chat_content(raw_item.get("content"), preserve_audio_format)
             if role == "assistant":
                 if not isinstance(content, str):
                     raise UnsupportedIncommingFeature(
@@ -290,7 +293,7 @@ def _responses_input_to_chat_messages(
         if item_type in {"function_call_output", "custom_tool_call_output"}:
             flush_pending_assistant()
             output = raw_item.get("output")
-            content = (_chat_content(output) if isinstance(output, (str, list))
+            content = (_chat_content(output, preserve_audio_format) if isinstance(output, (str, list))
                        else json.dumps(output, ensure_ascii=False))
             messages.append(
                 {
@@ -335,7 +338,7 @@ def _coerce_positive_int(raw_value: "object") -> "typing.Union[int, None]":
     return None
 
 
-def _chat_content(raw_content):
+def _chat_content(raw_content, preserve_audio_format):
     if raw_content is None:
         return ""
     if isinstance(raw_content, str):
@@ -360,9 +363,9 @@ def _chat_content(raw_content):
             continue
         if part_type == "input_audio":
             if "file_id" in part:
-                raise InvalidAudioInput("Chat Completions requires an inline audio_url for a recording")
+                raise InvalidAudioInput("an inline audio_url is required for a recording")
             try:
-                parts.append(chat_audio(part.get("audio_url")))
+                parts.append(chat_audio(part.get("audio_url"), preserve_format=preserve_audio_format))
             except ValueError as exc:
                 raise InvalidAudioInput(str(exc)) from exc
             continue

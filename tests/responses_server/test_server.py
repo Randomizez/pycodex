@@ -157,6 +157,22 @@ def test_chat_gateway_forwards_user_and_tool_wav(tmp_path):
         backend.stop()
 
 
+def test_chat_gateway_converts_webm_to_mp3_before_streaming(monkeypatch):
+    def convert(mime, data, encode_mp3):
+        assert (mime, data, encode_mp3) == ("audio/webm", b"webm", True)
+        return 1, b"mp3"
+
+    monkeypatch.setattr("pycodex.utils.audio._decode_audio", convert)
+    prepared = ResponseServer(CompatServerConfig()).prepare_response({
+        "model": "chat", "input": [{"type": "message", "role": "user", "content": [
+            {"type": "input_audio", "audio_url": "data:audio/webm;base64,d2VibQ=="},
+        ]}],
+    })
+    assert prepared.outcomming_request["messages"][0]["content"] == [
+        {"type": "input_audio", "input_audio": {"format": "mp3", "data": "bXAz"}},
+    ]
+
+
 @pytest.mark.parametrize("audio", [{"file_id": "file-123"}, {"audio_url": "data:audio/wav;base64,!"}])
 def test_chat_gateway_rejects_unreadable_audio_as_invalid_input(audio):
     app = ManagedResponseServer.build_app(CompatServerConfig())

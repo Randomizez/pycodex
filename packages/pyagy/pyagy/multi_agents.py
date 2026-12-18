@@ -110,7 +110,7 @@ def _parse_manual_compact_messages(
     messages: "typing.Sequence[ConversationItem]",
 ) -> "typing.Tuple[bool, bool]":
     for item in messages:
-        if isinstance(item, UserMessage) and item.name not in (
+        if isinstance(item, UserMessage) and item.content_items is None and item.name not in (
             AGY_SYSTEM_MESSAGE_NAME,
             AGY_RAW_USER_NAME,
             AGY_COMPACTION_PROMPT_NAME,

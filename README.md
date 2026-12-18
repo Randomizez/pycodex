@@ -31,6 +31,7 @@ in the browser.
   saved sessions; supports mid-turn steering, `/queue`, sub-agents, and auto-compaction.
   Set `model = "gpt-6.3-astra"` for audio input and seven reasoning levels,
   including `ultra` and `persistent`. The Workspace API accepts `input_audio` in HTTP and WebSocket messages.
+  [Gemini 4 with pyagy](packages/pyagy/README.md#native-audio-input) sends recordings directly as Gemini `inlineData`.
   [Model settings](docs/CONTEXT.md#gpt-63-astra)
 - **Multi-provider & multi-harness** — works with OpenAI Responses, Chat Completions
   (StepFun, vLLM, gateways), Claude Messages, and Gemini API, plus the
