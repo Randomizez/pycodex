@@ -4,7 +4,7 @@ from pycodex.protocol import AssistantMessage, ContextMessage, ToolCall, ToolRes
 from pycodex.utils.session_persist import (
     SessionRolloutRecorder, load_resumed_session_path, read_rollout_history_page,
 )
-from tests.fakes import wav_audio_part
+from tests.fakes import png_image_part, wav_audio_part
 
 
 def test_legacy_user_message_defaults_name_without_rewriting_rollout(tmp_path):
@@ -43,6 +43,24 @@ def test_audio_content_survives_resume_and_compaction(tmp_path):
     assert history[0].serialize()["content"] == content
     recorder.append_compacted_history(history)
     assert load_resumed_session_path(path)["history"][0].serialize()["content"] == content
+
+
+def test_user_images_survive_resume_and_checkpoint_in_order(tmp_path):
+    path = tmp_path / "image.jsonl"
+    recorder = SessionRolloutRecorder.create(tmp_path, "session", tmp_path, "test", None, "", path)
+    image = png_image_part()
+    mixed = [dict(image, detail="original"), {"type": "input_text", "text": "compare"},
+             wav_audio_part(0.05), image]
+    messages = [UserMessage.from_content([image]), UserMessage.from_content(mixed, name="Alice")]
+    recorder.append_history_items(messages)
+    for compact in (False, True):
+        if compact:
+            recorder.append_compacted_history(messages)
+        restored = load_resumed_session_path(path)["history"]
+        assert [msg.text for msg in restored] == ["[Image]", "[Image]compare[Audio][Image]"]
+        assert [msg.serialize()["content"] for msg in restored] == [[image], mixed]
+        assert restored[1].name == "Alice"
+        assert restored[1].message_id == messages[1].message_id
 
 
 def test_rollout_pagination_keeps_tools_and_pre_compaction_history(tmp_path):

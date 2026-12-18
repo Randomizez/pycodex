@@ -36,7 +36,7 @@
   沿用同样的 `model_messages.instructions_template` 和 personality 变量。
   该条目声明文本、图片和音频输入，Neon、Carbon、Hydrogen、Argon 共用。
   原名带后缀或单层 provider namespace 时也按现有前缀规则匹配。
-  [pyagy 的结构化用户输入](../packages/pyagy/README.md#native-audio-input)按原顺序放入
+  [pyagy 的结构化用户输入](../packages/pyagy/README.md#native-image-and-audio-input)按原顺序放入
   `<USER_REQUEST>`，重放沿用首次请求的本地时间和模型切换提示。
 - `AgentsManager` 构造根和子 Runtime，Agent 仍由 Runtime 单向控制；
   低层 `Agent` 构造必须显式传入 `session_id`。不恢复 collaboration mode
@@ -94,7 +94,8 @@ AGY 工具名与 `thinkingBudget: -1`（会破坏 pycodex 工具执行或丢掉 
 显式 `model_context_window` 沿用本地窗口覆盖规则。[上游模型目录](https://github.com/openai/codex/blob/640a5d9e2442628656617620ff45059c2c2aacc2/codex-rs/models-manager/models.json)
 
 Workspace HTTP、WebSocket 和 `AgentRuntime.submit_input` 均接收按顺序排列的
-`input_text` 和 `input_audio` 数组。支持 WAV、MP3、M4A、WebM、Ogg，单个文件上限 50 MiB。
+`input_text`、`input_image` 和 `input_audio` 数组。图片和录音可以单独提交或与文字混排。
+录音支持 WAV、MP3、M4A、WebM、Ogg，单个文件上限 50 MiB。
 工具录音按每秒 10 tokens 向上取整，计入工具输出预算，超出预算时以文字提示替代。
 
 默认推理档位为 `low`。`low`、`medium`、`high`、`xhigh`、`max` 原样发给 Responses。

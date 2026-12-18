@@ -764,7 +764,7 @@ returns up to 20 summaries sorted by latest user message (`last_user_at`, then t
 keeping the selected session in the last slot when needed and reporting overall
 `workspace_running`; without `session_id`, it selects the most recent session.
 `POST api/sessions` creates a session with an optional string `title`, an optional
-`prompt` (text or an ordered array of `input_text` and `input_audio` parts),
+`prompt` (text or an ordered array of `input_text`, `input_image` and `input_audio` parts),
 optional `profile` and `name`, optional boolean `trigger`
 (default `true`), optional single-token string/null `model` and
 `reasoning_effort` (applied before any initial `prompt` using the same

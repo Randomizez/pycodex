@@ -313,18 +313,21 @@ direct local HTTP), keeping passwords, cookies and router keys out of
 {"session_id":"<target>","prompt":"Review this change","name":"reviewer","trigger":false}
 ```
 
-For audio-capable sessions, including Gemini 4 with `harness = "pyagy"`, send recording bytes as a base64 data URL.
-`prompt` can contain any ordered combination of `input_text` and `input_audio`.
+For multimodal sessions, `prompt` can contain any ordered combination of
+`input_text`, `input_image` and `input_audio`, including an image or recording alone.
 The same payload works as the initial prompt and in a WebSocket `send`.
 
 ```json
-{"session_id":"<target>","prompt":[{"type":"input_text","text":"Describe this recording"},{"type":"input_audio","audio_url":"data:audio/wav;base64,<encoded bytes>"}]}
+{"session_id":"<target>","prompt":[{"type":"input_text","text":"Compare these"},{"type":"input_image","image_url":"data:image/png;base64,<encoded bytes>"},{"type":"input_audio","audio_url":"data:audio/wav;base64,<encoded bytes>"}]}
 ```
 
-Each inline recording can be up to 50 MiB. Gemini accepts audio-only prompts and
-forwards WAV, MP3, M4A, Ogg and WebM as `inlineData` without transcoding.
-Native Responses also accepts an uploaded
-`file_id` in place of `audio_url`. Content arrays are delivered literally, including text beginning with `/`.
+Use base64 data URLs for images and recordings with Gemini, including pyagy.
+Images may specify `detail` (`auto`, `low`, `high`, `original`). Responses Lite omits
+this hint. Gemini sends the image bytes and WAV, MP3, M4A, Ogg or WebM audio
+as `inlineData` without transcoding. Each recording can be up to 50 MiB.
+Native Responses also accepts an HTTP(S) `image_url` or an uploaded `file_id`
+in place of `image_url` or `audio_url`. Workspace never fetches remote images.
+Content arrays are delivered literally, including text beginning with `/`.
 
 Unless answering a pending input request (`request_id`, with optional `answer`,
 `session_id` and `name`), `prompt` must be a string or a nonempty content array. Omitting `prompt`,

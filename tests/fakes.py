@@ -17,6 +17,14 @@ ResponseFactory = Callable[
 ]
 
 
+def png_image_part():
+    return {
+        "type": "input_image",
+        "image_url": "data:image/png;base64,"
+                     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    }
+
+
 def wav_audio_part(seconds=1):
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav:

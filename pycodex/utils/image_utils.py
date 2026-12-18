@@ -12,10 +12,13 @@ Expected behavior:
 """
 
 import base64
+import binascii
 import io
 import mimetypes
+import re
 import typing
 from pathlib import Path
+from urllib.parse import urlsplit
 
 MAX_DIMENSION = 2048
 
@@ -24,6 +27,21 @@ _PRESERVABLE_MIME_TYPES = ("image/png", "image/jpeg", "image/webp")
 
 class ImageProcessingError(RuntimeError):
     pass
+
+
+def validate_image_url(url):
+    """Validate user-supplied image references without fetching or resizing them."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("image_url must be a non-empty string")
+    if url.startswith(("https://", "http://")) and urlsplit(url).hostname:
+        return
+    header, _, encoded = url.partition(",")
+    if not encoded or not re.fullmatch(r"data:image/[\w.+-]+(?:;[^,]*)?;base64", header):
+        raise ValueError("image_url must be an HTTP(S) URL or a base64 image data URL")
+    try:
+        base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError("image_url contains invalid base64") from exc
 
 
 def load_image_data_url(

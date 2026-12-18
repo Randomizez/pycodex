@@ -49,29 +49,32 @@ When a command reads input slowly, `manage_task` can report that input is queued
 Wait for the command to consume it before sending more. A pending write leaves
 status checks and cancellation available.
 
-## Native audio input
+## Native image and audio input
 
 For Gemini 4 Neon, Carbon, Hydrogen or Argon, use the profile above and send a
 `prompt` array to Workspace `POST api/session/message`, `POST api/sessions` or a
-WebSocket `send`. Replace the placeholder with the recording's base64 bytes.
+WebSocket `send`. Replace the placeholders with the files' base64 bytes.
 
 ```json
 {
   "prompt": [
+    {"type": "input_text", "text": "Compare the image with the spoken description."},
+    {"type": "input_image", "image_url": "data:image/png;base64,<encoded bytes>"},
     {"type": "input_audio", "audio_url": "data:audio/webm;base64,<encoded bytes>"}
   ]
 }
 ```
 
-An audio part can be the entire instruction. Interleave `input_text` and
-`input_audio` parts to add context or compare clips. Gemini receives them in
+An image or recording can be the entire instruction. Interleave `input_text`,
+`input_image` and `input_audio` to add context. Gemini receives them in
 order inside `<USER_REQUEST>`. WAV, MP3, M4A, Ogg and WebM recordings (up to
-50 MiB each) go directly to `inlineData` without FFmpeg. Use inline recordings
-for Gemini. Uploaded Responses `file_id` references are unsupported.
+50 MiB each) go directly to `inlineData` without FFmpeg. Use inline data URLs
+for both media types. Gemini requires the bytes and cannot use remote URLs
+or uploaded Responses `file_id` references.
 
-The saved session and Workspace rollout include the recording. The readable
-transcript uses `[Audio]`. On resume, pyagy reuses the original timestamp and
-model selection notice. Compaction sends the audio to the summarizing model
+The saved session and Workspace rollout include the media. The readable
+transcript uses `[Image]` and `[Audio]`. On resume, pyagy reuses the original timestamp and
+model selection notice. Compaction sends the media to the summarizing model
 and retains the summary in the active context.
 
 ## Verification

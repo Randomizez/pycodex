@@ -16,7 +16,7 @@ import pytest
 
 from pycodex.protocol import ToolCall, UserMessage
 from pycodex.tools.base_tool import ToolContext
-from tests.fakes import wav_audio_part
+from tests.fakes import png_image_part, wav_audio_part
 
 from pyagy import __version__
 from pyagy.bootstrap import build_agy_session
@@ -212,14 +212,22 @@ async def test_audio_user_turn_replays_with_original_metadata_and_compacts(tmp_p
             assert node.agent.history[0].serialize()["content"] == [audio]
             await node.start()
             node.set_model("gemini-4-neon-low")
-            mixed = [{"type": "input_text", "text": "/compact literal "}, audio,
+            image = png_image_part()
+            mixed = [{"type": "input_text", "text": "/compact literal "}, audio, image,
                      {"type": "input_text", "text": " then "}, audio]
             await (await node.runtime.submit_input(mixed)).future
             assert len(server.requests) == 2
             contents = server.requests[1][1]["contents"]
             assert contents[0] == first
             parts = contents[2]["parts"]
-            assert [p for p in parts if "inlineData" in p] == [recording, recording]
+            assert [p for p in parts if "inlineData" in p] == [
+                recording, {"inlineData": {"mimeType": "image/png", "data": image["image_url"].split(",")[1]}},
+                recording,
+            ]
+            restored = AgyTranscriptStore.load_conversation(options["app_data_dir"], node.conversation_id)
+            literal = next(m for m in restored.history
+                           if isinstance(m, UserMessage) and m.text.startswith("/compact"))
+            assert literal.serialize()["content"] == mixed
             text = "".join(p.get("text", "") for p in parts)
             assert text.startswith("<USER_REQUEST>\n/compact literal  then \n</USER_REQUEST>")
             assert "2026-12-02T12:00:00+00:00" in text
@@ -227,6 +235,8 @@ async def test_audio_user_turn_replays_with_original_metadata_and_compacts(tmp_p
             await (await node.runtime.submit_input("/compact")).future
             assert server.requests[2][1]["contents"][:3] == contents[:3]
             assert "[Audio]" in node.agent.history[0].text
+            assert "[Image]" in node.agent.history[0].text
+            assert image["image_url"] not in node.agent.history[0].text
             assert audio["audio_url"] not in node.agent.history[0].text
         finally:
             await session.close()

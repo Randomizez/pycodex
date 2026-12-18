@@ -55,7 +55,7 @@
 
 1. **`contents[0]` 前置工作区上下文消息**：注入 `<environment_context>` 及（当 `enable_board=True` 时）实时 Canvas 画布路径说明，首条真实 `<USER_REQUEST>` 顺移至 `contents[1]`。
 2. **合并 Codex 技能目录**：当 `include_skills_instructions=True` 且提供 `codex_home` 时，`systemInstruction` 的 `<skills>` 会合并挂载 `~/.codex/skills` 下的技能条目。
-3. **原生音频指令**支持按顺序提交文字与音频，Gemini 4 直接接收 `inlineData`。这是本地输入扩展，未对照官方 CLI 的录音交互。
+3. **多模态指令**支持按顺序提交文字、图片与音频，Gemini 4 直接接收 `inlineData`。这是本地输入扩展，未对照官方 CLI 的附件交互。
 
 ---
 

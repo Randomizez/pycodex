@@ -1068,6 +1068,23 @@ def test_gpt63_astra_responses_effort_for_deployment_alias(selected, wire):
     assert payload["input"][0]["type"] == "additional_tools"
 
 
+@pytest.mark.parametrize("lite", [False, True])
+def test_user_input_images_keep_order_and_respect_lite_detail(lite):
+    from tests.fakes import png_image_part
+
+    image = png_image_part()
+    content = [dict(image, detail="high"), {"type": "input_text", "text": "compare"},
+               {"type": "input_image", "file_id": "file-123"},
+               {"type": "input_image", "image_url": "https://example.org/photo.jpg"}]
+    msg = UserMessage.from_content(content)
+    client = ResponsesModelClient(ResponsesProviderConfig(
+        "gpt-6.3-astra", "demo", "https://example.invalid/v1", None, responses_lite_override=lite,
+    ))
+    actual = client._build_payload(Prompt(input=[msg], tools=[]))["input"][-1]["content"]
+    assert actual == [image if lite else content[0], *content[1:]]
+    assert msg.serialize()["content"] == content
+
+
 def test_gpt63_astra_retains_audio_in_responses_input_and_tool_output():
     from tests.fakes import wav_audio_part
 

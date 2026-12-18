@@ -22,6 +22,7 @@ from typing import Any
 
 from .utils.compat import Literal, TypeAlias
 from .utils.audio import read_audio_url
+from .utils.image_utils import validate_image_url
 from .utils.random_ids import uuid7_string
 
 JSONValue: "TypeAlias" = Any
@@ -118,6 +119,17 @@ class UserMessage:
             if kind == "input_text" and isinstance(part.get("text"), str):
                 content.append({"type": kind, "text": part["text"]})
                 preview.append(part["text"])
+            elif kind == "input_image":
+                source = set(part) - {"type", "detail"}
+                file_id = part.get("file_id")
+                if source == {"image_url"}:
+                    validate_image_url(part["image_url"])
+                elif source != {"file_id"} or not isinstance(file_id, str) or not file_id.strip():
+                    raise ValueError("input_image requires an image_url or a non-empty file_id")
+                if "detail" in part and part["detail"] not in ("auto", "low", "high", "original"):
+                    raise ValueError("unsupported image detail")
+                content.append(dict(part))
+                preview.append("[Image]")
             elif kind == "input_audio":
                 file_id = part.get("file_id")
                 if set(part) == {"type", "file_id"} and isinstance(file_id, str) and file_id.strip():
@@ -129,7 +141,7 @@ class UserMessage:
                     raise ValueError("input_audio requires an audio_url or a non-empty file_id")
                 preview.append("[Audio]")
             else:
-                raise ValueError("prompt content must contain input_text or input_audio parts")
+                raise ValueError("prompt content must contain input_text, input_image or input_audio parts")
         return cls(text="".join(preview), name=name, content_items=tuple(content))
 
     def serialize(self) -> "JSONDict":

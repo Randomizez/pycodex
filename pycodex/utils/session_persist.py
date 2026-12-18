@@ -690,7 +690,7 @@ def _iter_rollout_entries_reverse(rollout_path):
 def _structured_user_content(payload):
     content = payload.get("content")
     if isinstance(content, list) and content and all(isinstance(part, dict) for part in content):
-        if any(part.get("type") == "input_audio" for part in content) or (
+        if any(part.get("type") in ("input_image", "input_audio") for part in content) or (
             len(content) > 1 and all(part.get("type") == "input_text" for part in content)
         ):
             return tuple(content)
@@ -765,6 +765,8 @@ def _append_deserialized_response_item(
                 if isinstance(part, dict):
                     if part.get("type") in ("input_text", "output_text"):
                         preview.append(str(part.get("text", "")))
+                    elif part.get("type") == "input_image":
+                        preview.append("[Image]")
                     elif part.get("type") == "input_audio":
                         preview.append("[Audio]")
             item = UserMessage(

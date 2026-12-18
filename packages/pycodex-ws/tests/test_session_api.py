@@ -8,7 +8,7 @@ from starlette.testclient import TestClient
 from pycodex import AgentsManager, AssistantMessage, ContextConfig, ModelResponse, ToolRegistry, UserMessage
 from pycodex.events import AssistantDeltaEvent
 from pycodex.tools import ClockManager
-from tests.fakes import ScriptedModelClient, wait_for_runtime_idle, wav_audio_part
+from tests.fakes import ScriptedModelClient, png_image_part, wait_for_runtime_idle, wav_audio_part
 from workspace_server import (
     ThreadedWorkspaceInteractiveSession, WorkspaceInteractiveSession,
     WebSessionView, WorkspaceDefinition,
@@ -111,10 +111,10 @@ def test_user_message_names_in_http_websocket_and_initial_prompt(api_setup):
         assert client.get(created_base + "/history").json()["items"][0]["payload"]["name"] == "owner"
 
 
-def test_audio_message_reaches_model_from_http_and_websocket(api_setup):
+def test_multimodal_message_reaches_model_from_http_and_websocket(api_setup):
     models = []
     app, prefix = api_setup(lambda session: models.append(session.runtime.agent.model_client))
-    content = [{"type": "input_text", "text": "listen"}, wav_audio_part()]
+    content = [{"type": "input_text", "text": "compare"}, wav_audio_part(), png_image_part()]
     with TestClient(app) as client:
         created = client.post(prefix + "/api/sessions", json={"prompt": content}).json()
         base = prefix + "/api/sessions/" + created["session_id"]
@@ -136,8 +136,16 @@ def test_audio_message_reaches_model_from_http_and_websocket(api_setup):
                     break
             assert wait_submission(client, base, reply["result"]["submission_id"])["status"] == "completed"
         assert model.prompts[-1].input[-1].serialize()["content"] == content[1:]
-        invalid = {"prompt": [{"type": "input_audio", "audio_url": "/etc/passwd"}]}
-        assert client.post(prefix + "/api/session/message", json=invalid).status_code == 422
+        for invalid in (
+            {"type": "input_audio", "audio_url": "/etc/passwd"},
+            {"type": "input_image", "image_url": "/etc/passwd"},
+            {"type": "input_image", "image_url": "data:image/png;base64,?"},
+            {"type": "input_image", "image_url": "data:text/plain;base64,YQ=="},
+            {"type": "input_image", "file_id": ""},
+            dict(png_image_part(), file_id="both"),
+            dict(png_image_part(), detail="invalid"),
+        ):
+            assert client.post(prefix + "/api/session/message", json={"prompt": [invalid]}).status_code == 422
 
 
 def test_user_message_names_reject_invalid_types_without_admitting_input(api_setup):
